@@ -18,7 +18,7 @@
 //! `ui::widgets::shadow_card` 同源（同一组高斯环），两条绘制路径出来的影子
 //! 一模一样：这个窗口建不起来时，主窗口仍按老办法自绘投影。
 
-use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
@@ -63,6 +63,9 @@ struct Painted {
 }
 
 static PAINTED: Mutex<Option<Painted>> = Mutex::new(None);
+/// 连续绘制失败的次数。持续失败（GDI 资源耗尽、非 DWM 合成）时不能每帧
+/// 重新分配整幅像素重试，第三次失败后直接回退到主窗口自绘投影。
+static PAINT_FAILURES: AtomicU32 = AtomicU32::new(0);
 
 /// 建好投影窗口并挂到 `owner` 底下。返回 `false` 时调用方要退回自绘投影。
 pub fn attach(owner: HWND) -> bool {
@@ -149,9 +152,11 @@ pub fn hide() {
         return;
     }
     // 尺寸/外观缓存一起丢掉：再显示时按当时的参数重画一次。
-    if let Ok(mut painted) = PAINTED.lock() {
-        *painted = None;
-    }
+    // 缓存中毒不能永久禁用投影跟随，取回内部值继续用。
+    let mut painted = PAINTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    *painted = None;
     // SAFETY: hwnd 是本模块创建的窗口。
     unsafe {
         ShowWindow(hwnd, SW_HIDE);
@@ -179,9 +184,9 @@ fn sync(owner: HWND, face: Option<Face>) {
         hide();
         return;
     }
-    let Ok(mut painted) = PAINTED.lock() else {
-        return;
-    };
+    let mut painted = PAINTED
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     let Some(face) = face.or_else(|| painted.as_ref().map(|p| p.face)) else {
         return;
     };
@@ -196,9 +201,17 @@ fn sync(owner: HWND, face: Option<Face>) {
         .is_none_or(|p| p.face != face || p.w != w || p.h != h);
     if need_paint && !paint(hwnd, (x, y), (w, h), face) {
         drop(painted);
+        let failures = PAINT_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
         hide();
+        if failures >= 3 {
+            // 回退到主窗口自绘投影：attached() 变 false 后，调用方不再
+            // 每帧要求绘制，也不再按卡片裁剪窗口。
+            HANDLE.store(0, Ordering::Relaxed);
+            crate::log::line("WARN", "投影窗口连续绘制失败，已回退到自绘投影");
+        }
         return;
     }
+    PAINT_FAILURES.store(0, Ordering::Relaxed);
     // `UpdateLayeredWindow` 已经连同像素把落点摆好了，只剩 z 序要重申。
     let need_place = from_hook || need_paint || painted.as_ref().is_some_and(|p| p.at != (x, y));
     *painted = Some(Painted {

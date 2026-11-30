@@ -110,6 +110,8 @@ pub struct Panel {
     /// When the current page was entered, so it can settle in instead of
     /// snapping into place.
     page_entered: Instant,
+    /// 配置页的进入序号。DPI 输入草稿按它分代：离开再回来时旧草稿自动失效。
+    page_serial: u64,
     tray: Option<Tray>,
     tray_inbox: Arc<Mutex<Vec<TrayAction>>>,
     autostart: bool,
@@ -198,6 +200,7 @@ impl Panel {
             settings_section: SettingsSection::default(),
             route: Route::Home,
             page_entered: Instant::now(),
+            page_serial: 0,
             tray,
             tray_inbox: inbox,
             autostart: autostart_on,
@@ -665,9 +668,9 @@ impl Panel {
             self.remember_main(ctx);
         }
         self.save();
-        // 让采集线程把手上的写序列做完再退；否则可能正好截断在 EEPROM 的
-        // commit 之前，留下一个 CRC 对不上的扇区。
-        self.manager.shutdown();
+        // 采集线程的收尾放到 `on_exit`：在这里同步等待会让窗口在最长 6 秒内
+        // 不重绘、不响应，系统关机时还可能被优先杀掉。`on_exit` 在窗口关闭
+        // 之后执行，等待不再阻塞用户可见的界面。
         ctx.send_viewport_cmd(ViewportCommand::Close);
     }
 
@@ -702,6 +705,7 @@ impl Panel {
     fn open_config(&mut self, id: &DeviceId) {
         if self.manager.entry(id).is_some() {
             self.page_entered = Instant::now();
+            self.page_serial = self.page_serial.wrapping_add(1);
             // 换设备后旧设备的失败原因与新页面无关，直接不展示。
             self.err_toast = None;
             self.route = Route::Config(id.clone());
@@ -743,7 +747,16 @@ impl Panel {
         ui.add_space((1.0 - ease) * 8.0);
         match &entry {
             Some((info, state)) => {
-                cmds = config_page::view(ui, p, info, state, baseline.as_deref(), id).cmds;
+                cmds = config_page::view(
+                    ui,
+                    p,
+                    info,
+                    state,
+                    baseline.as_deref(),
+                    id,
+                    self.page_serial,
+                )
+                .cmds;
             }
             None => {
                 let action = config_page::missing(ui, p);
@@ -1797,41 +1810,61 @@ fn apply_card_region(hwnd: windows_sys::Win32::Foundation::HWND) {
     let (dx, dy) = (origin.x - frame.left, origin.y - frame.top);
     let key = (cw, ch, inset, radius, dx, dy);
 
-    let Ok(mut last) = LAST.lock() else {
-        return;
+    // 锁中毒时继续用里面的值：这里只是缓存，不能因为一次 panic 就永久
+    // 停止更新区域（那会让透明边距重新变成点击挡板）。
+    let mut last = match LAST.lock() {
+        Ok(last) => last,
+        Err(poisoned) => poisoned.into_inner(),
     };
     if *last == Some(key) {
         return;
     }
+    // 先记下“尝试过”再释放锁：`SetWindowRgn` 会同步派发窗口消息，子类化
+    // 的窗口过程可能重入本函数；持锁调用会死锁。
     *last = Some(key);
     drop(last);
 
+    let mut ok = true;
     // SAFETY: 区域归系统所有（成功设置后由系统释放），不在这里删。
     unsafe {
         if inset <= 0 {
             if CLIPPED.swap(false, Ordering::Relaxed) {
-                SetWindowRgn(hwnd, std::ptr::null_mut(), 1);
+                if SetWindowRgn(hwnd, std::ptr::null_mut(), 1) == 0 {
+                    // 区域还在：保留 CLIPPED，下一帧重新尝试移除。
+                    CLIPPED.store(true, Ordering::Relaxed);
+                    ok = false;
+                }
             }
-            return;
-        }
-        // 区域是客户区往里收 `inset` 后的圆角矩形（卡片本体）；右下角是开
-        // 区间，所以 +1。
-        let rgn = CreateRoundRectRgn(
-            dx + inset,
-            dy + inset,
-            dx + cw - inset + 1,
-            dy + ch - inset + 1,
-            radius * 2,
-            radius * 2,
-        );
-        if rgn.is_null() {
-            return;
-        }
-        // 设置失败时区域仍归调用方，删掉以免泄漏。
-        if SetWindowRgn(hwnd, rgn, 1) == 0 {
-            windows_sys::Win32::Graphics::Gdi::DeleteObject(rgn);
         } else {
-            CLIPPED.store(true, Ordering::Relaxed);
+            // 区域是客户区往里收 `inset` 后的圆角矩形（卡片本体）；右下角
+            // 是开区间，所以 +1。
+            let rgn = CreateRoundRectRgn(
+                dx + inset,
+                dy + inset,
+                dx + cw - inset + 1,
+                dy + ch - inset + 1,
+                radius * 2,
+                radius * 2,
+            );
+            if rgn.is_null() {
+                ok = false;
+            } else if SetWindowRgn(hwnd, rgn, 1) == 0 {
+                // 设置失败时区域仍归调用方，删掉以免泄漏。
+                windows_sys::Win32::Graphics::Gdi::DeleteObject(rgn);
+                ok = false;
+            } else {
+                CLIPPED.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+    if !ok {
+        // 失败不缓存：下一帧继续重试，直到系统恢复。
+        let mut last = match LAST.lock() {
+            Ok(last) => last,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if *last == Some(key) {
+            *last = None;
         }
     }
 }
