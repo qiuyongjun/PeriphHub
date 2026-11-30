@@ -36,6 +36,7 @@ pub fn view(
     state: &DeviceState,
     dpi_baseline: Option<&[u16]>,
     scroll_id: &DeviceId,
+    draft_serial: u64,
 ) -> ViewAction {
     let mut action = ViewAction::default();
     let snap = state.snap.clone();
@@ -59,7 +60,13 @@ pub fn view(
                 ui.spacing_mut().item_spacing.y = 0.0;
                 ui.label(heading("设备配置", text::HEADING, p.text));
                 ui.add_space(3.0);
-                let status = if state.pending_confirm {
+                let status = if !info.has_config {
+                    // 只读设备也要有和正文一致的口径，不能一边说“无法读写”
+                    // 一边在页首承诺“更改即时写入”。
+                    "该设备不开放配置，仅显示连接状态"
+                } else if matches!(state.link, Link::Offline(_)) {
+                    "设备已断开，暂不可修改"
+                } else if state.pending_confirm {
                     "写入已提交，正在等待设备确认…"
                 } else if state.writing {
                     "正在写入设备…"
@@ -159,6 +166,7 @@ pub fn view(
                                 &snap,
                                 dpi_baseline,
                                 writable,
+                                draft_serial,
                                 &mut action.cmds,
                             );
                             ui.add_space(8.0);
@@ -182,6 +190,7 @@ pub fn view(
                     &snap,
                     dpi_baseline,
                     writable,
+                    draft_serial,
                     &mut action.cmds,
                 );
                 ui.add_space(8.0);
@@ -333,11 +342,20 @@ fn settings_column(
     snap: &Snapshot,
     dpi_baseline: Option<&[u16]>,
     writable: bool,
+    draft_serial: u64,
     cmds: &mut Vec<Cmd>,
 ) {
     let mut action = ViewAction { cmds: Vec::new() };
     if snap.caps.dpi {
-        dpi_card(ui, p, snap, writable, dpi_baseline, &mut action);
+        dpi_card(
+            ui,
+            p,
+            snap,
+            writable,
+            dpi_baseline,
+            draft_serial,
+            &mut action,
+        );
         ui.add_space(14.0);
     }
     if snap.caps.polling {
@@ -362,6 +380,7 @@ fn dpi_card(
     snap: &Snapshot,
     enabled: bool,
     baseline: Option<&[u16]>,
+    draft_serial: u64,
     action: &mut ViewAction,
 ) {
     let active = snap.stage_active as usize;
@@ -432,7 +451,7 @@ fn dpi_card(
                 });
                 ui.add_space(10.0);
             }
-            dpi_editor(ui, p, snap, baseline, &mut action.cmds);
+            dpi_editor(ui, p, snap, baseline, draft_serial, &mut action.cmds);
         });
     });
 }
@@ -450,6 +469,7 @@ fn dpi_editor(
     p: &Palette,
     snap: &Snapshot,
     baseline: Option<&[u16]>,
+    draft_serial: u64,
     cmds: &mut Vec<Cmd>,
 ) {
     let stage = snap.stage_active;
@@ -470,7 +490,7 @@ fn dpi_editor(
             );
             ui.add_space(6.0);
         }
-        if let Some(v) = dpi_input(ui, p, stage, current, min, max) {
+        if let Some(v) = dpi_input(ui, p, stage, current, min, max, draft_serial) {
             next = Some(v);
         }
         ui.add_space(4.0);
@@ -515,23 +535,42 @@ fn dpi_editor(
 #[derive(Clone)]
 struct DpiDraft {
     text: String,
-    /// Last value the field was showing, so a change made elsewhere (step
-    /// button, device poll, another stage) can refresh the text without
-    /// fighting the caret while the user types.
-    seen: u16,
+    /// 草稿所属的页面进入序号。ID 保持稳定，序号变化时原地重置，
+    /// 避免每次进入页面都留下一条永不回收的临时数据。
+    serial: u64,
+    /// 上一帧是否有焦点。失去焦点的第一帧必须留给 TextEdit 提交，
+    /// 不能先把用户输入回读成设备值。
+    was_focused: bool,
 }
 
 /// Returns the value to commit when the field loses focus.
-fn dpi_input(ui: &mut Ui, p: &Palette, stage: u8, current: u16, min: u16, max: u16) -> Option<u16> {
+fn dpi_input(
+    ui: &mut Ui,
+    p: &Palette,
+    stage: u8,
+    current: u16,
+    min: u16,
+    max: u16,
+    draft_serial: u64,
+) -> Option<u16> {
     let id = ui.scope_id().with(("dpi-input", stage));
     let mut draft = ui.data(|d| d.get_temp::<DpiDraft>(id)).unwrap_or(DpiDraft {
         text: current.to_string(),
-        seen: current,
+        serial: draft_serial,
+        was_focused: false,
     });
+    // 新一次进入配置页：原地丢弃旧草稿，ID 不变，临时数据不会累积。
+    if draft.serial != draft_serial {
+        draft = DpiDraft {
+            text: current.to_string(),
+            serial: draft_serial,
+            was_focused: false,
+        };
+    }
     let focused = ui.memory(|m| m.has_focus(id));
-    if !focused && draft.seen != current {
+    // 失去焦点的第一帧处理器要先把用户输入提交掉，不能提前覆盖。
+    if !focused && !draft.was_focused {
         draft.text = current.to_string();
-        draft.seen = current;
     }
 
     // 比上方档位标签（62×32）略宽，5 位 DPI 数字不贴边；但仍不做成 92px
@@ -575,7 +614,6 @@ fn dpi_input(ui: &mut Ui, p: &Palette, stage: u8, current: u16, min: u16, max: u
             Ok(v) => {
                 let v = v.clamp(min, max);
                 draft.text = v.to_string();
-                draft.seen = v;
                 if v != current {
                     commit = Some(v);
                 }
@@ -584,6 +622,7 @@ fn dpi_input(ui: &mut Ui, p: &Palette, stage: u8, current: u16, min: u16, max: u
             Err(_) => draft.text = current.to_string(),
         }
     }
+    draft.was_focused = focused;
 
     ui.data_mut(|d| d.insert_temp(id, draft));
     commit

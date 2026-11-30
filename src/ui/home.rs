@@ -24,6 +24,8 @@ use crate::ui::widgets::{
 const BODY_H: f32 = 50.0;
 /// Inner content height of every device card: header + body + rule + footer.
 const CARD_H: f32 = 158.0;
+/// Card inner margin. 点击区高度和 Frame 边距必须来自同一个值。
+const CARD_PAD: i8 = 16;
 /// Side of the letter tile in card headers. The title block must reserve the
 /// same height, or egui centers a zero-height rect on the row's midline and
 /// the two text lines hang below the tile (they did: ~14px too low).
@@ -191,9 +193,9 @@ fn overview(
         split_row(
             ui,
             |ui| {
-                let failed_recent = failed.is_some_and(|f| {
-                    completed.is_none_or(|c| f > c) && f.elapsed().as_secs() < SCAN_NOTICE_SECS
-                });
+                // 失败状态悬到下一次成功扫描，状态点不能 2 秒后自己变绿。
+                let failed_recent =
+                    failed.is_some_and(|f| completed.is_none_or(|c| f > c));
                 // 状态点代表“整条检测链路是否可信”：自动检测不可用、扫描失败、
                 // 插拔合并中或设备连接中都算需要留意；全部离线不是正常态。
                 let color = if scanning || connecting > 0 || failed_recent || !auto_detect {
@@ -297,12 +299,22 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
     let card_id = ui
         .scope_id()
         .with(("device-card", entry.info.id.0.as_ref()));
+    // 整卡点击区必须在子控件之前注册：egui 命中测试取最后注册的重叠控件，
+    // 放在后面会盖住内部 Label 的悬浮提示和页脚链接的悬停反馈。
+    let card_rect = egui::Rect::from_min_size(
+        ui.cursor().min,
+        Vec2::new(
+            ui.available_width(),
+            CARD_H + CARD_PAD as f32 * 2.0,
+        ),
+    );
+    let response = ui.interact(card_rect, card_id, Sense::click());
     let mut clicked_button = false;
     let frame = egui::Frame::new()
         .fill(card_fill)
         .stroke(Stroke::NONE)
         .corner_radius(CornerRadius::same(CARD_RADIUS))
-        .inner_margin(Margin::same(16))
+        .inner_margin(Margin::same(CARD_PAD))
         .shadow(card_shadow(p))
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
@@ -387,6 +399,8 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
                         read_only_body(ui, p, entry.info.reason);
                     } else if entry.state.snap.is_some() {
                         metrics(ui, p, entry);
+                    } else if entry.state.sync.stale {
+                        failed_body(ui, p);
                     } else {
                         loading_body(ui, p);
                     }
@@ -456,7 +470,6 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
         });
 
     let rect = frame.response.rect;
-    let response = ui.interact(rect, card_id, Sense::click());
     let t =
         ui.ctx()
             .animate_value_with_time(card_id, if response.hovered() { 1.0 } else { 0.0 }, 0.10);
@@ -590,6 +603,19 @@ fn read_only_body(ui: &mut Ui, p: &Palette, reason: Option<&str>) {
     });
 }
 
+/// 配置持续读取失败：不再播放骨架动画，明确说明还在重试。
+fn failed_body(ui: &mut Ui, p: &Palette) {
+    ui.vertical(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        ui.label(RichText::new("无法读取配置").size(12.0).color(p.text));
+        ui.label(
+            RichText::new("设备在线但配置读取失败，正在自动重试")
+                .size(12.0)
+                .color(p.dim),
+        );
+    });
+}
+
 /// 骨架占据与真实指标相同的位置，读取完成时卡片保持稳定。
 fn loading_body(ui: &mut Ui, p: &Palette) {
     let total = ui.available_width();
@@ -626,8 +652,10 @@ fn sync_text(
     if scanning {
         return "正在检测设备…".into();
     }
+    // 失败是持续状态：要等到下一次成功扫描才清除。2 秒后就恢复“自动检测
+    // 已开启”会让用户以为列表可靠，而它可能已经陈旧或缺失。
     let failed_is_newest = failed.is_some_and(|f| completed.is_none_or(|c| f > c));
-    if failed_is_newest && failed.is_some_and(|f| f.elapsed().as_secs() < SCAN_NOTICE_SECS) {
+    if failed_is_newest {
         return "上次检测失败，请重新扫描".into();
     }
     match completed {

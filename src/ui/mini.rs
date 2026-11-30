@@ -147,9 +147,9 @@ pub fn view(ui: &mut Ui, p: &Palette, manager: &DeviceManager, pinned: bool) -> 
         // 完成/失败反馈只展示最新一次结果；失败会覆盖旧的“已更新”。
         let completed = manager.last_scan_completed();
         let failed = manager.last_scan_failed();
-        let scan_failed = failed.is_some_and(|f| {
-            completed.is_none_or(|c| f > c) && f.elapsed().as_secs() < SCAN_NOTICE_SECS
-        });
+        // 失败一直显示到下一次成功扫描：浮窗只有一个状态词，不能 2 秒后
+        // 又变成“已更新/自动检测中”。
+        let scan_failed = failed.is_some_and(|f| completed.is_none_or(|c| f > c));
         let recently_scanned = completed.is_some_and(|c| {
             failed.is_none_or(|f| c > f) && c.elapsed().as_secs() < SCAN_NOTICE_SECS
         });
