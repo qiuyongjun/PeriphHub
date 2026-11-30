@@ -19,6 +19,9 @@ const RID: u8 = 0xBA;
 const REPORT_LEN: usize = 32;
 /// 提交后设备需要的时间。回读、下一条写、全量读和电量查询都要等过它。
 const COMMIT_GUARD: Duration = Duration::from_millis(150);
+/// 超时后设备可能补发上一条应答；返回前短等并丢弃一帧，避免被下一条
+/// 请求当成自己的结果。
+const LATE_REPLY_GRACE: Duration = Duration::from_millis(80);
 
 /// 一个经过真机验证的 Rapoo 型号的 EEPROM 布局与能力。
 ///
@@ -296,10 +299,10 @@ impl Rapoo {
         let addr = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
         let len = frame[3] as usize;
         // 只重试读取：写入/提交可能已经生效，只是应答丢了，重发会把一次
-        // 结果未知的写入变成两次。所以非读命令只发一次，但把原来两次 200ms
-        // 尝试的时间预算并进这一次（共 400ms），免得"慢一点的提交"被误判。
+        // 结果未知的写入变成两次。所以非读命令只发一次。
+        // 400ms 是数据窗口；传输层还要从中预留取消确认宽限，所以传 450ms。
         let attempts = if reply.retriable() { 2 } else { 1 };
-        let budget = 400;
+        let budget = 450;
         for _ in 0..attempts {
             self.io.send(frame)?;
             let prev = self.last.get();
@@ -307,40 +310,64 @@ impl Rapoo {
             // 结果，不是过期回放。
             let repeated_read = self.last_read.get() == Some((addr, len));
             let start = Instant::now();
+            let settle = Duration::from_millis(40);
             loop {
+                // 先等满保护期再读：命令发得太早时设备可能还没刷新应答，
+                // “读到后再等 40ms”会把早到的上一条应答误当成结果。
                 let elapsed = start.elapsed();
-                if elapsed > Duration::from_millis(budget) {
+                if elapsed < settle {
+                    sleep(settle - elapsed);
+                }
+                let left = Duration::from_millis(budget).saturating_sub(start.elapsed());
+                if left.is_zero() {
                     break;
                 }
-                if let Ok(Some(resp)) = self.io.recv(Duration::ZERO) {
-                    let Ok(resp) = <[u8; 32]>::try_from(resp) else {
+                let resp = match self.io.recv(left) {
+                    Ok(Some(resp)) => resp,
+                    // 实现可以提前返回 None；留 1ms 防止空转，再继续用剩余预算。
+                    Ok(None) => {
+                        sleep(Duration::from_millis(1));
                         continue;
-                    };
-                    match resp[0] {
-                        1 => {
-                            let settled = elapsed >= Duration::from_millis(40);
-                            // A stale answer repeats the previous response byte
-                            // for byte. 主判据仍是"与上次不同"；同一地址的
-                            // 重复读取允许内容不变，见 `is_fresh`。
-                            let fresh = is_fresh(read, &resp, &prev, repeated_read);
-                            // 非读请求还要看应答形状：被吞的提交可能收到
-                            // 上一条读/写应答，不能算成功。
-                            if settled && fresh && reply.accepts(&resp, self.layout) {
-                                self.last.set(resp);
-                                // 写应答也会进 last，它不能作为读的基线。
-                                self.last_read.set(read.then_some((addr, len)));
-                                sleep(Duration::from_millis(15));
-                                return Ok(resp);
-                            }
-                        }
-                        2 => {}
-                        other => return Err(format!("设备返回状态 0x{other:02x}")),
                     }
+                    Err(e) => return Err(e),
+                };
+                let Ok(resp) = <[u8; 32]>::try_from(resp) else {
+                    continue;
+                };
+                match resp[0] {
+                    1 => {
+                        // A stale answer repeats the previous response byte
+                        // for byte. 主判据仍是"与上次不同"；同一地址的
+                        // 重复读取允许内容不变，见 `is_fresh`。
+                        let fresh = is_fresh(read, &resp, &prev, repeated_read);
+                        // 非读请求还要看应答形状：被吞的提交可能收到
+                        // 上一条读/写应答，不能算成功。
+                        if fresh && reply.accepts(&resp, self.layout) {
+                            self.last.set(resp);
+                            // 写应答也会进 last，它不能作为读的基线。
+                            self.last_read.set(read.then_some((addr, len)));
+                            sleep(Duration::from_millis(15));
+                            return Ok(resp);
+                        }
+                    }
+                    2 => {}
+                    other => return Err(format!("设备返回状态 0x{other:02x}")),
                 }
-                sleep(Duration::from_millis(2));
+                // 有些传输实现会立即回放缓冲区；留 1ms 防止保护期内的空转。
+                sleep(Duration::from_millis(1));
             }
+            // 本轮超时：设备可能补发上一条应答，先丢弃一帧再重试/返回。
+            self.discard_late_reply();
         }
         Err("设备无响应（超时）".into())
+    }
+
+    /// 超时后短暂等待并丢弃一帧迟到应答，避免它被下一条请求误收。
+    ///
+    /// 协议不回显地址，没法做精确关联；这是目前能做的最大缓解。
+    fn discard_late_reply(&mut self) {
+        // 等到一帧迟到应答或宽限期结束；结果本身直接丢弃，不更新 last。
+        let _ = self.io.recv(LATE_REPLY_GRACE);
     }
 
     fn read(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
@@ -609,7 +636,14 @@ impl Driver for Rapoo {
                     }
                 }
                 Cmd::Activate(i) => {
-                    let i = i.min(snap.stage_count.saturating_sub(1));
+                    // 静默 clamp 会把“切到第 5 档”写成别的档，用户却看到
+                    // 成功；越界必须在写设备前拒绝。
+                    let count = snap.stage_count.clamp(1, self.layout.max_stages) as u32;
+                    if i as u32 >= count {
+                        return Err(WriteError::Rejected(format!(
+                            "dpi stage {i} out of range (0..{count})"
+                        )));
+                    }
                     let e = self
                         .load_block(&mut blocks, self.layout.active_stage_addr)
                         .map_err(WriteError::Rejected)?;

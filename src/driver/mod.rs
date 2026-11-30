@@ -48,6 +48,15 @@ pub enum WriteError {
     Unconfirmed(String),
 }
 
+impl WriteError {
+    /// 给日志/界面用的失败原因，不区分阶段。
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Rejected(m) | Self::Unconfirmed(m) => m,
+        }
+    }
+}
+
 /// 只读确认的结果。`snap` 不论哪种成功结果都应按设备实际值更新。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmResult {

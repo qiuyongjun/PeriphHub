@@ -25,6 +25,15 @@ use super::{Caps, Cmd, ConfirmResult, Driver, Limits, Snapshot, WriteError, Writ
 const REPORT_LEN: usize = 20;
 const SW_ID: u8 = 0x0A;
 const TIMEOUT_MS: u32 = 600;
+/// 整扇区读的总预算。单块 600ms × 16 块会把采集线程拖住近 10 秒，
+/// 设备休眠时必须尽快失败，交给 worker 的退避/重连。
+const SECTOR_BUDGET_MS: u64 = 1500;
+/// 设备名读取的总预算与长度上限；长度来自设备应答，必须有上界。
+const NAME_BUDGET_MS: u64 = 2000;
+const NAME_MAX: usize = 64;
+/// 接收器可能在运行期换配另一只鼠标；周期性用设备名复核，避免拿旧布局
+/// 写新设备的扇区。
+const IDENTITY_EVERY: Duration = Duration::from_secs(30);
 
 /// Feature ids this driver knows. The index is resolved at open time: a device
 /// reports a feature as "not present" by answering with index 0.
@@ -153,6 +162,15 @@ pub struct Hidpp {
     save_failures: u32,
     save_retry_at: Option<Instant>,
     save_error: Option<String>,
+    /// 下一次身份复核的时刻。
+    identity_due: Instant,
+    /// 最近一次复核是否成功。失败时禁止写入，直到复核通过。
+    identity_ok: bool,
+    /// 已确认接收器上的设备被更换：本会话拒绝读写，等重新插拔重建 worker。
+    identity_mismatch: bool,
+    /// 请求编号（HID++ swid）。轮转而不是固定值，迟到的上一请求应答不会
+    /// 被下一条同 feature/function 的请求吃成自己的数据。
+    sw_id: u8,
 }
 
 impl Hidpp {
@@ -194,6 +212,10 @@ impl Hidpp {
             save_failures: 0,
             save_retry_at: None,
             save_error: None,
+            identity_due: Instant::now(),
+            identity_ok: true,
+            identity_mismatch: false,
+            sw_id: SW_ID,
         };
         dev.dev_idx = dev
             .find_device()
@@ -227,7 +249,11 @@ impl Hidpp {
         dev.layout = verified;
         dev.profile_sector = profile_sector;
         if let Some(l) = verified {
-            dev.load_profile(l).ok();
+            // 首次读扇区可能碰上设备刚休眠；不降级布局，下一次 snapshot
+            // 会再试。错误至少留一条日志，别让它静默消失。
+            if let Err(e) = dev.load_profile(l) {
+                crate::log::line("WARN", &format!("读取板载配置失败（将由轮询重试）：{e}"));
+            }
         } else {
             // 未验证型号没有可信的传感器范围；当前 DPI 不是持久配置，
             // 给一个宽范围，让读取到的值仍能在编辑器里显示和微调。
@@ -288,6 +314,15 @@ impl Hidpp {
         Ok(None)
     }
 
+    /// 取下一条请求编号。0 留给“未指定”，避免和零化应答的固件混淆。
+    fn next_swid(&mut self) -> u8 {
+        self.sw_id = (self.sw_id + 1) & 0x0F;
+        if self.sw_id == 0 {
+            self.sw_id = 1;
+        }
+        self.sw_id
+    }
+
     fn call_within(
         &mut self,
         feature: u8,
@@ -295,7 +330,8 @@ impl Hidpp {
         params: &[u8],
         ms: u32,
     ) -> Result<Option<Vec<u8>>, String> {
-        let f = build_frame(self.dev_idx, feature, func, params);
+        let swid = self.next_swid();
+        let f = build_frame(self.dev_idx, feature, func, swid, params);
         let r = self.xfer(&f, feature, ms)?;
         match r {
             Some(r) if r.get(2) == Some(&0xFF) => Err(format!(
@@ -366,9 +402,12 @@ impl Hidpp {
     /// 抖动换来整个会话不能写扇区。所以先立刻重试一次（偶发情况很便宜地
     /// 就能救回来），仍然短就按 `feature()` 的口径向上报错。
     fn read_name(&mut self, feature: u8) -> Result<String, String> {
-        let mut head = self.call(feature, 0, &[])?;
+        // 整个名字共用一个预算：长度字节由设备给出，不能让它把 open/复核
+        // 拖上几十秒。
+        let deadline = Instant::now() + Duration::from_millis(NAME_BUDGET_MS);
+        let mut head = self.name_call(feature, 0, &[], deadline)?;
         if head.as_ref().is_some_and(|r| r.get(4).is_none()) {
-            head = self.call(feature, 0, &[])?;
+            head = self.name_call(feature, 0, &[], deadline)?;
         }
         let Some(head) = head else {
             return Err("读取设备名超时".into());
@@ -379,12 +418,15 @@ impl Hidpp {
             return Err("读取设备名的应答过短".into());
         };
         let len = len as usize;
+        if len > NAME_MAX {
+            return Err(format!("设备名长度异常（{len} 字节）"));
+        }
         let mut bytes = Vec::with_capacity(len);
         let mut off = 0usize;
         while off < len {
-            let mut r = self.call(feature, 1, &[off as u8])?;
+            let mut r = self.name_call(feature, 1, &[off as u8], deadline)?;
             if r.as_ref().is_some_and(|r| r.get(4..7).is_none()) {
-                r = self.call(feature, 1, &[off as u8])?;
+                r = self.name_call(feature, 1, &[off as u8], deadline)?;
             }
             let Some(r) = r else {
                 return Err("读取设备名超时".into());
@@ -399,6 +441,71 @@ impl Hidpp {
         }
         let end = bytes.iter().position(|&c| c == 0).unwrap_or(bytes.len());
         Ok(String::from_utf8_lossy(&bytes[..end]).trim().to_string())
+    }
+
+    /// 受总预算约束的一次名字分片请求。
+    fn name_call(
+        &mut self,
+        feature: u8,
+        func: u8,
+        params: &[u8],
+        deadline: Instant,
+    ) -> Result<Option<Vec<u8>>, String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err("读取设备名超时".into());
+        }
+        let ms = (left.as_millis() as u32).clamp(1, TIMEOUT_MS);
+        self.call_within(feature, func, params, ms)
+    }
+
+    /// 周期性核对接收器上报的设备名。
+    ///
+    /// 布局（扇区偏移、CRC、档位地址）是按型号验证的；接收器换配另一只
+    /// 鼠标后，USB 句柄和 feature 索引仍可能可用，但布局已经不能代表它。
+    /// 读名字失败只让写入暂时失效（可能是休眠），名字真的变了才终止会话。
+    fn check_identity(&mut self, force: bool) {
+        if self.identity_mismatch {
+            return;
+        }
+        let Some(fi) = self.f_name else {
+            return;
+        };
+        // 没有名字的设备无从复核；不能因此把可写设备全部禁掉。
+        if self.name.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        if !force && now < self.identity_due {
+            return;
+        }
+        self.identity_due = now + IDENTITY_EVERY;
+        match self.read_name(fi) {
+            Ok(name) if name.eq_ignore_ascii_case(&self.name) => self.identity_ok = true,
+            Ok(name) => {
+                self.identity_mismatch = true;
+                self.identity_ok = false;
+                // 旧设备的布局和待落盘状态都不能套到新设备上。
+                self.layout = None;
+                self.profile_sector = None;
+                self.pending_default = None;
+                self.pending_restore = None;
+                self.save_failures = 0;
+                self.save_retry_at = None;
+                self.save_error = None;
+                self.limits.dpi = (GENERIC_DPI_MIN, GENERIC_DPI_MAX);
+                crate::log::line(
+                    "WARN",
+                    &format!(
+                        "接收器上的设备已从「{}」变为「{}」，已停止读写；请重新插拔接收器",
+                        self.name, name
+                    ),
+                );
+                self.name = name;
+            }
+            // 休眠/超时：不能据此断定换了设备，但下次写入前必须复核成功。
+            Err(_) => self.identity_ok = false,
+        }
     }
 
     fn read_dpi(&mut self, feature: u8) -> Result<u16, String> {
@@ -442,6 +549,7 @@ impl Hidpp {
         sector: u16,
     ) -> Result<Vec<u8>, String> {
         let mut out = Vec::with_capacity(layout.sector_len);
+        let deadline = Instant::now() + Duration::from_millis(SECTOR_BUDGET_MS);
         for off in sector_read_offsets(layout) {
             let tail = off == layout.tail_read_at;
             let timeout = if tail {
@@ -449,11 +557,17 @@ impl Hidpp {
             } else {
                 "读取配置扇区超时"
             };
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err("读取配置扇区超时".into());
+            }
+            let ms = (left.as_millis() as u32).clamp(1, TIMEOUT_MS);
             let r = self
-                .call(
+                .call_within(
                     fi,
                     5,
                     &[hi(sector), lo(sector), hi(off as u16), lo(off as u16)],
+                    ms,
                 )?
                 .ok_or_else(|| timeout.to_string())?;
             // 尾读开头与上一块重叠的字节已经在 `out` 里了。
@@ -478,24 +592,49 @@ impl Hidpp {
         fi: u8,
         sector: u16,
         data: &[u8],
-    ) -> Result<(), String> {
+    ) -> Result<(), WriteError> {
         let n = data.len();
         if n == 0 {
-            return Err("扇区数据为空".into());
+            return Err(WriteError::Rejected("扇区数据为空".into()));
         }
         let start = [hi(sector), lo(sector), 0, 0, hi(n as u16), lo(n as u16)];
-        self.call(fi, 6, &start)?
-            .ok_or_else(|| "开始写扇区失败".to_string())?;
+        // startWrite 还没写任何数据块：发送失败或设备明确回错误帧时设备状态
+        // 未变，必须归 `Rejected`；只有“命令可能已送达但没应答”才保守地算
+        // 未确认。
+        match self.call(fi, 6, &start) {
+            Ok(Some(_)) => {}
+            Ok(None) => {
+                return Err(WriteError::Unconfirmed(
+                    "开始写扇区失败（设备无应答）".into(),
+                ))
+            }
+            // 发送超时可能已经送达，保守算未确认；明确的发送失败/设备错误帧
+            // 才归拒绝。
+            Err(e) if e.contains("超时") => return Err(WriteError::Unconfirmed(e)),
+            Err(e) => return Err(WriteError::Rejected(e)),
+        }
+        // 从这里开始已经进入写序列，任何失败都可能落盘，统一归 `Unconfirmed`。
         // 末块可以短于块大小（255 = 15×16 + 15，实测被设备接受）。切块
         // 规则在 `block_ranges` 里单独钉死：以前的循环条件写成 `o < n - 1`，
         // 在 n % 16 == 1 时会把最后一个字节整个漏掉。
         for chunk in block_ranges(n, layout.write_chunk) {
-            self.call(fi, 7, &data[chunk])?
-                .ok_or_else(|| "写入配置块失败".to_string())?;
+            match self.call(fi, 7, &data[chunk]) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return Err(WriteError::Unconfirmed(
+                        "写入配置块失败（设备无应答）".into(),
+                    ))
+                }
+                Err(e) => return Err(WriteError::Unconfirmed(e)),
+            }
         }
-        self.call(fi, 8, &[])?
-            .ok_or_else(|| "提交配置扇区失败".to_string())?;
-        Ok(())
+        match self.call(fi, 8, &[]) {
+            Ok(Some(_)) => Ok(()),
+            Ok(None) => Err(WriteError::Unconfirmed(
+                "提交配置扇区失败（设备无应答）".into(),
+            )),
+            Err(e) => Err(WriteError::Unconfirmed(e)),
+        }
     }
 
     fn load_profile(&mut self, layout: &HidppLayout) -> Result<(), String> {
@@ -513,20 +652,27 @@ impl Hidpp {
 
     /// Reads the sector, lets `edit` change it, and writes it back only when
     /// something actually differs — every write costs an erase cycle.
-    fn update_profile<F>(&mut self, layout: &HidppLayout, edit: F) -> Result<(), String>
+    fn update_profile<F>(&mut self, layout: &HidppLayout, edit: F) -> Result<(), WriteError>
     where
         F: FnOnce(&mut [u8]) -> bool,
     {
         let (fi, sector) = match (self.f_onboard, self.profile_sector) {
             (Some(fi), Some(s)) => (fi, s),
-            _ => return Err("设备没有板载配置".into()),
+            _ => return Err(WriteError::Rejected("设备没有板载配置".into())),
         };
-        let mut data = self.read_sector(layout, fi, sector)?;
+        // 从这里到 `write_sector` 之前都还没碰设备，失败必须归为 `Rejected`：
+        // 上层会立刻纠正界面；归成 `Unconfirmed` 会让用户看到一次不存在的
+        // 写入风险，还会触发只读恢复流程。
+        let mut data = self
+            .read_sector(layout, fi, sector)
+            .map_err(WriteError::Rejected)?;
         // 写入是整扇区覆盖：读回的数据一旦损坏，重算 CRC 只会把它“洗白”，
         // 再把坏数据连同其他字段一起写进设备。所以先验证原 CRC，不匹配就
         // 拒绝这次写入。
         if !sector_crc_valid(&data) {
-            return Err("配置扇区 CRC 校验失败，已拒绝写入".into());
+            return Err(WriteError::Rejected(
+                "配置扇区 CRC 校验失败，已拒绝写入".into(),
+            ));
         }
         // 提交后回读要拿它做差异定位：只重读真正改动过的那几块。
         let before = data.clone();
@@ -545,7 +691,9 @@ impl Hidpp {
         // 否则这次会以错误的实时值为基准，把错误状态固化下来。
         self.settle_pending_restore();
         if self.pending_restore.is_some() {
-            return Err("上一次写入后的 DPI 尚未恢复，请稍后重试".into());
+            return Err(WriteError::Rejected(
+                "上一次写入后的 DPI 尚未恢复，请稍后重试".into(),
+            ));
         }
         // 物理按键切档不经过 pending_default；提交整扇区会让固件按旧默认
         // 档位重载传感器。先记下实时 DPI，写完放回去，否则改回报率这类
@@ -554,7 +702,7 @@ impl Hidpp {
         // 读不到实时 DPI 就不知道这次提交会不会改掉传感器：宁可拒绝写入，
         // 也不能在运行态未知的情况下提交扇区还报成功。
         let live = match self.f_dpi {
-            Some(fi) => Some(self.read_dpi(fi)?),
+            Some(fi) => Some(self.read_dpi(fi).map_err(WriteError::Rejected)?),
             None => None,
         };
         stamp_crc(&mut data);
@@ -563,9 +711,16 @@ impl Hidpp {
         // 一起丢掉——否则设备停在默认档位的 DPI 上，界面却还显示用户刚选的
         // 那一档，后面的轮询也没有可补偿的目标。
         if let Err(e) = self.write_sector(layout, fi, sector, &data) {
-            if let Some(live) = live {
-                if let Err(restore) = self.defer_live_dpi(live) {
-                    return Err(format!("{e}；恢复实时 DPI 失败：{restore}"));
+            // 只有已经进入写序列的失败才需要补偿实时 DPI；startWrite 被
+            // 明确拒绝时设备状态未变，不用再写一次传感器。
+            if matches!(&e, WriteError::Unconfirmed(_)) {
+                if let Some(live) = live {
+                    if let Err(restore) = self.defer_live_dpi(live) {
+                        return Err(WriteError::Unconfirmed(format!(
+                            "{}；恢复实时 DPI 失败：{restore}",
+                            e.message()
+                        )));
+                    }
                 }
             }
             return Err(e);
@@ -594,7 +749,7 @@ impl Hidpp {
             }
         }
         match error {
-            Some(e) => Err(e),
+            Some(e) => Err(WriteError::Unconfirmed(e)),
             None => Ok(()),
         }
     }
@@ -762,7 +917,8 @@ impl Hidpp {
             }
             data[layout.default_index_at] = idx;
             true
-        })?;
+        })
+        .map_err(|e| e.message().to_string())?;
         self.default_index = idx;
         self.pending_default = None;
         self.clear_save_failure();
@@ -790,6 +946,12 @@ impl Hidpp {
             return;
         }
         if let Err(e) = self.flush_default_stage(layout) {
+            // 扇区已经落盘、只是提交后的实时 DPI 没恢复：`pending_default`
+            // 已被 update_profile 清掉，这不是“尚未保存”，不能让界面在
+            // 断电提示里撒谎。DPI 恢复由 pending_restore 单独补偿。
+            if self.pending_default.is_none() {
+                return;
+            }
             self.save_failures = self.save_failures.saturating_add(1);
             // 5s、10s、20s、40s，之后每分钟一次；设备休眠时不要每轮都写 EEPROM。
             let shift = self.save_failures.saturating_sub(1).min(4);
@@ -842,12 +1004,12 @@ impl Hidpp {
 /// 一帧长报文：`11 devIdx feature (func<<4|swid) params…`。
 ///
 /// 参数超过 16 字节时截断，而不是越界 panic：长帧只有这么多载荷。
-fn build_frame(dev_idx: u8, feature: u8, func: u8, params: &[u8]) -> [u8; REPORT_LEN] {
+fn build_frame(dev_idx: u8, feature: u8, func: u8, sw_id: u8, params: &[u8]) -> [u8; REPORT_LEN] {
     let mut f = [0u8; REPORT_LEN];
     f[0] = 0x11;
     f[1] = dev_idx;
     f[2] = feature;
-    f[3] = (func << 4) | SW_ID;
+    f[3] = (func << 4) | (sw_id & 0x0F);
     for (i, b) in params.iter().take(REPORT_LEN - 4).enumerate() {
         f[4 + i] = *b;
     }
@@ -964,6 +1126,10 @@ pub fn crc16(data: &[u8]) -> u16 {
 /// 不能用于写后确认以外的“顺手补写”场景：这个函数本身不补 DPI、不落档位。
 /// `prefer_pending` 只影响“当前档位”的推断，不会向设备发写命令。
 fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, String> {
+    dev.check_identity(false);
+    if dev.identity_mismatch {
+        return Err("接收器上的设备已更换，请重新插拔接收器".into());
+    }
     let caps = dev.current_caps();
     if let Some(layout) = dev.layout {
         dev.load_profile(layout)?;
@@ -1019,18 +1185,34 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Stri
 
 impl Driver for Hidpp {
     fn snapshot(&mut self) -> Result<Snapshot, String> {
-        // 先补完上一次没恢复的 DPI，再把待落默认档位写掉：这样下面读到的
-        // index、当前 DPI 都是同一次写入之后的状态，不会一会儿新一会儿旧。
-        self.settle_pending_restore();
-        self.settle_default_stage();
+        // 身份复核必须在任何补写之前：换配设备后旧布局的地址不再可信。
+        // 只按 30 秒周期复核；失败后不在这里反复强制重读（休眠设备会
+        // 被每次快照拖慢），写入路径 apply_batch 会强制复核。
+        self.check_identity(false);
+        if self.identity_mismatch {
+            return Err("接收器上的设备已更换，请重新插拔接收器".into());
+        }
+        // 身份未确认（可能只是休眠）时只读不写，待落盘状态留到复核成功。
+        if self.identity_ok {
+            // 先补完上一次没恢复的 DPI，再把待落默认档位写掉：这样下面读到的
+            // index、当前 DPI 都是同一次写入之后的状态，不会一会儿新一会儿旧。
+            self.settle_pending_restore();
+            self.settle_default_stage();
+        }
         read_snapshot(self, true)
     }
 
     fn battery(&mut self) -> Result<Option<u8>, String> {
         // 浮窗模式下全量读是停掉的，电量这条 20 秒的心跳就成了唯一会定期
         // 经过驱动的地方——待落的档位和没恢复的 DPI 都在这里补。
-        self.settle_pending_restore();
-        self.settle_default_stage();
+        self.check_identity(false);
+        if self.identity_mismatch {
+            return Err("接收器上的设备已更换，请重新插拔接收器".into());
+        }
+        if self.identity_ok {
+            self.settle_pending_restore();
+            self.settle_default_stage();
+        }
         let Some(fi) = self.f_battery else {
             return Ok(None);
         };
@@ -1053,6 +1235,19 @@ impl Driver for Hidpp {
         cmds: &[Cmd],
         snap: &mut Snapshot,
     ) -> Result<WriteOutcome, WriteError> {
+        // 写入前必须确认接收器上仍是打开时那台设备。上次复核失败（休眠、
+        // 超时）时强制再试一次；仍失败就拒绝，宁可让用户重试也不能写错设备。
+        self.check_identity(!self.identity_ok);
+        if self.identity_mismatch {
+            return Err(WriteError::Rejected(
+                "接收器上的设备已更换，已拒绝写入；请重新插拔接收器".into(),
+            ));
+        }
+        if !self.identity_ok {
+            return Err(WriteError::Rejected(
+                "无法确认接收器上仍是同一台设备，已拒绝写入".into(),
+            ));
+        }
         let Some(layout) = self.layout else {
             // 未验证布局只能改当前 DPI，没有扇区可合批。先把整批校验完再动
             // 设备：`Rejected` 的契约是“设备状态未变”，先写了半批再报拒绝
@@ -1092,7 +1287,19 @@ impl Driver for Hidpp {
         // 校验与执行分开：任何一条命令非法都要在写设备之前拒绝。
         for cmd in cmds {
             match *cmd {
-                Cmd::Refresh | Cmd::Activate(_) => {}
+                Cmd::Refresh => {}
+                Cmd::Activate(stage) => {
+                    if self.f_dpi.is_none() {
+                        return Err(WriteError::Rejected("该设备不支持调整 DPI".into()));
+                    }
+                    // 未配置的档位没有可切换的 DPI；以前执行阶段会静默跳过，
+                    // 用户点了档位却没有反应。现在在写设备前明确拒绝。
+                    if stage as usize >= snap.dpi.len() {
+                        return Err(WriteError::Rejected(format!(
+                            "dpi stage {stage} 尚未配置"
+                        )));
+                    }
+                }
                 Cmd::Dpi(stage, _) => {
                     if self.f_dpi.is_none() {
                         return Err(WriteError::Rejected("该设备不支持调整 DPI".into()));
@@ -1104,6 +1311,13 @@ impl Driver for Hidpp {
                         return Err(WriteError::Rejected(format!(
                             "dpi stage {stage} out of range (0..{})",
                             layout.stages
+                        )));
+                    }
+                    // 扇区里可能有尾部为 0 的未配置档位；写它们会让快照和
+                    // 扇区失去对应关系，也会让随后的 Activate 找不到 DPI。
+                    if stage as usize >= snap.dpi.len() {
+                        return Err(WriteError::Rejected(format!(
+                            "dpi stage {stage} 尚未配置"
                         )));
                     }
                 }
@@ -1149,7 +1363,8 @@ impl Driver for Hidpp {
                     sector_touched = true;
                 }
                 Cmd::Activate(i) => {
-                    let idx = (i as usize).min(dpi.len().saturating_sub(1));
+                    // 校验阶段已拒绝越界档位，这里不再 clamp。
+                    let idx = i as usize;
                     let Some(v) = dpi.get(idx).copied() else {
                         continue;
                     };
@@ -1194,8 +1409,7 @@ impl Driver for Hidpp {
                     }
                 }
                 changed
-            })
-            .map_err(WriteError::Unconfirmed)?;
+            })?;
         }
         self.stages = stages;
         if let Some(ms) = polling {
@@ -1231,6 +1445,22 @@ impl Driver for Hidpp {
     }
 
     fn flush(&mut self) -> Result<(), String> {
+        // 没有待写内容时不碰设备，也不做身份复核：退出路径不该为一个空
+        // 收尾去读一次可能超时的设备名。
+        if self.pending_default.is_none() && self.pending_restore.is_none() {
+            return Ok(());
+        }
+        // 退出路径是身份保护的唯一缺口：有待写内容时强制复核一次，确认
+        // 不了就拒绝写入，避免把旧布局写到接收器换配后的新设备上。
+        self.check_identity(true);
+        if self.identity_mismatch {
+            return Err("接收器上的设备已更换，未保存设备配置".into());
+        }
+        if !self.identity_ok {
+            return Err(
+                "无法确认接收器上仍是同一台设备，未保存设备配置；请重新插拔后重试".into(),
+            );
+        }
         // 退出前能补的先补：没恢复的 DPI 会挡住后续扇区提交，必须排在
         // 待落档位之前。
         self.settle_pending_restore();
@@ -1365,12 +1595,12 @@ mod tests {
     /// 超长截断而不是越界。
     #[test]
     fn build_frame_encodes_header_and_truncates_params() {
-        let f = build_frame(2, 0x21, 3, &[0xAA, 0xBB]);
+        let f = build_frame(2, 0x21, 3, SW_ID, &[0xAA, 0xBB]);
         assert_eq!(&f[..4], &[0x11, 2, 0x21, (3 << 4) | SW_ID]);
         assert_eq!(&f[4..6], &[0xAA, 0xBB]);
         assert!(f[6..].iter().all(|&b| b == 0));
 
-        let f = build_frame(1, 0x81, 7, &[0x7F; 20]);
+        let f = build_frame(1, 0x81, 7, SW_ID, &[0x7F; 20]);
         assert_eq!(f.len(), REPORT_LEN);
         assert!(f[4..].iter().all(|&b| b == 0x7F));
     }
@@ -1668,6 +1898,10 @@ mod tests {
             save_failures: 0,
             save_retry_at: None,
             save_error: None,
+            identity_due: Instant::now() + IDENTITY_EVERY,
+            identity_ok: true,
+            identity_mismatch: false,
+            sw_id: SW_ID,
         }
     }
 
@@ -1798,7 +2032,8 @@ mod tests {
                 true
             })
             .unwrap_err();
-        assert!(err.contains("读取 DPI"), "{err}");
+        assert!(matches!(&err, WriteError::Rejected(_)), "{err:?}");
+        assert!(err.message().contains("读取 DPI"), "{err:?}");
         let s = state.lock().unwrap();
         assert_eq!(s.sector_writes, 0, "读不到实时 DPI 时不能提交扇区");
         assert!(
@@ -1820,7 +2055,7 @@ mod tests {
                 true
             })
             .unwrap_err();
-        assert!(err.contains("配置已写入"), "{err}");
+        assert!(err.message().contains("配置已写入"), "{err:?}");
         assert_eq!(dev.pending_restore, Some(800));
 
         {
@@ -1851,7 +2086,8 @@ mod tests {
                 true
             })
             .unwrap_err();
-        assert!(err.contains("提交配置扇区失败"), "{err}");
+        assert!(matches!(&err, WriteError::Unconfirmed(_)), "{err:?}");
+        assert!(err.message().contains("提交配置扇区失败"), "{err:?}");
 
         assert_eq!(dev.pending_restore, None, "当场恢复成功就不该留尾巴");
         let s = state.lock().unwrap();
@@ -1877,7 +2113,7 @@ mod tests {
                 true
             })
             .unwrap_err();
-        assert!(err.contains("恢复实时 DPI 失败"), "{err}");
+        assert!(err.message().contains("恢复实时 DPI 失败"), "{err:?}");
         assert_eq!(dev.pending_restore, Some(800));
 
         state.lock().unwrap().dpi_set_fails = false;
@@ -2098,7 +2334,7 @@ mod tests {
             .apply_batch(&[Cmd::Dpi(0, 900), Cmd::Dpi(9, 900)], &mut snap)
             .unwrap_err();
 
-        assert!(matches!(err, WriteError::Rejected(_)));
+        assert!(matches!(&err, WriteError::Rejected(_)));
         assert_eq!(snap.dpi, before, "拒绝后快照不能留下乐观值");
         assert_eq!(dev.stages, stages_before, "驱动缓存也不能提前改");
         let s = state.lock().unwrap();
