@@ -60,5 +60,7 @@ jobs:
               '--title', "PeriphHub ${{ github.ref_name }}",
               '--generate-notes'
           )
+          # 0.3.0-beta.1 这类预发布不能顶掉 Latest；tag 里带连字符就标 prerelease。
+          if ("${{ github.ref_name }}" -match '-') { $ghArgs += '--prerelease' }
           gh @ghArgs
           if ($LASTEXITCODE -ne 0) { throw 'gh release create 失败' }
