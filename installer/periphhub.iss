@@ -1,7 +1,7 @@
 ; PeriphHub Windows 安装包脚本（Inno Setup 6.5+）
 ; 版本号由调用方传入：ISCC /DAppVersion=x.y.z（scripts\package.ps1 会自动传），
 ; 编译前请先执行 cargo build --release。
-; 编译：ISCC.exe /DAppVersion=0.2.2 installer\periphhub.iss
+; 编译：ISCC.exe /DAppVersion=0.3.0-beta.1 /DAppVersionNumeric=0.3.0.0 installer\periphhub.iss
 ;      →  dist\PeriphHub-v<版本>-win-x64-setup.exe
 
 #define MyAppName "PeriphHub"
@@ -11,6 +11,10 @@
   #error 请通过 ISCC /DAppVersion=x.y.z 编译，或直接使用 scripts\package.ps1
 #endif
 #define MyAppVersion AppVersion
+; 预发布版本（0.3.0-beta.1）不能直接作为数字版本资源，打包脚本另传一份。
+#ifndef AppVersionNumeric
+  #define AppVersionNumeric "0.0.0.0"
+#endif
 
 [Setup]
 ; AppId 为本次安装的稳定标识，卸载/升级都靠它匹配，不要改动
@@ -18,6 +22,7 @@ AppId={{6260BC9C-B0BC-4DED-8CBC-DBE6CD542762}
 AppName={#MyAppName}
 AppVersion={#MyAppVersion}
 AppVerName={#MyAppName} v{#MyAppVersion}
+VersionInfoVersion={#AppVersionNumeric}
 AppPublisher=qiuyongjun
 AppPublisherURL=https://github.com/qiuyongjun/PeriphHub
 AppSupportURL=https://github.com/qiuyongjun/PeriphHub/issues
@@ -51,6 +56,7 @@ Source: "..\target\release\PeriphHubDiagnose.exe"; DestDir: "{app}"; Flags: igno
 Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CONTRIBUTING.md"; DestDir: "{app}"; Flags: ignoreversion
+Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\docs\RUN.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 Source: "..\docs\devices.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 

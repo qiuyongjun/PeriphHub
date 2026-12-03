@@ -6,6 +6,10 @@
 [![License](https://img.shields.io/github/license/qiuyongjun/PeriphHub)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 
+> **v0.3.0-beta.1 基础设施预览**：新增只读诊断 CLI、设备支持矩阵、注册表/能力模型和协议回放测试。
+> GPW/GPX 尚未完成真机验证，不在本版支持列表内；VT1 Pro / G304 的读写能力与 0.2.6 相同。
+> 变更明细见 [CHANGELOG.md](CHANGELOG.md)。
+
 <p align="center">
   <img src="docs/images/main.png" alt="设备工作台">
 </p>
@@ -29,6 +33,7 @@
 - **系统指针**：指针速度、滚轮行数、整屏滚动。
 - **托盘与自启动**：托盘菜单切换主界面 / 浮窗、主题、开机自启动、重新扫描；浮窗模式下只剩托盘图标。
 - **深色 / 浅色主题**：主界面和浮窗共用一套配色。
+- **只读诊断**：`PeriphHubDiagnose` 一条命令枚举设备并生成脱敏 JSON 报告；未知设备不发送厂商命令。
 
 ## 界面
 
@@ -108,14 +113,14 @@ cargo build --release        # 产物：PeriphHub.exe 与 PeriphHubDiagnose.exe
 版本号只在 `Cargo.toml` 维护。改完版本号提交，然后打 tag：
 
 ```powershell
-git tag v0.2.0
-git push origin v0.2.0
+git tag v0.3.0-beta.1
+git push origin v0.3.0-beta.1
 ```
 
 推送 `v*` tag 后，GitHub Actions 会跑测试、构建、生成带校验和的 zip 并创建 Release。
 本地手动打包：`pwsh scripts/package.ps1`（产物在 `dist\`，加 `-SkipBuild` 可复用已有构建）。
 
-> tag 必须和 `Cargo.toml` 的版本一致（`v0.2.0` ↔ `version = "0.2.0"`），否则工作流会失败。
+> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.1` ↔ `version = "0.3.0-beta.1"`），否则工作流会失败。
 
 ## 许可证
 

@@ -31,7 +31,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force | Out-Null
 
     Copy-Item $exe, $diagnose $stage
-    Copy-Item 'README.md', 'LICENSE', 'CONTRIBUTING.md' $stage
+    Copy-Item 'README.md', 'LICENSE', 'CONTRIBUTING.md', 'CHANGELOG.md' $stage
     Copy-Item 'docs\RUN.md', 'docs\devices.md' (Join-Path $stage 'docs')
 
     $zip = Join-Path $dist "$name.zip"
@@ -64,7 +64,12 @@ try {
     $setupExe = $null
     if ($iscc) {
         Write-Host "使用 ISCC 编译安装包：$iscc"
-        & $iscc "/DAppVersion=$Version" (Join-Path $root 'installer\periphhub.iss')
+        # Windows 文件版本只接受数字：0.3.0-beta.1 需要单独传 0.3.0.0。
+        $versionParts = $Version -split '[.\-+]'
+        $numericVersion = if ($versionParts.Count -ge 3) {
+            '{0}.{1}.{2}.0' -f $versionParts[0], $versionParts[1], $versionParts[2]
+        } else { '0.0.0.0' }
+        & $iscc "/DAppVersion=$Version" "/DAppVersionNumeric=$numericVersion" (Join-Path $root 'installer\periphhub.iss')
         if ($LASTEXITCODE -ne 0) { throw 'Inno Setup 编译失败' }
         $setupExe = Join-Path $dist "PeriphHub-v$Version-win-x64-setup.exe"
         if (-not (Test-Path $setupExe)) { throw "安装包未生成：$setupExe" }

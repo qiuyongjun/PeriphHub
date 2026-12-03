@@ -4,7 +4,7 @@
 
 ## 2026-12-03：P0 读写回归
 
-环境：Windows 10.0.19045，PeriphHub 0.2.6 工作树（P1–P4 + P2 复核修复）。
+环境：Windows 10.0.19045，PeriphHub 0.2.6 工作树（P1–P4 + P2 复核修复；随后仅改版本号发布为 `0.3.0-beta.1`）。
 命令均在退出 PeriphHub 后执行。
 
 ### Logitech G304（Lightspeed 接收器 `046D:C53F`）
