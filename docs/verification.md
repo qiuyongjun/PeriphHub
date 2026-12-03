@@ -27,9 +27,9 @@
 
 ### Rapoo VT1 Pro（有线 `24AE:4414`）
 
-本机 USB 通道不支持 overlapped 读取，默认驱动路径连续超时。设置
-`PERIPHHUB_RAPOO_LEGACY_READ=1` 后走 `HidD_GetInputReport`，读取恢复。只读诊断
-CLI 按设计拒绝回退到无超时的同步读取，因此该设备在本机的 `inspect` 返回 unknown；
+本机 USB 通道不支持 overlapped 读取，默认驱动路径连续超时。旧版需要
+`PERIPHHUB_RAPOO_LEGACY_READ=1` 才能走控制端点；当前版本会在连续超时后自动探测并
+切换。只读诊断 CLI 按设计拒绝回退，因此该设备在本机的 `inspect` 返回 unknown；
 `list` 的元数据枚举正常。
 
 `cargo run --example rapoo_selftest`（控制端点读取）：
@@ -47,7 +47,12 @@ CLI 按设计拒绝回退到无超时的同步读取，因此该设备在本机�
 - 回报率 1000 → 500 Hz 回读一致，还原 1000 Hz
 - `flush` 后重新读取，DPI 档位、活动档、回报率与基线一致
 
-结论：协议自检与驱动层读、写、提交、回读、还原均通过。
+不设环境变量，再复核自动回退：
+
+- 首次 `snapshot` 约 646–652 ms 返回，DPI、活动档、回报率与基线一致
+- DPI 1600 → 1700 回读一致，还原 1600 回读一致
+
+结论：协议自检、驱动层读写与自动回退均通过；设备已还原到基线。
 
 ### 未完成项
 

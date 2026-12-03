@@ -8,7 +8,7 @@ use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HidD_GetAttributes, HidD_GetInputReport, HidD_SetOutputReport, HIDD_ATTRIBUTES,
+    HidD_GetAttributes, HidD_SetOutputReport, HIDD_ATTRIBUTES,
 };
 use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
@@ -16,6 +16,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_OVERLAPPED, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
+use windows_sys::Win32::System::IO::DeviceIoControl;
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
@@ -43,6 +44,18 @@ const ERROR_OPERATION_ABORTED: u32 = 995;
 const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
+
+/// `CTL_CODE(FILE_DEVICE_KEYBOARD, 104, METHOD_OUT_DIRECT, FILE_ANY_ACCESS)`。
+/// `HidD_GetInputReport` 内部就是这条 IOCTL；这里显式调用是为了把它挂到
+/// overlapped 句柄上，超时后可以取消。
+const IOCTL_HID_GET_INPUT_REPORT: u32 = 0x000B_01A2;
+/// 连续超时几次后试一次控制端点读取：只在设备确实不回中断 IN 报告时命中，
+/// 正常设备不会走到这里。
+const CONTROL_PROBE_AFTER: u32 = 3;
+/// 探测用的短预算；探测失败不能把一次正常读取拖过驱动的 450ms 预算。
+const CONTROL_PROBE_MS: u64 = 150;
+/// 探测失败后的冷却：设备可能只是休眠，醒来后还要有机会自动切换。
+const CONTROL_PROBE_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// 只有“这个集合没有对应端点”才回退。`ERROR_INVALID_PARAMETER` 对写来说
 /// 更可能是报文长度/格式错误，不能据此永久关闭发送超时。
@@ -333,6 +346,86 @@ impl OverlappedHid {
         }
     }
 
+    /// 从控制端点要一份输入报告，带取消超时。
+    ///
+    /// 只给“命令通道不回中断 IN 报告、只认 GET_INPUT_REPORT”的设备用。
+    /// 单独开句柄调用，避免和主 `ReadFile` 抢同一个输入队列。
+    fn control_read(
+        &mut self,
+        report_id: u8,
+        timeout: Duration,
+    ) -> Result<Option<Vec<u8>>, String> {
+        self.reap_abandoned();
+        let (wait_ms, grace_ms) = split_timeout(timeout);
+        unsafe {
+            let event = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
+            if event.is_null() {
+                return Err("创建控制读取事件失败".into());
+            }
+            let mut pending = Box::new(PendingRead {
+                ov: Overlapped {
+                    internal: 0,
+                    internal_high: 0,
+                    offset: 0,
+                    offset_high: 0,
+                    h_event: event,
+                },
+                buf: vec![0u8; self.report_len],
+                event,
+            });
+            pending.buf[0] = report_id;
+            let mut bytes = 0u32;
+            let ok = DeviceIoControl(
+                self.handle,
+                IOCTL_HID_GET_INPUT_REPORT,
+                std::ptr::null(),
+                0,
+                pending.buf.as_mut_ptr() as *mut c_void,
+                pending.buf.len() as u32,
+                &mut bytes,
+                &mut pending.ov as *mut Overlapped as *mut _,
+            );
+            if ok != 0 {
+                return Ok(Some(control_payload(
+                    &pending.buf,
+                    report_id,
+                    self.report_len - 1,
+                )));
+            }
+            let code = GetLastError();
+            if code != ERROR_IO_PENDING {
+                return Err(format!("控制端点读取失败（错误码 {code}）"));
+            }
+            if WaitForSingleObject(event, wait_ms) == 0 {
+                if GetOverlappedResult(self.handle, &mut pending.ov, &mut bytes, 0) == 0 {
+                    return Err("控制端点读取完成失败".into());
+                }
+                return Ok(Some(control_payload(
+                    &pending.buf,
+                    report_id,
+                    self.report_len - 1,
+                )));
+            }
+            // 和 ReadFile 一样：取消后必须确认 IO 真正结束，缓冲才能释放。
+            CancelIo(self.handle);
+            if WaitForSingleObject(event, grace_ms) != 0 {
+                self.abandoned.push(pending);
+                return Ok(None);
+            }
+            if GetOverlappedResult(self.handle, &mut pending.ov, &mut bytes, 0) != 0 {
+                return Ok(Some(control_payload(
+                    &pending.buf,
+                    report_id,
+                    self.report_len - 1,
+                )));
+            }
+            if GetLastError() != ERROR_OPERATION_ABORTED {
+                return Err("控制端点读取取消失败".into());
+            }
+            Ok(None)
+        }
+    }
+
     /// One overlapped write, bounded by `timeout`（包含取消等待）。
     fn write_frame(&mut self, report: &[u8], timeout: Duration) -> Result<(), String> {
         self.reap_abandoned();
@@ -456,6 +549,14 @@ fn split_timeout(timeout: Duration) -> (u32, u32) {
     (total.saturating_sub(grace), grace)
 }
 
+/// 控制端点返回的缓冲区：首字节可能是原样保留的报告 ID，也可能已经被
+/// HID 栈剥掉；两种都兼容，统一裁成协议层的定长帧。
+fn control_payload(buf: &[u8], report_id: u8, payload_len: usize) -> Vec<u8> {
+    let start = usize::from(buf.first() == Some(&report_id));
+    let end = (start + payload_len).min(buf.len());
+    buf[start..end].to_vec()
+}
+
 /// 把 `ReadFile` 的原始帧归一到协议层的应答格式。
 ///
 /// Rapoo 的应答是 32 字节、状态在首字节；带报告 ID 的集合会让 `ReadFile`
@@ -515,8 +616,9 @@ unsafe impl Send for OverlappedHid {}
 ///
 /// 以前这里直接调 `HidD_GetInputReport`：它是同步 IOCTL，没有超时，
 /// 设备卡死时采集线程会永久停在这次调用上，上层所有写入期限、退出预算
-/// 和 `link_alive` 都失效。现在复用 `OverlappedHid` 的 `ReadFile` 路径，
-/// 把超时真正交给内核；长度不符的输入帧继续等待剩余预算。
+/// 和 `link_alive` 都失效。现在优先复用 `OverlappedHid` 的 `ReadFile`
+/// 路径；设备只认控制端点时，自动切到带超时的
+/// `IOCTL_HID_GET_INPUT_REPORT`，两条路径都不会无限等待。
 ///
 /// 协议层的应答以状态字节开头（见 `docs/protocol.md` §2），而带报告 ID 的
 /// 集合会让 `ReadFile` 在输入报告前多放一个 ID 字节。这里统一剥掉前缀，
@@ -526,16 +628,17 @@ pub(crate) struct BlockingHid {
     report_id: u8,
     report_len: usize,
     path: Vec<u16>,
-    /// 该集合不支持 overlapped 读取时，回退到旧的同步查询。
+    /// 该集合不回中断 IN 报告时，改用带超时的控制端点读取。
     fallback: bool,
-    /// 回退路径专用句柄。`HidD_GetInputReport` 不支持 overlapped I/O，
-    /// 不能在 overlapped 句柄上复用。
-    legacy: Option<HANDLE>,
+    /// 回退通道单独开一个 overlapped 句柄：不能和主 `ReadFile` 抢同一个
+    /// 输入队列，也只在确实需要时才打开。
+    control: Option<OverlappedHid>,
+    /// 上一次控制端点探测的时刻；失败后冷却一段时间再试。
+    last_probe: Option<Instant>,
     /// 连续无数据次数，用于提示“可能只支持控制端点”。
     timeouts: u32,
     hinted: bool,
-    /// 只读诊断会话：不允许回退到没有超时的同步查询或同步发送，也不接受
-    /// legacy 开关。
+    /// 只读诊断会话：不允许回退到控制端点读取或同步发送。
     strict: bool,
 }
 
@@ -545,8 +648,8 @@ impl BlockingHid {
     }
 
     /// 只读诊断会话：集合不支持 overlapped 读取时直接失败，而不是切到
-    /// 无超时的 `HidD_GetInputReport`。`PERIPHHUB_RAPOO_LEGACY_READ` 是
-    /// 真机排查用的运行期开关，诊断路径忽略它。
+    /// 控制端点读取。`PERIPHHUB_RAPOO_LEGACY_READ` 是真机排查用的运行期
+    /// 开关，诊断路径忽略它。
     pub(crate) fn open_strict(
         path: &[u16],
         report_id: u8,
@@ -562,7 +665,7 @@ impl BlockingHid {
         strict: bool,
     ) -> Result<Self, String> {
         // 部分只暴露控制端点的设备会让 ReadFile 永远超时；留一个显式开关，
-        // 便于真机排查时强制走旧的同步查询。
+        // 便于真机排查时强制走控制端点，而不是等连续超时后再探测。
         let fallback = !strict
             && std::env::var("PERIPHHUB_RAPOO_LEGACY_READ")
                 .map(|v| v == "1")
@@ -579,7 +682,8 @@ impl BlockingHid {
             report_len,
             path: path.to_vec(),
             fallback,
-            legacy: None,
+            control: None,
+            last_probe: None,
             timeouts: 0,
             hinted: false,
             strict,
@@ -591,11 +695,13 @@ impl BlockingHid {
         if self.timeouts >= 5 && !self.hinted {
             self.hinted = true;
             if self.strict {
-                crate::log::line("WARN", "只读诊断连续读取超时，已停止；不会回退到同步查询");
+                crate::log::line("WARN", "只读诊断连续读取超时，已停止；不会回退到控制端点");
+            } else if self.fallback {
+                crate::log::line("WARN", "控制端点连续读取超时；设备可能休眠，保持在线重试");
             } else {
                 crate::log::line(
                     "WARN",
-                    "连续读取超时；若该设备只支持控制端点，可设置 PERIPHHUB_RAPOO_LEGACY_READ=1 后重启",
+                    "连续读取超时；已尝试控制端点探测，设备可能休眠或不支持中断读取",
                 );
             }
         }
@@ -606,47 +712,16 @@ impl BlockingHid {
         self.inner.ids()
     }
 
-    fn legacy_handle(&mut self) -> Result<HANDLE, String> {
-        if let Some(handle) = self.legacy {
-            return Ok(handle);
+    /// 控制端点读取。第一次需要时才开第二个句柄，避免正常设备多占一个
+    /// 文件对象；读取本身仍然带 overlapped 超时和取消确认。
+    fn control_read(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        if self.control.is_none() {
+            self.control = Some(OverlappedHid::open(&self.path, self.report_len + 1)?);
         }
-        let p = wide_path(&self.path);
-        let handle = unsafe {
-            CreateFileW(
-                p.as_ptr(),
-                GENERIC_READ | GENERIC_WRITE,
-                FILE_SHARE_READ | FILE_SHARE_WRITE,
-                std::ptr::null(),
-                OPEN_EXISTING,
-                0,
-                std::ptr::null_mut(),
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE {
-            return Err("打开设备失败（同步读取回退）".into());
-        }
-        self.legacy = Some(handle);
-        Ok(handle)
-    }
-
-    /// 旧的同步查询。只有 overlapped 读取不被支持时才用；这条路径没有
-    /// 超时，但至少能让只暴露控制端点的设备继续工作。
-    fn legacy_recv(&mut self) -> Result<Option<Vec<u8>>, String> {
-        let handle = self.legacy_handle()?;
-        let mut resp = vec![0u8; self.report_len];
-        resp[0] = self.report_id;
-        let ok = unsafe {
-            HidD_GetInputReport(handle, resp.as_mut_ptr() as *mut c_void, resp.len() as u32)
-        };
-        Ok((ok != 0).then_some(resp))
-    }
-}
-
-impl Drop for BlockingHid {
-    fn drop(&mut self) {
-        if let Some(handle) = self.legacy.take() {
-            unsafe { CloseHandle(handle) };
-        }
+        self.control
+            .as_mut()
+            .expect("control handle just created")
+            .control_read(self.report_id, timeout)
     }
 }
 
@@ -660,7 +735,17 @@ impl HidTransport for BlockingHid {
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
         if self.fallback {
-            return self.legacy_recv();
+            return match self.control_read(timeout) {
+                Ok(Some(frame)) => {
+                    self.timeouts = 0;
+                    Ok(normalize_reply(frame, self.report_id, self.report_len))
+                }
+                Ok(None) => {
+                    self.note_timeout();
+                    Ok(None)
+                }
+                Err(e) => Err(e),
+            };
         }
         let deadline = Instant::now() + timeout;
         loop {
@@ -678,19 +763,52 @@ impl HidTransport for BlockingHid {
                 }
                 Ok(None) => {
                     self.note_timeout();
+                    // 有些设备（本机 VT1 Pro 有线）根本不发中断 IN 报告，
+                    // 只在 GET_INPUT_REPORT 控制请求上回包。连续超时后试一次
+                    // 带超时的控制读取；成功就永久切换，失败冷却后再试。
+                    let probe_due = self
+                        .last_probe
+                        .is_none_or(|t| t.elapsed() >= CONTROL_PROBE_COOLDOWN);
+                    if !self.strict && probe_due && self.timeouts >= CONTROL_PROBE_AFTER {
+                        self.last_probe = Some(Instant::now());
+                        let budget = timeout.min(Duration::from_millis(CONTROL_PROBE_MS));
+                        if let Ok(Some(frame)) = self.control_read(budget) {
+                            if let Some(reply) =
+                                normalize_reply(frame, self.report_id, self.report_len)
+                            {
+                                self.fallback = true;
+                                self.timeouts = 0;
+                                crate::log::line(
+                                    "WARN",
+                                    "设备只认控制端点读取，已切换到带超时的回退通道",
+                                );
+                                return Ok(Some(reply));
+                            }
+                        }
+                    }
                     return Ok(None);
                 }
                 Err(e) => {
                     if self.inner.read_unsupported() {
                         if self.strict {
-                            return Err("该集合不支持带超时的读取，只读诊断不回退到同步查询".into());
+                            return Err("该集合不支持带超时的读取，只读诊断不回退到控制端点".into());
                         }
                         self.fallback = true;
                         crate::log::line(
                             "WARN",
-                            "该设备不支持 overlapped 读取，已回退到 HidD_GetInputReport",
+                            "该设备不支持 overlapped 读取，已切换到带超时的控制端点",
                         );
-                        return self.legacy_recv();
+                        return match self.control_read(timeout) {
+                            Ok(Some(frame)) => {
+                                self.timeouts = 0;
+                                Ok(normalize_reply(frame, self.report_id, self.report_len))
+                            }
+                            Ok(None) => {
+                                self.note_timeout();
+                                Ok(None)
+                            }
+                            Err(e) => Err(e),
+                        };
                     }
                     return Err(e);
                 }
@@ -705,7 +823,7 @@ impl HidTransport for BlockingHid {
 
 #[cfg(test)]
 mod tests {
-    use super::normalize_reply;
+    use super::{control_payload, normalize_reply};
 
     const REPORT_LEN: usize = 32;
     const REPORT_ID: u8 = 0xBA;
@@ -757,6 +875,26 @@ mod tests {
         raw[1] = 1;
         raw[2] = 0x7D;
         assert_eq!(normalize_reply(raw, REPORT_ID, REPORT_LEN), None);
+    }
+
+    /// 控制端点返回时报告 ID 有时还在首字节、有时已被 HID 栈剥掉；
+    /// 两种都要还原成协议层的定长帧。
+    #[test]
+    fn control_payload_accepts_optional_report_id() {
+        let mut raw = vec![0u8; REPORT_LEN + 1];
+        raw[0] = REPORT_ID;
+        raw[1] = 1;
+        raw[2] = 0x7D;
+        let reply = control_payload(&raw, REPORT_ID, REPORT_LEN);
+        assert_eq!(reply.len(), REPORT_LEN);
+        assert_eq!(&reply[..2], &[1, 0x7D]);
+
+        let mut raw = vec![0u8; REPORT_LEN];
+        raw[0] = 1;
+        raw[1] = 0x7D;
+        let reply = control_payload(&raw, REPORT_ID, REPORT_LEN);
+        assert_eq!(reply.len(), REPORT_LEN);
+        assert_eq!(&reply[..2], &[1, 0x7D]);
     }
 
     /// 总超时按“等待数据 + 取消确认”拆分，绝不超出调用方的预算。
