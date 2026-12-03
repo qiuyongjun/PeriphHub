@@ -1,0 +1,90 @@
+# 参与贡献
+
+PeriphHub 是非官方工具：直接通过 USB HID 厂商协议读写外设参数，不装厂商
+驱动。能适配哪些设备、每项功能验证到什么程度，都以真机证据为准；没有证据
+的型号与字段默认只读。例外是已验证接收器上配对的未知鼠标：只开放运行态
+DPI 调整，不写板载配置；其余字段仍保持只读。适配路线与验收标准见
+[docs/open-source-adaptation-plan.md](docs/open-source-adaptation-plan.md)。
+
+## 环境
+
+- Windows 10/11 x64，Rust stable（MSVC 工具链）
+- Visual Studio 生成工具里的“使用 C++ 的桌面开发”
+- 无需管理员权限，构建过程不联网（依赖已锁定）
+
+日常检查与 CI 一致：
+
+```powershell
+cargo fmt --all --check
+cargo clippy --all-targets --locked -- -D warnings
+cargo test --locked
+```
+
+## 模块职责
+
+| 路径 | 职责 |
+| --- | --- |
+| `src/hid.rs` | SetupAPI 枚举、接口识别、设备元数据（不做厂商读写） |
+| `src/driver/` | 协议实现与型号注册表；`registry/` 是支持矩阵的唯一代码来源 |
+| `src/devices.rs` | 设备生命周期：扫描、每设备一个采集线程、写入合并与退出排空 |
+| `src/diagnose.rs` | 只读诊断：元数据报告与白名单读取，GUI/CLI 共用 |
+| `src/ui/` | egui 界面；不直接访问 HID |
+| `src/bin/diagnose.rs` | `PeriphHubDiagnose` CLI 入口 |
+
+型号差异（VID/PID、协议、布局、取值范围、资料来源）只写在
+`src/driver/registry/<厂商>.rs`，不要把寄存器偏移或能力假设写回通用层。
+
+## 两条贡献路径
+
+### 1. 同一协议族的新型号
+
+1. 先用只读诊断拿到设备身份与元数据：
+   `PeriphHubDiagnose list --json --output devices.json`。
+2. 在对应厂商文件里加一条注册项，并在 `docs/devices.md` 登记证据与状态。
+3. 复用现有协议布局前，必须完成真机验证；不能仅凭型号名、VID/PID 或同系列
+   名称认定布局相同。
+4. 一次只开放已经验证的字段：先身份/电量/当前 DPI 等读取，再单项写入，
+   最后才是持久化。
+
+### 2. 新的协议族
+
+1. 在 `src/driver/` 下新建协议模块，在 `registry/` 下新建厂商文件；
+   一次只推进一个协议族。
+2. 在 `tests/fixtures/<协议>/<型号>/<连接方式>/` 放原始报文，按
+   [tests/fixtures/README.md](tests/fixtures/README.md) 标注来源
+   （`capture`/`derived`/`synthetic`），确保脱敏。
+3. 协议解码、异常帧与只读边界都要有回放或假传输测试，不能只靠真机试。
+
+## 真机验证要求
+
+状态按 **型号 × 固件/已验证固件范围 × 连接方式 × 功能** 记录，一个模式
+通过不自动推广到其他模式：
+
+1. 关闭会同时通信的厂商工具，记录固件版本与连接方式，导出初始只读报告。
+2. 读取当前值并保存原值；设备身份与报告是否一致由测试者确认。
+3. 每次只改一个已实现字段，回读并核对实际行为；未编辑字段保持原值。
+4. 对声称可保存的字段完成协议提交，再断电/重连验证。
+5. 恢复原值并回读；失败附报文与结果，不重复写入尝试。
+
+无法完成的检查项保持“未验证”，不影响其他已验证功能。逐项流程见
+[docs/open-source-adaptation-plan.md](docs/open-source-adaptation-plan.md) 第 6 节。
+
+## 资料来源与许可
+
+本项目使用 MIT。移植或参考上游实现时，逐文件确认许可证与署名要求，并在
+PR 里注明来源与提交版本：
+
+- [libratbag](https://github.com/libratbag/libratbag)：MIT
+- [rivalcfg](https://github.com/flozz/rivalcfg)：WTFPL
+- [OpenRazer](https://github.com/openrazer/openrazer)、[ckb-next](https://github.com/ckb-next/ckb-next)：GPL
+
+“参考协议文档”和“复制代码”是两种不同的复用方式，GPL 代码不能直接搬进
+MIT 项目。
+
+## 提交与 PR
+
+- 一个 PR 只做一件事：新协议、新型号、界面修复、测试补充分开提交。
+- PR 里写清：问题/行为、支持范围、资料来源、自动验证结果、真机验证记录
+  和未覆盖项。
+- 设备申请与测试记录请用对应的 issue 模板；诊断报告默认不含 HID 路径、
+  序列号或按键输入，提交前再确认一次。

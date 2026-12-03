@@ -20,7 +20,10 @@
 use std::time::{Duration, Instant};
 
 use super::transport::{HidTransport, OverlappedHid};
-use super::{Caps, Cmd, ConfirmResult, Driver, Limits, Snapshot, WriteError, WriteOutcome};
+use super::{
+    hz_from_interval_ms, interval_ms_from_hz, Access, Caps, Cmd, ConfirmResult, Driver, Limits,
+    Snapshot, WriteError, WriteOutcome,
+};
 
 const REPORT_LEN: usize = 20;
 const SW_ID: u8 = 0x0A;
@@ -117,12 +120,30 @@ pub const G304: HidppLayout = HidppLayout {
 /// 由 `0x1000` 是否出现决定。
 fn caps_for(layout: Option<&HidppLayout>, has_dpi: bool, has_battery: bool) -> Caps {
     let base = layout.map(|l| l.caps).unwrap_or(Caps::MOUSE_DPI);
+    let pick = |access: Access, present: bool| {
+        if present {
+            access
+        } else {
+            Access::NONE
+        }
+    };
     Caps {
-        dpi: base.dpi && has_dpi,
-        dpi_stages: base.dpi_stages && has_dpi,
+        dpi: pick(base.dpi, has_dpi),
+        dpi_stages: pick(base.dpi_stages, has_dpi),
         polling: base.polling,
-        sensor: base.sensor,
-        battery: has_battery,
+        lod: base.lod,
+        motion_sync: base.motion_sync,
+        line_corr: base.line_corr,
+        wave_corr: base.wave_corr,
+        debounce_press: base.debounce_press,
+        debounce_release: base.debounce_release,
+        sleep: base.sleep,
+        // 电量只看 `0x1000` 是否应答；协议没有写入电量的命令。
+        battery: if has_battery {
+            Access::READ_ONLY
+        } else {
+            Access::NONE
+        },
     }
 }
 
@@ -154,7 +175,8 @@ pub struct Hidpp {
     /// 留到下一次周期轮询补偿，不在失败路径里重试：设备休眠或超时时，反复
     /// 读写只会把采集线程卡死在这一个错误上。
     pending_restore: Option<u16>,
-    polling_ms: u8,
+    /// 当前回报率，领域单位 Hz；扇区里存的是整数毫秒间隔。
+    polling_hz: u16,
     /// 是否校验应答里的 swid。由型号的板载布局决定；未知型号沿用标准行为。
     match_swid: bool,
     /// 周期落盘失败后的重试状态：保留待保存档位，按指数退避再试，避免一次
@@ -168,6 +190,9 @@ pub struct Hidpp {
     identity_ok: bool,
     /// 已确认接收器上的设备被更换：本会话拒绝读写，等重新插拔重建 worker。
     identity_mismatch: bool,
+    /// 只读诊断会话：变更路径在驱动边界一律拒绝，传输层也不做无超时的
+    /// 同步发送回退。
+    read_only: bool,
     /// 请求编号（HID++ swid）。轮转而不是固定值，迟到的上一请求应答不会
     /// 被下一条同 feature/function 的请求吃成自己的数据。
     sw_id: u8,
@@ -179,11 +204,59 @@ impl Hidpp {
         layout: Option<&'static HidppLayout>,
         limits: Limits,
     ) -> Result<Hidpp, String> {
-        Self::with_transport(
-            Box::new(OverlappedHid::open(path, REPORT_LEN)?),
-            layout,
-            limits,
-        )
+        Self::open_with(path, layout, limits, false)
+    }
+
+    /// 只读诊断入口：打开只做 feature discovery、名称和扇区读取。`apply` /
+    /// `apply_batch` / `flush` 在驱动边界直接拒绝，传输层也不回退到无超时
+    /// 的同步发送。
+    pub fn open_read_only(
+        path: &[u16],
+        layout: Option<&'static HidppLayout>,
+        limits: Limits,
+    ) -> Result<Hidpp, String> {
+        Self::open_with(path, layout, limits, true)
+    }
+
+    fn open_with(
+        path: &[u16],
+        layout: Option<&'static HidppLayout>,
+        limits: Limits,
+        read_only: bool,
+    ) -> Result<Hidpp, String> {
+        let io: Box<dyn HidTransport> = if read_only {
+            Box::new(OverlappedHid::open_strict(path, REPORT_LEN)?)
+        } else {
+            Box::new(OverlappedHid::open(path, REPORT_LEN)?)
+        };
+        Self::with_transport(io, layout, limits, read_only)
+    }
+
+    /// 只读快照：不补写待落档位、不恢复 DPI（`prefer_pending = false`）。
+    pub fn read_only_snapshot(&mut self) -> Result<Snapshot, String> {
+        read_snapshot(self, false)
+    }
+
+    /// 诊断用：设备是否声明了电量功能。不代表这次查询一定能应答。
+    pub fn has_battery_feature(&self) -> bool {
+        self.f_battery.is_some()
+    }
+
+    /// 只读电量：跳过 `settle_pending_restore` / `settle_default_stage`，
+    /// 诊断会话不得触发任何补偿写入。
+    pub fn read_only_battery(&mut self) -> Result<Option<u8>, String> {
+        self.check_identity(false);
+        if self.identity_mismatch {
+            return Err("接收器上的设备已更换，请重新插拔接收器".into());
+        }
+        let Some(fi) = self.f_battery else {
+            return Ok(None);
+        };
+        let Some(r) = self.call(fi, 0, &[])? else {
+            return Ok(None);
+        };
+        // [level%, levelStatus, chargingStatus, externalPower]
+        Ok(r.get(4).copied().map(|v| v.min(100)))
     }
 
     /// 用任意传输实现构造驱动：生产走 `open`，测试注入假实现。
@@ -191,6 +264,7 @@ impl Hidpp {
         io: Box<dyn HidTransport>,
         layout: Option<&'static HidppLayout>,
         limits: Limits,
+        read_only: bool,
     ) -> Result<Hidpp, String> {
         let mut dev = Hidpp {
             io,
@@ -207,7 +281,7 @@ impl Hidpp {
             default_index: 0,
             pending_default: None,
             pending_restore: None,
-            polling_ms: 1,
+            polling_hz: 1000,
             match_swid: layout.map(|l| !l.zeroed_reply_swid).unwrap_or(true),
             save_failures: 0,
             save_retry_at: None,
@@ -215,6 +289,7 @@ impl Hidpp {
             identity_due: Instant::now(),
             identity_ok: true,
             identity_mismatch: false,
+            read_only,
             sw_id: SW_ID,
         };
         dev.dev_idx = dev
@@ -282,7 +357,23 @@ impl Hidpp {
         want_feature: u8,
         ms: u32,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.io.send(frame)?;
+        self.send_request(frame)?;
+        self.await_reply(frame, want_feature, ms)
+    }
+
+    /// 只负责把请求交给传输层。发送与等待应答拆开后，调用方才能区分
+    /// “命令没送达”和“送达后没读到应答”，两者的可恢复性不同。
+    fn send_request(&mut self, frame: &[u8; REPORT_LEN]) -> Result<(), String> {
+        self.io.send(frame)
+    }
+
+    /// 等待与请求头匹配的应答；预算按整个请求计算。
+    fn await_reply(
+        &mut self,
+        frame: &[u8; REPORT_LEN],
+        want_feature: u8,
+        ms: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
         let budget = Duration::from_millis(ms as u64);
         let start = Instant::now();
         loop {
@@ -583,6 +674,35 @@ impl Hidpp {
         Ok(out)
     }
 
+    /// 发 startWrite 并按阶段分类错误。
+    ///
+    /// 只有发送阶段明确失败（非超时）或设备回错误帧时，设备状态才确定未变；
+    /// 发送成功后读应答失败同样可能已经送达，必须按未确认处理。
+    fn begin_sector_write(&mut self, feature: u8, params: &[u8]) -> Result<(), WriteError> {
+        let swid = self.next_swid();
+        let f = build_frame(self.dev_idx, feature, 6, swid, params);
+        if let Err(e) = self.send_request(&f) {
+            return Err(if e.contains("超时") {
+                WriteError::Unconfirmed(e)
+            } else {
+                WriteError::Rejected(e)
+            });
+        }
+        match self
+            .await_reply(&f, feature, TIMEOUT_MS)
+            .map_err(WriteError::Unconfirmed)?
+        {
+            Some(r) if r.get(2) == Some(&0xFF) => Err(WriteError::Rejected(format!(
+                "设备返回错误 0x{:02X}",
+                r.get(5).copied().unwrap_or_default()
+            ))),
+            Some(_) => Ok(()),
+            None => Err(WriteError::Unconfirmed(
+                "开始写扇区失败（设备无应答）".into(),
+            )),
+        }
+    }
+
     /// startWrite → `write_chunk`-byte blocks → commit. The sector is only
     /// accepted when its CRC16 (big endian, last two bytes) covers everything
     /// before it.
@@ -598,21 +718,9 @@ impl Hidpp {
             return Err(WriteError::Rejected("扇区数据为空".into()));
         }
         let start = [hi(sector), lo(sector), 0, 0, hi(n as u16), lo(n as u16)];
-        // startWrite 还没写任何数据块：发送失败或设备明确回错误帧时设备状态
-        // 未变，必须归 `Rejected`；只有“命令可能已送达但没应答”才保守地算
-        // 未确认。
-        match self.call(fi, 6, &start) {
-            Ok(Some(_)) => {}
-            Ok(None) => {
-                return Err(WriteError::Unconfirmed(
-                    "开始写扇区失败（设备无应答）".into(),
-                ))
-            }
-            // 发送超时可能已经送达，保守算未确认；明确的发送失败/设备错误帧
-            // 才归拒绝。
-            Err(e) if e.contains("超时") => return Err(WriteError::Unconfirmed(e)),
-            Err(e) => return Err(WriteError::Rejected(e)),
-        }
+        // startWrite 还没写任何数据块：只有发送阶段明确失败或设备回错误帧
+        // 才能断言设备状态未变；发送后没读到应答仍可能已送达，保守算未确认。
+        self.begin_sector_write(fi, &start)?;
         // 从这里开始已经进入写序列，任何失败都可能落盘，统一归 `Unconfirmed`。
         // 末块可以短于块大小（255 = 15×16 + 15，实测被设备接受）。切块
         // 规则在 `block_ranges` 里单独钉死：以前的循环条件写成 `o < n - 1`，
@@ -645,7 +753,7 @@ impl Hidpp {
         let data = self.read_sector(layout, fi, sector)?;
         let profile = parse_profile(&data, layout);
         self.default_index = profile.default_index;
-        self.polling_ms = profile.polling_ms;
+        self.polling_hz = profile.polling_hz;
         self.stages = profile.stages;
         Ok(())
     }
@@ -1065,7 +1173,7 @@ enum SectorEdit {
 struct Profile {
     stages: Vec<u16>,
     default_index: u8,
-    polling_ms: u8,
+    polling_hz: u16,
 }
 
 fn parse_profile(data: &[u8], layout: &HidppLayout) -> Profile {
@@ -1084,8 +1192,8 @@ fn parse_profile(data: &[u8], layout: &HidppLayout) -> Profile {
     Profile {
         stages,
         default_index: data[layout.default_index_at],
-        // 0 会让 snapshot 里 `1000 / polling_ms` 除零。
-        polling_ms: data[layout.report_rate_at].max(1),
+        // 扇区存整数毫秒间隔；0（未设置）按 1000 Hz 处理。
+        polling_hz: hz_from_interval_ms(data[layout.report_rate_at]),
     }
 }
 
@@ -1134,10 +1242,11 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Stri
     if let Some(layout) = dev.layout {
         dev.load_profile(layout)?;
     }
-    let current = match dev.f_dpi {
-        Some(fi) => dev.read_dpi(fi)?,
-        None => *dev.stages.first().unwrap_or(&0),
+    let live = match dev.f_dpi {
+        Some(fi) => Some(dev.read_dpi(fi)?),
+        None => None,
     };
+    let current = live.unwrap_or_else(|| *dev.stages.first().unwrap_or(&0));
     let stages = if dev.stages.is_empty() {
         vec![current]
     } else {
@@ -1166,11 +1275,12 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Stri
     Ok(Snapshot {
         model: dev.name.clone(),
         caps,
-        polling_ms: dev.polling_ms,
+        polling_hz: dev.polling_hz,
         lod: 0,
         motion: false,
         stage_count: stages.len() as u8,
         stage_active: active as u8,
+        dpi_current: live,
         dpi: stages,
         dpi_min: dev.limits.dpi.0,
         dpi_max: dev.limits.dpi.1,
@@ -1235,9 +1345,30 @@ impl Driver for Hidpp {
         cmds: &[Cmd],
         snap: &mut Snapshot,
     ) -> Result<WriteOutcome, WriteError> {
-        // 写入前必须确认接收器上仍是打开时那台设备。上次复核失败（休眠、
-        // 超时）时强制再试一次；仍失败就拒绝，宁可让用户重试也不能写错设备。
-        self.check_identity(!self.identity_ok);
+        if self.read_only {
+            return Err(WriteError::Rejected("只读诊断会话不能写入设备".into()));
+        }
+        // 能力模型就是写入边界：界面按 `Caps` 隐藏控件，但过期页面或程序
+        // 调用仍可能把命令送到这里。先做纯内存的整批校验，连身份复核的
+        // 读包都不发；布局新增 `READ_ONLY` 字段后不会再被写进去。
+        let caps = self.current_caps();
+        for cmd in cmds {
+            if caps.supports(*cmd) {
+                continue;
+            }
+            return Err(WriteError::Rejected(
+                match cmd {
+                    Cmd::Dpi(..) | Cmd::Activate(_) => "该设备不支持调整 DPI",
+                    Cmd::Polling(_) => "该设备不支持调整回报率",
+                    _ => "该设备不支持这个设置",
+                }
+                .into(),
+            ));
+        }
+        // 每批写入前都强制复核。30 秒的周期复核会留下一个窗口：接收器换配
+        // 另一只鼠标后，旧布局仍可能被写进新设备。复核失败就拒绝，宁可让
+        // 用户重试也不能写错设备。
+        self.check_identity(true);
         if self.identity_mismatch {
             return Err(WriteError::Rejected(
                 "接收器上的设备已更换，已拒绝写入；请重新插拔接收器".into(),
@@ -1279,6 +1410,7 @@ impl Driver for Hidpp {
                 snap.dpi = vec![v];
                 snap.stage_count = 1;
                 snap.stage_active = 0;
+                snap.dpi_current = Some(v);
                 return Ok(WriteOutcome::Confirmed);
             }
             return Ok(WriteOutcome::Unchanged);
@@ -1295,9 +1427,7 @@ impl Driver for Hidpp {
                     // 未配置的档位没有可切换的 DPI；以前执行阶段会静默跳过，
                     // 用户点了档位却没有反应。现在在写设备前明确拒绝。
                     if stage as usize >= snap.dpi.len() {
-                        return Err(WriteError::Rejected(format!(
-                            "dpi stage {stage} 尚未配置"
-                        )));
+                        return Err(WriteError::Rejected(format!("dpi stage {stage} 尚未配置")));
                     }
                 }
                 Cmd::Dpi(stage, _) => {
@@ -1316,14 +1446,17 @@ impl Driver for Hidpp {
                     // 扇区里可能有尾部为 0 的未配置档位；写它们会让快照和
                     // 扇区失去对应关系，也会让随后的 Activate 找不到 DPI。
                     if stage as usize >= snap.dpi.len() {
-                        return Err(WriteError::Rejected(format!(
-                            "dpi stage {stage} 尚未配置"
-                        )));
+                        return Err(WriteError::Rejected(format!("dpi stage {stage} 尚未配置")));
                     }
                 }
-                Cmd::Polling(ms) => {
-                    if !self.limits.polling.contains(&ms) {
-                        return Err(WriteError::Rejected("该型号不支持这个回报率".into()));
+                Cmd::Polling(hz) => {
+                    if !self.limits.polling_hz.contains(&hz) {
+                        return Err(WriteError::Rejected(format!("该型号不支持 {hz} Hz")));
+                    }
+                    if interval_ms_from_hz(hz).is_none() {
+                        return Err(WriteError::Rejected(format!(
+                            "{hz} Hz 无法编码成扇区的毫秒间隔"
+                        )));
                     }
                 }
                 // Everything else is hidden by the UI for this device.
@@ -1337,6 +1470,7 @@ impl Driver for Hidpp {
         // `snap` 保持上一份可信值。
         let mut dpi = snap.dpi.clone();
         let mut active = snap.stage_active;
+        let mut live = snap.dpi_current;
         let mut polling = None;
         let mut post_commit_dpi = None;
         let mut sector_touched = false;
@@ -1359,6 +1493,7 @@ impl Driver for Hidpp {
                     // 所以这条实时值排在提交之后执行。
                     if idx == active as usize {
                         post_commit_dpi = Some(v);
+                        live = Some(v);
                     }
                     sector_touched = true;
                 }
@@ -1374,13 +1509,18 @@ impl Driver for Hidpp {
                     self.set_dpi_from_user(v).map_err(WriteError::Unconfirmed)?;
                     self.pending_default = Some(idx as u8);
                     active = idx as u8;
+                    live = Some(v);
                     // 后面的提交会以这个实时值为基准恢复；除非还有更晚的
                     // Dpi 改当前档位，否则不要在提交后再改一次。
                     post_commit_dpi = None;
                 }
-                Cmd::Polling(ms) => {
+                Cmd::Polling(hz) => {
+                    let Some(ms) = interval_ms_from_hz(hz) else {
+                        // 校验阶段已经挡过；这里保持错误类型一致。
+                        return Err(WriteError::Rejected(format!("{hz} Hz 无法编码成毫秒间隔")));
+                    };
                     edits.push(SectorEdit::Byte(layout.report_rate_at, ms));
-                    polling = Some(ms);
+                    polling = Some(hz);
                     sector_touched = true;
                 }
                 // 校验阶段已经挡掉了其余命令。
@@ -1412,8 +1552,8 @@ impl Driver for Hidpp {
             })?;
         }
         self.stages = stages;
-        if let Some(ms) = polling {
-            self.polling_ms = ms;
+        if let Some(hz) = polling {
+            self.polling_hz = hz;
         }
         if let Some(v) = post_commit_dpi {
             self.set_dpi_from_user(v).map_err(WriteError::Unconfirmed)?;
@@ -1421,8 +1561,9 @@ impl Driver for Hidpp {
         // 设备侧到这里全部成功：现在才让快照反映新值。
         snap.dpi = dpi;
         snap.stage_active = active;
-        if let Some(ms) = polling {
-            snap.polling_ms = ms;
+        snap.dpi_current = live;
+        if let Some(hz) = polling {
+            snap.polling_hz = hz;
         }
         Ok(WriteOutcome::Confirmed)
     }
@@ -1445,6 +1586,9 @@ impl Driver for Hidpp {
     }
 
     fn flush(&mut self) -> Result<(), String> {
+        if self.read_only {
+            return Err("只读诊断会话不能保存设备配置".into());
+        }
         // 没有待写内容时不碰设备，也不做身份复核：退出路径不该为一个空
         // 收尾去读一次可能超时的设备名。
         if self.pending_default.is_none() && self.pending_restore.is_none() {
@@ -1457,9 +1601,7 @@ impl Driver for Hidpp {
             return Err("接收器上的设备已更换，未保存设备配置".into());
         }
         if !self.identity_ok {
-            return Err(
-                "无法确认接收器上仍是同一台设备，未保存设备配置；请重新插拔后重试".into(),
-            );
+            return Err("无法确认接收器上仍是同一台设备，未保存设备配置；请重新插拔后重试".into());
         }
         // 退出前能补的先补：没恢复的 DPI 会挡住后续扇区提交，必须排在
         // 待落档位之前。
@@ -1530,30 +1672,30 @@ mod tests {
     #[test]
     fn caps_follow_feature_discovery() {
         let none = caps_for(None, false, false);
-        assert!(!none.dpi);
-        assert!(!none.dpi_stages);
-        assert!(!none.polling);
-        assert!(!none.sensor);
-        assert!(!none.battery);
+        assert!(!none.dpi.write);
+        assert!(!none.dpi_stages.write);
+        assert!(!none.polling.write);
+        assert!(!none.has_sensor_settings());
+        assert!(!none.battery.read);
 
         let dpi_only = caps_for(None, true, true);
-        assert!(dpi_only.dpi);
-        assert!(!dpi_only.dpi_stages);
-        assert!(!dpi_only.polling);
-        assert!(dpi_only.battery);
+        assert!(dpi_only.dpi.write);
+        assert!(!dpi_only.dpi_stages.write);
+        assert!(!dpi_only.polling.write);
+        assert!(dpi_only.battery.read);
 
         let full = caps_for(Some(&G304), true, true);
         assert_eq!(full, G304.caps);
-        assert!(full.battery);
+        assert!(full.battery.read);
 
         let no_battery = caps_for(Some(&G304), true, false);
-        assert!(no_battery.dpi_stages);
-        assert!(!no_battery.battery);
+        assert!(no_battery.dpi_stages.write);
+        assert!(!no_battery.battery.read);
 
         let no_dpi = caps_for(Some(&G304), false, true);
-        assert!(!no_dpi.dpi);
-        assert!(!no_dpi.dpi_stages);
-        assert!(no_dpi.polling);
+        assert!(!no_dpi.dpi.write);
+        assert!(!no_dpi.dpi_stages.write);
+        assert!(no_dpi.polling.write);
     }
 
     /// 接收器是通用的：只有 G304 的扇区布局验证过，其他型号必须降级。
@@ -1656,11 +1798,11 @@ mod tests {
         let p = parse_profile(&sector, &G304);
         assert_eq!(p.stages, vec![400, 800, 1600]);
         assert_eq!(p.default_index, 2);
-        assert_eq!(p.polling_ms, 4);
+        assert_eq!(p.polling_hz, 250);
 
         // 回报率为 0 时退化到 1 ms，UI 才不会除零。
         sector[G304.report_rate_at] = 0;
-        assert_eq!(parse_profile(&sector, &G304).polling_ms, 1);
+        assert_eq!(parse_profile(&sector, &G304).polling_hz, 1000);
     }
 
     /// 写完 CRC 之后，改过的扇区必须重新通过校验。
@@ -1698,7 +1840,6 @@ mod tests {
     // ---- 可靠写入的假设备 -------------------------------------------------
 
     use super::super::transport::HidTransport;
-    use crate::driver::G304_LIMITS;
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1888,12 +2029,15 @@ mod tests {
             f_onboard: Some(7),
             profile_sector: Some(1),
             layout: Some(&G304),
-            limits: G304_LIMITS,
+            limits: crate::driver::profile(0x046D, 0xC53F)
+                .and_then(|p| p.driver)
+                .expect("Lightspeed 注册项必须带驱动")
+                .limits,
             stages: vec![400, 800, 1600, 3200, 6400],
             default_index: 0,
             pending_default: None,
             pending_restore: None,
-            polling_ms: 1,
+            polling_hz: 1000,
             match_swid: false,
             save_failures: 0,
             save_retry_at: None,
@@ -1901,6 +2045,7 @@ mod tests {
             identity_due: Instant::now() + IDENTITY_EVERY,
             identity_ok: true,
             identity_mismatch: false,
+            read_only: false,
             sw_id: SW_ID,
         }
     }
@@ -2294,7 +2439,7 @@ mod tests {
             ..Snapshot::default()
         };
         dev.apply_batch(
-            &[Cmd::Dpi(1, 900), Cmd::Dpi(2, 1700), Cmd::Polling(2)],
+            &[Cmd::Dpi(1, 900), Cmd::Dpi(2, 1700), Cmd::Polling(250)],
             &mut snap,
         )
         .unwrap();
@@ -2309,9 +2454,240 @@ mod tests {
             u16::from_le_bytes([s.sector[G304.dpi_at + 4], s.sector[G304.dpi_at + 5]]),
             1700
         );
-        assert_eq!(s.sector[G304.report_rate_at], 2);
-        assert_eq!(dev.polling_ms, 2);
-        assert_eq!(snap.polling_ms, 2);
+        assert_eq!(s.sector[G304.report_rate_at], 4, "扇区仍存毫秒间隔");
+        assert_eq!(dev.polling_hz, 250);
+        assert_eq!(snap.polling_hz, 250);
+    }
+
+    /// 已验证接收器配对的未知鼠标：只开放运行态 DPI 调整，板载档位与
+    /// 回报率保持只读。这是执行方案“未验证默认只读”的产品例外：让没有
+    /// 真机验证过的鼠标也能临时调灵敏度，出问题时靠用户反馈。
+    #[test]
+    fn unknown_paired_mouse_can_only_change_runtime_dpi() {
+        let (io, _state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        dev.layout = None;
+        dev.profile_sector = None;
+        dev.limits.dpi = (GENERIC_DPI_MIN, GENERIC_DPI_MAX);
+        let mut snap = Snapshot {
+            dpi: vec![800],
+            stage_count: 1,
+            stage_active: 0,
+            dpi_current: Some(800),
+            ..Snapshot::default()
+        };
+
+        dev.apply(Cmd::Dpi(0, 1200), &mut snap).unwrap();
+        assert_eq!(snap.dpi, vec![1200]);
+        assert_eq!(snap.dpi_current, Some(1200));
+
+        assert!(matches!(
+            dev.apply(Cmd::Polling(500), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        assert!(matches!(
+            dev.apply(Cmd::Activate(0), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+    }
+
+    /// 写入成功后快照的运行态 DPI 必须跟上：切档和改当前档都会改变传感器值，
+    /// 不能让 `dpi_current` 停留在写之前，否则界面又显示回旧值。
+    #[test]
+    fn applying_dpi_updates_the_live_reading() {
+        let (io, _state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        let mut snap = Snapshot {
+            dpi: vec![400, 800, 1600, 3200, 6400],
+            stage_count: 5,
+            stage_active: 1,
+            dpi_current: Some(800),
+            ..Snapshot::default()
+        };
+
+        dev.apply(Cmd::Activate(2), &mut snap).unwrap();
+        assert_eq!(snap.stage_active, 2);
+        assert_eq!(snap.dpi_current, Some(1600));
+
+        dev.apply(Cmd::Dpi(2, 1700), &mut snap).unwrap();
+        assert_eq!(snap.dpi_current, Some(1700), "改当前档后运行态值要跟上");
+
+        // 改非当前档不影响传感器当前值。
+        dev.apply(Cmd::Dpi(0, 500), &mut snap).unwrap();
+        assert_eq!(snap.dpi_current, Some(1700));
+    }
+
+    /// 布局把字段声明为只读后，写入口必须在发第一帧之前拒绝整批命令：
+    /// 界面会隐藏控件，但过期页面或程序调用不受界面约束。
+    #[test]
+    fn read_only_layout_fields_reject_writes_before_the_device() {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        let mut layout = G304;
+        layout.caps.polling = Access::READ_ONLY;
+        layout.caps.dpi = Access::READ_ONLY;
+        dev.layout = Some(Box::leak(Box::new(layout)));
+        let mut snap = Snapshot {
+            caps: Caps::MOUSE_STAGES,
+            polling_hz: 1000,
+            dpi: vec![400, 800, 1600, 3200, 6400],
+            stage_count: 5,
+            stage_active: 0,
+            dpi_current: Some(400),
+            ..Snapshot::default()
+        };
+
+        let err = dev.apply(Cmd::Polling(500), &mut snap).unwrap_err();
+        assert!(matches!(err, WriteError::Rejected(_)), "{err:?}");
+        let err = dev.apply(Cmd::Dpi(0, 1200), &mut snap).unwrap_err();
+        assert!(matches!(err, WriteError::Rejected(_)), "{err:?}");
+
+        let s = state.lock().unwrap();
+        assert_eq!(s.sector_writes, 0, "拒绝必须发生在写扇区之前");
+        assert!(
+            !s.sent.iter().any(|f| f[2] == 7 && f[3] >> 4 >= 6),
+            "不应发送扇区写命令"
+        );
+        assert_eq!(snap.polling_hz, 1000, "拒绝不能污染快照");
+        assert_eq!(snap.dpi[0], 400);
+    }
+
+    /// 回放电量查询：乱序的陈旧帧和短帧都必须被跳过，只接受 feature 与
+    /// 功能匹配的应答；整个会话没有写入功能。
+    #[test]
+    fn replay_battery_skips_stale_and_short_frames() {
+        let (transport, log) = crate::driver::replay::ReplayTransport::from_fixture(
+            "hidpp/g304/receiver/battery_read.json",
+        );
+        let expected = transport.expected_requests();
+        let mut dev = hidpp_with(Box::new(transport));
+        dev.f_battery = Some(5);
+        assert_eq!(dev.read_only_battery().expect("回放电量"), Some(30));
+        assert_eq!(log.sent().len(), expected, "回放表必须恰好用完");
+        log.assert_hidpp_read_only();
+    }
+
+    /// 错误帧不能被吞成“没有电量”：驱动把它原样报成错误，错误码来自
+    /// 帧里的 params[1]。
+    #[test]
+    fn replay_battery_error_frame_is_reported() {
+        let (transport, log) = crate::driver::replay::ReplayTransport::from_fixture(
+            "hidpp/g304/receiver/battery_error.json",
+        );
+        let mut dev = hidpp_with(Box::new(transport));
+        dev.f_battery = Some(5);
+        let err = dev.read_only_battery().unwrap_err();
+        assert!(err.contains("错误 0x01"), "{err}");
+        log.assert_hidpp_read_only();
+    }
+
+    /// 回放完整只读诊断会话：打开、身份复核、设备名、两块扇区、当前 DPI
+    /// 和电量；全程没有写入功能，快照能给出配对型号与运行态 DPI。
+    #[test]
+    fn replay_read_only_diagnose_session() {
+        let (transport, log) = crate::driver::replay::ReplayTransport::from_fixture(
+            "hidpp/g304/receiver/read_session.json",
+        );
+        let expected = transport.expected_requests();
+        let limits = crate::driver::profile(0x046D, 0xC53F)
+            .and_then(|p| p.driver)
+            .expect("Lightspeed 注册项必须带驱动")
+            .limits;
+        let mut dev = Hidpp::with_transport(Box::new(transport), Some(&G304), limits, true)
+            .expect("回放完整只读会话");
+
+        let snap = dev.read_only_snapshot().expect("回放只读快照");
+        assert_eq!(snap.model, "G304 Lightspeed Wireless Gaming Mouse");
+        assert_eq!(snap.polling_hz, 1000);
+        assert_eq!(snap.dpi, vec![400, 800, 1600, 3200, 6400]);
+        assert_eq!(snap.stage_active, 1);
+        assert_eq!(snap.dpi_current, Some(800));
+        assert_eq!(dev.read_only_battery().expect("回放电量"), Some(30));
+        assert_eq!(log.sent().len(), expected, "回放表必须恰好用完");
+        log.assert_hidpp_read_only();
+    }
+
+    /// 只读诊断入口不得触发补偿写入：即使驱动里还有未落盘档位和未恢复
+    /// DPI，`read_only_snapshot` / `read_only_battery` 也一个写命令都不发。
+    #[test]
+    fn read_only_session_never_writes() {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        dev.pending_default = Some(1);
+        dev.pending_restore = Some(1600);
+        let _ = dev.read_only_snapshot().expect("只读快照");
+        let _ = dev.read_only_battery().expect("只读电量");
+        let s = state.lock().unwrap();
+        assert_eq!(s.sector_writes, 0, "只读会话不能写扇区");
+        assert!(
+            !s.sent.iter().any(|f| f[2] == 7 && f[3] >> 4 >= 6),
+            "只读会话不能发送扇区写命令"
+        );
+    }
+
+    /// 只读会话的权限检查必须落在驱动边界：调用方误用变更路径时，不能
+    /// 有任何写命令发到设备，也不能借 flush 落盘。
+    #[test]
+    fn read_only_session_rejects_writes() {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        dev.read_only = true;
+        let mut snap = Snapshot::default();
+        let before = state.lock().unwrap().sent.len();
+
+        assert!(matches!(
+            dev.apply(Cmd::Dpi(0, 1600), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        assert!(matches!(
+            dev.apply_batch(&[Cmd::Dpi(0, 1600)], &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        dev.pending_default = Some(1);
+        assert!(dev.flush().is_err(), "只读会话不能保存待落盘档位");
+
+        assert_eq!(
+            state.lock().unwrap().sent.len(),
+            before,
+            "只读会话不能发送变更帧"
+        );
+    }
+
+    /// 回报率的扇区编码回归：领域 Hz 写进 report_rate 字节必须仍是整数
+    /// 毫秒，现有四档的发包字节保持不变。
+    #[test]
+    fn polling_rates_keep_the_original_sector_encoding() {
+        for (hz, ms) in [(125u16, 8u8), (250, 4), (500, 2), (1000, 1)] {
+            let (io, state) = FakeIo::new(fake_sector(), 800);
+            let mut dev = test_hidpp(io);
+            let mut snap = Snapshot {
+                dpi: vec![400, 800, 1600, 3200, 6400],
+                stage_count: 5,
+                ..Snapshot::default()
+            };
+            dev.apply_batch(&[Cmd::Polling(hz)], &mut snap).unwrap();
+            let s = state.lock().unwrap();
+            assert_eq!(s.sector[G304.report_rate_at], ms, "{hz} Hz 应写成 {ms} ms");
+        }
+    }
+
+    /// 扇区里的回报率是整数毫秒；2000/4000/8000 Hz 没有对应编码，注册表
+    /// 也没有开放。写入入口必须在碰扇区之前拒绝。
+    #[test]
+    fn rates_above_1000_hz_are_rejected_before_touching_the_sector() {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        let mut snap = Snapshot {
+            dpi: vec![400, 800, 1600, 3200, 6400],
+            stage_count: 5,
+            ..Snapshot::default()
+        };
+        for hz in [2000u16, 4000, 8000] {
+            let err = dev.apply_batch(&[Cmd::Polling(hz)], &mut snap).unwrap_err();
+            assert!(matches!(err, WriteError::Rejected(_)), "{hz} Hz 应拒绝");
+        }
+        assert_eq!(state.lock().unwrap().sector_writes, 0);
+        assert_eq!(snap.polling_hz, 0, "快照保持原值");
     }
 
     /// 整批校验必须在写设备之前完成：一条非法命令既不能留下半批写入，也
@@ -2356,17 +2732,19 @@ mod tests {
             ..Snapshot::default()
         };
         let dpi_before = snap.dpi.clone();
-        snap.polling_ms = 1;
+        snap.polling_hz = 1000;
 
-        let err = dev.apply_batch(&[Cmd::Polling(2)], &mut snap).unwrap_err();
+        let err = dev
+            .apply_batch(&[Cmd::Polling(250)], &mut snap)
+            .unwrap_err();
 
         match err {
             WriteError::Unconfirmed(m) => assert!(m.contains("未落盘"), "{m}"),
             other => panic!("扇区没改必须报未确认，实际 {other:?}"),
         }
-        assert_eq!(snap.polling_ms, 1, "快照不能留下没落盘的乐观值");
+        assert_eq!(snap.polling_hz, 1000, "快照不能留下没落盘的乐观值");
         assert_eq!(snap.dpi, dpi_before);
-        assert_eq!(dev.polling_ms, 1, "驱动缓存也不能提前改");
+        assert_eq!(dev.polling_hz, 1000, "驱动缓存也不能提前改");
     }
 
     /// 回读只覆盖改动的块：改一个字段不该为了校验再读整扇区。
@@ -2380,7 +2758,7 @@ mod tests {
             stage_active: 0,
             ..Snapshot::default()
         };
-        dev.apply_batch(&[Cmd::Polling(2)], &mut snap).unwrap();
+        dev.apply_batch(&[Cmd::Polling(250)], &mut snap).unwrap();
 
         let s = state.lock().unwrap();
         let reads = s

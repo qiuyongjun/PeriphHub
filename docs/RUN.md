@@ -2,7 +2,7 @@
 
 PeriphHub 是一个 Windows 桌面外设配置面板，直接用 USB HID 厂商协议读写鼠标/键盘参数，
 不依赖任何厂商驱动或后台服务。本文覆盖：环境准备、开发运行、打包、首次启动行为、
-配套诊断工具，以及常见的踩坑排查。
+只读诊断工具与开发探针，以及常见的踩坑排查。
 
 ## 最短路径
 
@@ -10,7 +10,7 @@ PeriphHub 是一个 Windows 桌面外设配置面板，直接用 USB HID 厂商�
 cd D:\Project\PeriphHub
 cargo run                                              # 直接跑（需 Windows + Rust 工具链）
 $env:PERIPHHUB_DEMO=1; cargo run                       # 手边没设备，看界面用
-cargo build --release                                  # 出单文件 exe：target\release\PeriphHub.exe
+cargo build --release                                  # 出两个 exe：PeriphHub.exe 与 PeriphHubDiagnose.exe
 ```
 
 三条命令跑通就不用往下看了；设备识别、托盘、自启动这些细节见后面几节。
@@ -118,12 +118,13 @@ pwsh scripts/package.ps1 -SkipBuild  # 复用已有的 release 构建
 
 ```powershell
 cargo test
-# 113 passed; 1 ignored（hid::dump::dump_devices 是手动导出枚举结果用的）
+# 166 passed; 1 ignored（hid::dump::dump_devices 是手动导出枚举结果用的）
 ```
 
 驱动层的写入/确认状态机用假设备覆盖（`FakeIo` / `ScriptIo` / 雷柏的 `FakeIo`），
 包括"提交被接收器吞掉"、"回读只覆盖改动块"、"退出排空保护期内的写入"这些真机上
-很难复现的时序，所以不接硬件也能跑。
+很难复现的时序；真机报文另由 `tests/fixtures/` 的回放传输逐字节比对，所以不接硬件
+也能跑。
 
 ---
 
@@ -300,12 +301,31 @@ DPI 的每一档都能**直接输入**：点上方档位芯片切换要改的那
 
 ---
 
-## 7. 配套诊断工具（examples）
+## 7. 配套工具
 
-`examples/` 下有三个独立的命令行探针，编译方式与主程序一致，用于协议排查和新设备适配。
+### 7.1 PeriphHubDiagnose —— 只读诊断 CLI
+
+发布包自带 `PeriphHubDiagnose.exe`，和主程序共用同一份库（`src/lib.rs`），不经过界面代码。
+设置页「设备检测 → 导出诊断报告」走的是同一个实现，只是固定导出元数据报告。
+
+```powershell
+PeriphHubDiagnose list                            # 只枚举身份，不发厂商命令
+PeriphHubDiagnose list --json --output devices.json
+PeriphHubDiagnose inspect --device 1              # 对 list 里的编号做白名单只读查询
+PeriphHubDiagnose inspect --device 1 --json --output report.json
+```
+
+- `inspect` 查询期间持有设备访问锁：**先退出面板**，也不要同时开两个 `inspect`。
+- 未知型号保持纯元数据，零厂商请求；`inspect` 只读取，不写、不提交、不保存。
+- 报告默认不含 HID 路径、ContainerId、序列号与按键输入，设备用本次运行的会话编号区分。
+- 退出码：`0` 成功，`1` 运行失败，`2` 用法错误。超时/无应答在报告里记为 `unknown`，
+  不算失败；其它错误才是 `failed`。
+- 报告结构版本见 `src/diagnose.rs` 的 `SCHEMA_VERSION`，新增字段不改变旧字段语义。
+
+`examples/` 下另有四个开发探针，编译方式与主程序一致，用于协议排查和新设备适配。
 **运行前先关掉面板**——同一设备共用应答 buffer，两边同时轮询会互相读到对方的应答。
 
-### 7.1 probe —— 枚举 HID 集合与描述符
+### 7.2 probe —— 枚举 HID 集合与描述符
 
 ```powershell
 # 枚举所有 HID 集合、caps、报表描述符，并对厂商集合做只读探测
@@ -320,7 +340,7 @@ cargo run --example probe -- 3554 setfeat   # 对 0xFF04 feature 集合做写入
 cargo run --example probe -- 3554 cmds      # 扫描 feature 命令字
 ```
 
-### 7.2 hidpp —— 罗技 HID++ 2.0 只读探测
+### 7.3 hidpp —— 罗技 HID++ 2.0 只读探测
 
 ```powershell
 cargo run --example hidpp            # 枚举接收器上的设备、功能索引、电量、DPI、板载信息
@@ -331,7 +351,7 @@ cargo run --example hidpp -- 1       # 只探测设备索引 1
 7 字节 short 通道一律回 HID++ 1.0 的 `0x8F` 错误帧——这点和其他罗技设备不同，
 细节见 `docs/logitech-g304.md`。
 
-### 7.3 f87_battery —— 狼蛛 F87 的 20 字节帧验证
+### 7.4 f87_battery —— 狼蛛 F87 的 20 字节帧验证
 
 ```powershell
 cargo run --example f87_battery                       # 默认：发 3 次电量查询（0x4A）
@@ -345,10 +365,10 @@ cargo run --example f87_battery -- --idle 30          # 静默监听 30 秒，�
 cargo run --example f87_battery -- --send "13 44 01 00"  # 发任意帧（自动补校验和）
 ```
 
-三个工具的完整输出说明见各自文件头部注释。`probe` 会监听所有 `0xFFxx` 且有输入报表的集合，
+这几个探针的完整输出说明见各自文件头部注释。`probe` 会监听所有 `0xFFxx` 且有输入报表的集合，
 F87 的 20 字节通道和 RK98 的 8 字节通道都能一并看到。
 
-### 7.4 rapoo_selftest —— 雷柏鼠标读写自检
+### 7.5 rapoo_selftest —— 雷柏鼠标读写自检
 
 ```powershell
 cargo run --example rapoo_selftest
@@ -364,6 +384,19 @@ DPI `+100 → 还原` 往返。正常不会留下持久改动；还原失败会�
 与上一条不同（`docs/protocol.md` §3.2）。写新工具时别只按"内容必须不同"判断新应答，
 否则写后回读或相同值连读会被自己判成过期而超时。
 
+### 7.6 hidpp_selftest —— 罗技 HID++ 鼠标读写自检
+
+```powershell
+cargo run --example hidpp_selftest
+```
+
+先读基线，再依次验证当前档 DPI 加减 100、切到相邻档并切回、回报率换一档；每步
+写入后重新读取核对。最后把基线整批写回并 flush，再读一次与基线比对。正常不会留下
+持久改动，任一检查失败也会尝试还原并明确报告。
+
+目前只匹配 `046D:C53F` Lightspeed 接收器上、注册了 HID++ 驱动的设备。**运行前退出
+PeriphHub**；鼠标休眠时先移动唤醒，否则接收器会报"没有设备应答"。
+
 ---
 
 ## 8. 常见问题
@@ -376,6 +409,7 @@ DPI `+100 → 还原` 往返。正常不会留下持久改动；还原失败会�
 | 改了参数过几秒又弹回原值 | 读到的是上一条应答（设备被吞命令时会重复回旧数据） | 先确认没有别的程序在轮询同一设备；正常情况下面板已做了"应答去重 + 40 ms 稳定期 + 15 ms 命令间隔 + 超时重发"，若仍复现，用 `f87_battery`/`probe` 观察真机应答 |
 | 提示"打开设备失败（… os error 32）" | 设备被其它程序以独占方式打开（共享模式冲突） | 退出官方驱动 / 其它外设工具后重新扫描 |
 | 提示"设备无响应（超时）" | 命令被吞或链路空闲后首包慢（空闲后首条命令可能要 150–250 ms） | 再操作一次；仍失败就重新扫描。协议层的重发与超时预算见 `docs/protocol.md` 第 3 节 |
+| VT1 Pro 一直"设备无响应（超时）"，日志提示控制端点 | 该 USB 通道不支持 overlapped 读取；驱动默认不回退到无超时的同步读取 | 设置 `PERIPHHUB_RAPOO_LEGACY_READ=1` 后重启 PeriphHub。只读诊断 CLI 按设计忽略该开关，`inspect` 会返回 unknown，`list` 元数据仍正常 |
 | G304 一直"设备离线" | 鼠标休眠后不再应答 HID++（接收器仍然在线，所以设备列表里还在） | 动一下鼠标唤醒；面板每 1.5 秒会重试握手，唤醒后自动恢复 |
 | G304 点了档位芯片但指针速度没变 | 鼠标休眠时 HID++ 设置当前 DPI 的命令没有应答 | 动一下鼠标唤醒再操作；面板现在把"无应答"当作失败而不是成功，几秒后的周期读取会把真实值带回来 |
 | RK98 / F87 页面没有任何开关 | 这两台设备的接收器没有可写的厂商通道（详见 `docs/rk98.md`） | 属于设备限制，不是缺功能；页面顶部那句说明写的就是具体原因 |
@@ -392,14 +426,20 @@ DPI `+100 → 还原` 往返。正常不会留下持久改动；还原失败会�
 
 ```
 src/
-  main.rs        入口：窗口参数、图标、按配置决定启动成主界面还是浮窗
+  lib.rs         共享库入口：界面与诊断 CLI 共用同一套枚举、驱动与注册表
+  main.rs        PeriphHub 入口：窗口参数、图标、单实例与启动壳
+  bin/diagnose.rs  PeriphHubDiagnose 入口：list / inspect、退出码与文本输出
   app.rs         应用外壳：两种外壳的切换与窗口尺寸、标题栏、设置弹窗、托盘事件分发
   devices.rs     设备管理器：枚举、每设备工作线程、命令队列、快照轮询节奏
   driver/        协议驱动层：向上只暴露 Cmd / Snapshot / Caps
-    mod.rs       能力位、命令定义、Driver trait、VID/PID → 协议映射
+    mod.rs       能力位（Access）、命令定义、Driver trait、Hz ↔ 毫秒编码
+    registry/    型号注册表：VID/PID、协议、范围、来源与验证等级（按厂商分文件）
     rapoo.rs     雷柏 VT1 Pro：32 字节 0xBA 帧 + EEPROM 读写
     hidpp.rs     罗技 HID++ 2.0：电量、DPI、设备名
+    transport.rs 重叠 IO 传输：超时、只读 strict 模式、应答归一化
+    replay.rs    报文回放传输（仅测试）：逐字节匹配 fixtures
   hid.rs         HID 枚举：SetupAPI、caps、容器分组、设备表与只读原因
+  diagnose.rs    只读诊断：元数据报告、白名单读取、脱敏与访问锁
   config.rs      %APPDATA%\PeriphHub\config.json 读写
   autostart.rs   HKCU Run 键的增删查
   tray.rs        托盘图标与菜单
@@ -410,12 +450,16 @@ examples/
   probe.rs       通用 HID 枚举与只读探测
   hidpp.rs       罗技 HID++ 2.0 功能扫描
   f87_battery.rs 狼蛛 F87 帧验证
+tests/fixtures/  真机报文：按协议/型号/连接方式归档，来源与脱敏规则见该目录 README
 docs/
+  devices.md        设备支持矩阵：逐型号/连接方式/功能的验证状态
   protocol.md       雷柏 VT1 Pro（24AE:1214）HID 协议笔记
   logitech-g304.md  罗技 G304 / 046D:C53F 的 HID++ 实测笔记
   rk98.md           RK98 / 25A7:FA70：为什么 2.4G 下写不了
   aula-f87.md       狼蛛 F87 / 3554:FA09 实测笔记
+  open-source-adaptation-plan.md  设备适配批次、候选型号与验收标准
   gap-analysis.md   与雷柏官方驱动的功能差距对照（含未实现项的技术评估）
+CONTRIBUTING.md     贡献路径、真机验证要求与许可注意事项
 assets/
   periphhub.ico     exe 与窗口图标源文件（由 make-ico.py 生成，勿手改）
   periphhub-master.ico  图标母版：256 母版 + 16–48 手绘条目，只读

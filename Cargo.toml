@@ -7,10 +7,20 @@ authors = ["qiuyongjun"]
 license = "MIT"
 repository = "https://github.com/qiuyongjun/PeriphHub"
 readme = "README.md"
+# 两个二进制共用 src/lib.rs；显式声明后关闭自动发现，避免 diagnose.rs
+# 既被当成 "diagnose" 又被当成 "PeriphHubDiagnose"。
+autobins = false
+# 有多个 [[bin]] 时必须指定默认目标，否则 `cargo run` 无法确定要启动哪个；
+# 开发启动保持原来的主程序入口。
+default-run = "PeriphHub"
 
 [[bin]]
 name = "PeriphHub"
 path = "src/main.rs"
+
+[[bin]]
+name = "PeriphHubDiagnose"
+path = "src/bin/diagnose.rs"
 
 [dependencies]
 eframe = { version = "0.37", features = ["glow"] }

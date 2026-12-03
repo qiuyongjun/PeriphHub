@@ -20,7 +20,9 @@ try {
     }
 
     $exe = Join-Path $root 'target\release\PeriphHub.exe'
+    $diagnose = Join-Path $root 'target\release\PeriphHubDiagnose.exe'
     if (-not (Test-Path $exe)) { throw "找不到构建产物：$exe" }
+    if (-not (Test-Path $diagnose)) { throw "找不到诊断工具：$diagnose" }
 
     $name = "PeriphHub-v$Version-win-x64"
     $dist = Join-Path $root 'dist'
@@ -28,9 +30,9 @@ try {
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force | Out-Null
 
-    Copy-Item $exe $stage
-    Copy-Item 'README.md', 'LICENSE' $stage
-    Copy-Item 'docs\RUN.md' (Join-Path $stage 'docs')
+    Copy-Item $exe, $diagnose $stage
+    Copy-Item 'README.md', 'LICENSE', 'CONTRIBUTING.md' $stage
+    Copy-Item 'docs\RUN.md', 'docs\devices.md' (Join-Path $stage 'docs')
 
     $zip = Join-Path $dist "$name.zip"
     if (Test-Path $zip) { Remove-Item -Force $zip }

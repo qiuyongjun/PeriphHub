@@ -13,12 +13,16 @@
 
 pub mod hidpp;
 pub mod rapoo;
+mod registry;
+#[cfg(test)]
+pub(crate) mod replay;
 mod transport;
 
 use std::time::Instant;
 
 pub use hidpp::{Hidpp, HidppLayout};
 pub use rapoo::{Rapoo, RapooLayout};
+pub use registry::{profile, DeviceProfile, PROFILES, VT1_PRO_LIMITS};
 
 /// 写入在协议层的阶段结果。调用方据此决定是否还要做只读确认。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -71,50 +75,102 @@ pub enum ConfirmResult {
     ReadOnly,
 }
 
+/// 单项设置的读写边界。
+///
+/// 写一定以读为前提（写入前驱动都会回读或持有可信快照），所以没有"只写"。
+/// 未验证的布局、只暴露读取通道的固件用 [`Access::READ_ONLY`]。
+/// 这里只有运行态权限：能否持久化由驱动的写入结果单独表达
+/// （`WriteOutcome` / `Snapshot::save_error`），读取成功不能证明已持久化。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Access {
+    pub read: bool,
+    pub write: bool,
+}
+
+impl Access {
+    pub const NONE: Access = Access {
+        read: false,
+        write: false,
+    };
+    pub const READ_ONLY: Access = Access {
+        read: true,
+        write: false,
+    };
+    pub const READ_WRITE: Access = Access {
+        read: true,
+        write: true,
+    };
+}
+
 /// Which **mouse** blocks a device really has. The UI hides everything that is
-/// `false` instead of rendering switches that would do nothing on this model.
+/// hidden instead of rendering switches that would do nothing on this model.
 /// Keyboards are read-only and never reach this model.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Caps {
-    /// A single DPI value that can be read and written.
-    pub dpi: bool,
+    /// A single DPI value.
+    pub dpi: Access,
     /// Several switchable stages ([`Cmd::Activate`] has an effect).
-    pub dpi_stages: bool,
-    pub polling: bool,
-    /// Motion sync, line/wave correction, debounce, sleep, lift-off distance.
-    pub sensor: bool,
-    /// The device reports a battery percentage.
-    pub battery: bool,
+    pub dpi_stages: Access,
+    pub polling: Access,
+    /// LOD / motion sync / line & wave correction / debounce / sleep are
+    /// separate capabilities: firmware often exposes only some of them.
+    pub lod: Access,
+    pub motion_sync: Access,
+    pub line_corr: Access,
+    pub wave_corr: Access,
+    pub debounce_press: Access,
+    pub debounce_release: Access,
+    pub sleep: Access,
+    /// The device reports a battery percentage; the protocol has no write path.
+    pub battery: Access,
 }
 
 impl Caps {
     /// A full gaming-mouse block: stages, polling rate and sensor tuning.
     pub const MOUSE_FULL: Caps = Caps {
-        dpi: true,
-        dpi_stages: true,
-        polling: true,
-        sensor: true,
-        battery: true,
+        dpi: Access::READ_WRITE,
+        dpi_stages: Access::READ_WRITE,
+        polling: Access::READ_WRITE,
+        lod: Access::READ_WRITE,
+        motion_sync: Access::READ_WRITE,
+        line_corr: Access::READ_WRITE,
+        wave_corr: Access::READ_WRITE,
+        debounce_press: Access::READ_WRITE,
+        debounce_release: Access::READ_WRITE,
+        sleep: Access::READ_WRITE,
+        battery: Access::READ_ONLY,
     };
 
     /// DPI only — the fallback when a mouse's onboard profile cannot be read.
-    /// Battery is feature-derived for HID++, so the base value stays false.
+    /// Battery is feature-derived for HID++, so the base value stays hidden.
     pub const MOUSE_DPI: Caps = Caps {
-        dpi: true,
-        dpi_stages: false,
-        polling: false,
-        sensor: false,
-        battery: false,
+        dpi: Access::READ_WRITE,
+        dpi_stages: Access::NONE,
+        polling: Access::NONE,
+        lod: Access::NONE,
+        motion_sync: Access::NONE,
+        line_corr: Access::NONE,
+        wave_corr: Access::NONE,
+        debounce_press: Access::NONE,
+        debounce_release: Access::NONE,
+        sleep: Access::NONE,
+        battery: Access::NONE,
     };
 
     /// Stages and report rate, both stored in the onboard profile; no
     /// lift-off/debounce knobs, because that firmware does not expose them.
     pub const MOUSE_STAGES: Caps = Caps {
-        dpi: true,
-        dpi_stages: true,
-        polling: true,
-        sensor: false,
-        battery: true,
+        dpi: Access::READ_WRITE,
+        dpi_stages: Access::READ_WRITE,
+        polling: Access::READ_WRITE,
+        lod: Access::NONE,
+        motion_sync: Access::NONE,
+        line_corr: Access::NONE,
+        wave_corr: Access::NONE,
+        debounce_press: Access::NONE,
+        debounce_release: Access::NONE,
+        sleep: Access::NONE,
+        battery: Access::READ_ONLY,
     };
 
     /// Whether this capability set allows a command. The UI already hides
@@ -123,16 +179,29 @@ impl Caps {
     pub fn supports(self, cmd: Cmd) -> bool {
         match cmd {
             Cmd::Refresh => true,
-            Cmd::Polling(_) => self.polling,
-            Cmd::Motion(_)
-            | Cmd::Line(_)
-            | Cmd::Wave(_)
-            | Cmd::Debounce(..)
-            | Cmd::Sleep(_)
-            | Cmd::Lod(_) => self.sensor,
-            Cmd::Activate(_) => self.dpi_stages,
-            Cmd::Dpi(..) => self.dpi,
+            Cmd::Polling(_) => self.polling.write,
+            Cmd::Motion(_) => self.motion_sync.write,
+            Cmd::Line(_) => self.line_corr.write,
+            Cmd::Wave(_) => self.wave_corr.write,
+            Cmd::Debounce(_, true) => self.debounce_press.write,
+            Cmd::Debounce(_, false) => self.debounce_release.write,
+            Cmd::Sleep(_) => self.sleep.write,
+            Cmd::Lod(_) => self.lod.write,
+            Cmd::Activate(_) => self.dpi_stages.write,
+            Cmd::Dpi(..) => self.dpi.write,
         }
+    }
+
+    /// 是否有任何一项传感器/按键设置可写：配置页据此决定是否渲染
+    /// "传感器与按键"卡片。
+    pub const fn has_sensor_settings(self) -> bool {
+        self.lod.write
+            || self.motion_sync.write
+            || self.line_corr.write
+            || self.wave_corr.write
+            || self.debounce_press.write
+            || self.debounce_release.write
+            || self.sleep.write
     }
 }
 
@@ -144,11 +213,16 @@ pub struct Snapshot {
     /// means "keep the name from the device table".
     pub model: String,
     pub caps: Caps,
-    pub polling_ms: u8,
+    /// 回报率的领域单位：Hz。协议自己编码成毫秒间隔/枚举，界面不再换算
+    /// `1000 / ms`。
+    pub polling_hz: u16,
     pub lod: u8,
     pub motion: bool,
     pub stage_count: u8,
     pub stage_active: u8,
+    /// 运行态当前 DPI。驱动只能读配置区、读不到传感器实时值时为 `None`
+    /// （例如雷柏）；诊断报告据此区分“已确认的活动档”和“仅是配置值”。
+    pub dpi_current: Option<u16>,
     pub dpi: Vec<u16>,
     /// What the firmware accepts, so the editor can clamp instead of writing
     /// a value the sensor silently rounds off.
@@ -164,12 +238,22 @@ pub struct Snapshot {
     pub save_error: Option<String>,
 }
 
+impl Snapshot {
+    /// 界面展示的当前 DPI：优先运行态读数；只读配置区的驱动没有运行态值，
+    /// 回退到驱动推断的活动档。
+    pub fn current_dpi(&self) -> Option<u16> {
+        self.dpi_current
+            .or_else(|| self.dpi.get(self.stage_active as usize).copied())
+    }
+}
+
 /// 鼠标配置命令。每条命令都携带绝对值，所以连续微调只需要每字段的最后一条。
 /// 键盘只读，不接受这里的命令。
 #[derive(Clone, Copy, Debug)]
 pub enum Cmd {
     Refresh,
-    Polling(u8),
+    /// 回报率，单位 Hz（领域单位）；驱动在协议边界编码。
+    Polling(u16),
     Motion(bool),
     Line(bool),
     Wave(bool),
@@ -365,7 +449,8 @@ impl LodScale {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub dpi: (u16, u16),
-    pub polling: &'static [u8],
+    /// 可选回报率，单位 Hz；顺序就是界面上的展示顺序。
+    pub polling_hz: &'static [u16],
     pub debounce: (u8, u8),
     pub sleep: (u8, u8),
     pub lod: (u8, u8),
@@ -376,9 +461,27 @@ pub struct Limits {
 }
 
 /// 只读/未知设备的占位范围；不会用于可编辑页面。
+/// 领域 Hz → 协议的整数毫秒间隔。
+///
+/// 现有两个协议都用"1 = 1000 Hz"的毫秒编码：125/250/500/1000 Hz 能无损
+/// 往返；2000 Hz 及以上不是整数毫秒，返回 `None`——这些档位要等协议层提供
+/// 其它编码，不能靠截断糊过去。
+pub(crate) fn interval_ms_from_hz(hz: u16) -> Option<u8> {
+    let ms = 1000 / hz.max(1) as u32;
+    (1000 % hz.max(1) as u32 == 0 && ms <= u8::MAX as u32).then_some(ms as u8)
+}
+
+/// 协议的整数毫秒间隔 → 领域 Hz。
+///
+/// 0 按 1 ms 处理：现有固件把"未设置"回成 0，界面按 1000 Hz 展示，和旧行为
+/// 一致。
+pub(crate) fn hz_from_interval_ms(ms: u8) -> u16 {
+    1000 / ms.max(1) as u16
+}
+
 pub const UNKNOWN_LIMITS: Limits = Limits {
     dpi: (0, 0),
-    polling: &[],
+    polling_hz: &[],
     debounce: (0, 0),
     sleep: (0, 0),
     lod: (0, 0),
@@ -391,31 +494,6 @@ impl Default for Limits {
         UNKNOWN_LIMITS
     }
 }
-
-pub const VT1_PRO_LIMITS: Limits = Limits {
-    dpi: (100, 26000),
-    polling: &[8, 4, 2, 1],
-    debounce: (1, 32),
-    sleep: (5, 120),
-    lod: (1, 11),
-    lod_scale: LodScale {
-        base_tenths: 9,
-        step_tenths: 1,
-    },
-    // 编码 1..3 对应 1.0–1.2 mm，是 VT1 Pro 的常用抬鼠高度。
-    lod_recommended: Some((1, 3)),
-};
-
-pub const G304_LIMITS: Limits = Limits {
-    dpi: (hidpp::DPI_MIN, hidpp::DPI_MAX),
-    polling: &[8, 4, 2, 1],
-    // G304 的固件不开放这三项；数值保留，能力位会隐藏对应 UI。
-    debounce: (1, 32),
-    sleep: (5, 120),
-    lod: (1, 11),
-    lod_scale: LodScale::UNKNOWN,
-    lod_recommended: None,
-};
 
 /// 设备形态。界面据此选图标；与协议族（`Kind`）无关，一把键盘和一个
 /// 接收器都可能走同一条厂商通道。
@@ -451,126 +529,6 @@ impl DeviceType {
     }
 }
 
-/// 支持的设备总表。识别（`hid::enumerate`）、驱动选择、首页"支持范围"
-/// 文案都从这里派生；新增同协议型号只需要加一条 profile。
-pub struct DeviceProfile {
-    pub vid: u16,
-    pub pid: u16,
-    pub brand: &'static str,
-    pub model: &'static str,
-    /// 物理形态：首页卡片与配置页头部的图标都取自这里。
-    pub kind: DeviceType,
-    /// 这条 profile 是否只在插线时出现。接收器和鼠标都枚举成 USB 设备，
-    /// 光看实例路径分不出"无线接收器"和"有线直连"，所以由型号表声明：
-    /// 同一个鼠标插线和走接收器是两个不同的 PID。
-    pub wired: bool,
-    /// `None` = 只读设备：没有可写的厂商通道，只识别不配置。
-    /// 键盘目前一律为 `None`；配置域只覆盖鼠标（含承载鼠标的接收器）。
-    pub driver: Option<DriverSpec>,
-    /// 只读设备在配置页显示的原因（写给用户看的，不是给日志看的）。
-    pub reason: Option<&'static str>,
-}
-
-pub const PROFILES: &[DeviceProfile] = &[
-    DeviceProfile {
-        vid: 0x24AE,
-        pid: 0x1214,
-        brand: "Rapoo",
-        model: "VT1 Pro",
-        kind: DeviceType::Mouse,
-        wired: false,
-        driver: Some(DriverSpec {
-            protocol: Protocol::Rapoo(&rapoo::VT1_PRO),
-            limits: VT1_PRO_LIMITS,
-        }),
-        reason: None,
-    },
-    // 同一个鼠标插线后的身份：PID 换成 0x4414，命令通道仍是 0xFF00/0x0E，
-    // 帧格式与接收器完全一致（读 0x0880/0x0884/0x08C0/DPI 表、写块 + 0xA3
-    // 提交都在有线模式下实测通过）。不认这个 PID，插着线时设备会整个消失。
-    DeviceProfile {
-        vid: 0x24AE,
-        pid: 0x4414,
-        brand: "Rapoo",
-        model: "VT1 Pro",
-        kind: DeviceType::Mouse,
-        wired: true,
-        driver: Some(DriverSpec {
-            protocol: Protocol::Rapoo(&rapoo::VT1_PRO),
-            limits: VT1_PRO_LIMITS,
-        }),
-        reason: None,
-    },
-    DeviceProfile {
-        vid: 0x046D,
-        pid: 0xC53F,
-        brand: "Logitech",
-        model: "Lightspeed 接收器",
-        // 刚插上时只知道是接收器；配对后设备会报出自己的名字，图标随之换成
-        // 真实形态（见 `devices::poll`）。
-        kind: DeviceType::Receiver,
-        wired: false,
-        // 接收器是通用的，布局按 G304 验证；驱动会用设备名再做一次门禁。
-        driver: Some(DriverSpec {
-            protocol: Protocol::Hidpp(Some(&hidpp::G304)),
-            limits: G304_LIMITS,
-        }),
-        reason: None,
-    },
-    DeviceProfile {
-        vid: 0x3554,
-        pid: 0xFA09,
-        brand: "AULA",
-        model: "F87",
-        kind: DeviceType::Keyboard,
-        wired: false,
-        // Speaks for the keyboard itself, in the user's terms: the old text
-        // compared it to another vendor's protocol, which told nobody anything
-        // about the device in their hand.
-        driver: None,
-        // 文案写"这台设备"而不是分析某个具体型号：面板认不出、协议没接入
-        // 就照实说，用户手里的可能只是尚未适配的型号。
-        reason: Some("已识别到这台键盘，但它的配置协议尚未适配；灯效、按键等参数暂时无法读写，仅显示连接状态。"),
-    },
-    DeviceProfile {
-        vid: 0x25A7,
-        pid: 0xFA70,
-        brand: "RK",
-        model: "RK98",
-        kind: DeviceType::Keyboard,
-        wired: false,
-        driver: None,
-        reason: Some(
-            "已识别到这台键盘，但它所在的接收器通道是单向的：读不到设备参数，也无法下发配置，仅显示连接状态。",
-        ),
-    },
-    // 键盘插线后的身份：接收器是 3554:FA09，线连走的是键盘自己的控制器
-    // （258A:010C，BY Tech）。厂商集合是 0xFF00 的 feature 报表，与接收器那套
-    // 20 字节帧不同，所以仍然只读；登记它至少能让有线状态下的键盘出现在列表里。
-    // 排在具体型号之后：首页"支持范围"是按表顺序念的。
-    DeviceProfile {
-        vid: 0x258A,
-        pid: 0x010C,
-        brand: "BY Tech",
-        // 型号故意写通用名：只读探测（`cargo run --example probe -- 258a`）
-        // 显示这个控制器的每条接口都自报 product="Gaming Keyboard"、
-        // 厂商"BY Tech"、无序列号，而 F87 和 RK98 插线后都变成它。写具体
-        // 型号只能是猜——猜错比不猜更糟，用户会以为面板认出了他的键盘。
-        model: "通用有线键盘",
-        kind: DeviceType::Keyboard,
-        wired: true,
-        driver: None,
-        reason: Some(
-            "设备以通用控制器模式接入，未上报具体型号，也没有发现可写的配置通道；仅显示连接状态。",
-        ),
-    },
-];
-
-/// Lookup by VID/PID; `None` for devices outside the table.
-pub fn profile(vid: u16, pid: u16) -> Option<&'static DeviceProfile> {
-    PROFILES.iter().find(|d| d.vid == vid && d.pid == pid)
-}
-
 impl Kind {
     /// The HID collection the protocol family lives on.
     pub fn channel(self) -> (u16, u16) {
@@ -600,95 +558,6 @@ mod tests {
         assert!(!Cmd::Debounce(8, true).same_field(&Cmd::Debounce(8, false)));
     }
 
-    /// 型号差异全部落在 profile 里：协议、布局、范围都能从同一处查表。
-    #[test]
-    fn profiles_carry_driver_spec_and_limits() {
-        let rapoo = profile(0x24AE, 0x1214).expect("VT1 Pro profile");
-        let spec = rapoo.driver.expect("writable");
-        assert_eq!(spec.protocol.kind(), Kind::Rapoo);
-        let Protocol::Rapoo(layout) = spec.protocol else {
-            panic!("VT1 Pro 必须带 Rapoo 布局");
-        };
-        assert_eq!(layout.model, "VT1 Pro");
-        assert!(layout.supports(0x24AE, 0x1214));
-        assert!(layout.supports(0x24AE, 0x4414));
-        assert_eq!(spec.limits.dpi, (100, 26000));
-        assert_eq!(spec.limits.polling, &[8, 4, 2, 1]);
-        assert_eq!(
-            spec.limits.lod_scale,
-            LodScale {
-                base_tenths: 9,
-                step_tenths: 1
-            }
-        );
-        assert_eq!(spec.limits.lod_recommended, Some((1, 3)));
-
-        let logitech = profile(0x046D, 0xC53F).expect("Lightspeed profile");
-        let spec = logitech.driver.expect("writable");
-        assert_eq!(spec.protocol, Protocol::Hidpp(Some(&hidpp::G304)));
-        assert_eq!(spec.limits.dpi, (200, 12000));
-
-        assert!(profile(0x25A7, 0xFA70).is_some_and(|p| p.driver.is_none()));
-    }
-
-    /// 配置域目前只覆盖鼠标：带驱动的 profile 只能是鼠标，或以接收器身份
-    /// 承载鼠标的设备；键盘必须保持只读并说明原因。要加键盘灯效/改键，先
-    /// 建立独立的设置模型，再改这条不变量。
-    #[test]
-    fn keyboard_profiles_stay_read_only() {
-        for p in PROFILES {
-            if p.driver.is_some() {
-                assert!(
-                    matches!(p.kind, DeviceType::Mouse | DeviceType::Receiver),
-                    "{} 带驱动但不是鼠标/接收器；配置域只覆盖鼠标",
-                    p.model
-                );
-            }
-            if p.kind == DeviceType::Keyboard {
-                assert!(p.driver.is_none(), "{} 是键盘，必须保持只读", p.model);
-                assert!(p.reason.is_some(), "{} 只读但没写原因", p.model);
-            }
-        }
-    }
-
-    /// 每台设备都要有明确的形态，首页图标不能退化成“未知设备”。
-    #[test]
-    fn profiles_declare_device_type() {
-        assert_eq!(
-            profile(0x24AE, 0x1214).map(|p| p.kind),
-            Some(DeviceType::Mouse)
-        );
-        assert_eq!(
-            profile(0x24AE, 0x4414).map(|p| p.kind),
-            Some(DeviceType::Mouse)
-        );
-        assert_eq!(
-            profile(0x046D, 0xC53F).map(|p| p.kind),
-            Some(DeviceType::Receiver)
-        );
-        for (vid, pid) in [(0x3554u16, 0xFA09u16), (0x25A7, 0xFA70), (0x258A, 0x010C)] {
-            assert_eq!(
-                profile(vid, pid).map(|p| p.kind),
-                Some(DeviceType::Keyboard)
-            );
-        }
-    }
-
-    /// 插线是另一个 PID：不登记它，用户拔掉接收器改用线连时设备会整个从
-    /// 列表里消失（`hid::enumerate` 只保留表里的设备）。
-    #[test]
-    fn wired_variants_are_registered_next_to_the_receiver() {
-        let wireless = profile(0x24AE, 0x1214).expect("2.4G profile");
-        let wired = profile(0x24AE, 0x4414).expect("wired profile");
-        assert!(!wireless.wired);
-        assert!(wired.wired);
-        assert_eq!((wireless.brand, wireless.model), (wired.brand, wired.model));
-        assert!(wired
-            .driver
-            .is_some_and(|s| s.protocol.kind() == Kind::Rapoo));
-        assert_eq!(wired.driver.map(|s| s.limits), Some(VT1_PRO_LIMITS));
-    }
-
     /// LOD 的物理单位换算是型号数据：VT1 Pro 的编码 1..11 是 1.0..2.0 mm。
     /// UI 只格式化，不再自己写 0.9 + code / 10。
     #[test]
@@ -705,24 +574,70 @@ mod tests {
     /// 挡住能力集不允许的命令。
     #[test]
     fn caps_gate_the_commands_they_claim() {
-        assert!(Caps::MOUSE_FULL.supports(Cmd::Polling(1)));
+        assert!(Caps::MOUSE_FULL.supports(Cmd::Polling(1000)));
         assert!(Caps::MOUSE_FULL.supports(Cmd::Motion(true)));
+        assert!(Caps::MOUSE_FULL.supports(Cmd::Line(true)));
+        assert!(Caps::MOUSE_FULL.supports(Cmd::Wave(false)));
+        assert!(Caps::MOUSE_FULL.supports(Cmd::Debounce(8, true)));
+        assert!(Caps::MOUSE_FULL.supports(Cmd::Debounce(8, false)));
+        assert!(Caps::MOUSE_FULL.supports(Cmd::Sleep(10)));
         assert!(Caps::MOUSE_FULL.supports(Cmd::Lod(2)));
         assert!(Caps::MOUSE_FULL.supports(Cmd::Dpi(0, 800)));
         assert!(Caps::MOUSE_FULL.supports(Cmd::Activate(1)));
 
         assert!(Caps::MOUSE_STAGES.supports(Cmd::Dpi(0, 800)));
         assert!(Caps::MOUSE_STAGES.supports(Cmd::Activate(1)));
-        assert!(Caps::MOUSE_STAGES.supports(Cmd::Polling(1)));
+        assert!(Caps::MOUSE_STAGES.supports(Cmd::Polling(1000)));
         assert!(!Caps::MOUSE_STAGES.supports(Cmd::Motion(true)));
         assert!(!Caps::MOUSE_STAGES.supports(Cmd::Lod(2)));
+        assert!(!Caps::MOUSE_STAGES.supports(Cmd::Debounce(8, true)));
 
         assert!(Caps::MOUSE_DPI.supports(Cmd::Dpi(0, 800)));
         assert!(!Caps::MOUSE_DPI.supports(Cmd::Activate(1)));
-        assert!(!Caps::MOUSE_DPI.supports(Cmd::Polling(1)));
+        assert!(!Caps::MOUSE_DPI.supports(Cmd::Polling(1000)));
         assert!(!Caps::MOUSE_DPI.supports(Cmd::Motion(true)));
+        assert!(!Caps::MOUSE_DPI.supports(Cmd::Sleep(10)));
 
         assert!(Caps::MOUSE_DPI.supports(Cmd::Refresh));
+    }
+
+    /// 界面显示优先用运行态 DPI；没有运行态读数时才回退到活动档。
+    #[test]
+    fn current_dpi_prefers_the_live_sensor_value() {
+        let mut snap = Snapshot {
+            dpi: vec![400, 800],
+            stage_active: 1,
+            dpi_current: Some(1200),
+            ..Snapshot::default()
+        };
+        assert_eq!(snap.current_dpi(), Some(1200));
+        snap.dpi_current = None;
+        assert_eq!(snap.current_dpi(), Some(800));
+    }
+
+    /// 回报率是领域里唯一的单位：Hz 往返整数毫秒编码必须无损，界面上
+    /// 不再自己算 `1000 / ms`。
+    #[test]
+    fn polling_rates_roundtrip_through_ms_intervals() {
+        for (hz, ms) in [(125u16, 8u8), (250, 4), (500, 2), (1000, 1)] {
+            assert_eq!(interval_ms_from_hz(hz), Some(ms), "{hz} Hz 编码");
+            assert_eq!(hz_from_interval_ms(ms), hz, "{ms} ms 解码");
+        }
+        // 固件把"未设置"回成 0；按 1000 Hz 展示，和旧行为一致。
+        assert_eq!(hz_from_interval_ms(0), 1000);
+    }
+
+    /// 2000/4000/8000 Hz 在领域里可以表示（u16），但不能编码成整数毫秒；
+    /// 转换必须明确失败，不能截断成 0 ms 或悄悄换成别的档位。
+    #[test]
+    fn high_report_rates_need_a_new_encoding() {
+        for hz in [2000u16, 4000, 8000] {
+            assert_eq!(
+                interval_ms_from_hz(hz),
+                None,
+                "{hz} Hz 不能用整数毫秒表示，协议层需要其它编码"
+            );
+        }
     }
 
     /// 只有在名字里明确写了形态时才改判，接收器自己报的名字保持原样。
@@ -745,13 +660,13 @@ mod tests {
     /// constants, so they are checked at compile time (runtime asserts would
     /// just trip clippy's `assertions_on_constants`).
     const _: () = {
-        assert!(Caps::MOUSE_DPI.dpi);
-        assert!(!Caps::MOUSE_DPI.dpi_stages);
-        assert!(!Caps::MOUSE_DPI.polling);
-        assert!(!Caps::MOUSE_DPI.sensor);
-        assert!(!Caps::MOUSE_DPI.battery);
-        assert!(Caps::MOUSE_FULL.sensor);
-        assert!(Caps::MOUSE_FULL.battery);
-        assert!(Caps::MOUSE_STAGES.battery);
+        assert!(Caps::MOUSE_DPI.dpi.write);
+        assert!(!Caps::MOUSE_DPI.dpi_stages.write);
+        assert!(!Caps::MOUSE_DPI.polling.write);
+        assert!(!Caps::MOUSE_DPI.has_sensor_settings());
+        assert!(!Caps::MOUSE_DPI.battery.read);
+        assert!(Caps::MOUSE_FULL.has_sensor_settings());
+        assert!(Caps::MOUSE_FULL.battery.read);
+        assert!(Caps::MOUSE_STAGES.battery.read);
     };
 }

@@ -379,7 +379,7 @@ fn row(ui: &mut Ui, p: &Palette, entry: &Entry, action: &mut MiniAction) {
         .state
         .snap
         .as_ref()
-        .filter(|s| s.caps.battery)
+        .filter(|s| s.caps.battery.read)
         .and(entry.state.battery);
     let level = battery_level(battery, wired);
     // 右侧这一列是电量读数；没有读数就留空。连接方式已经写在左侧注释里，

@@ -1,0 +1,69 @@
+name: 设备适配申请
+description: 申请适配新设备，或报名成为该型号的真机测试者
+title: "[设备申请] "
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请先查看[设备支持矩阵](https://github.com/qiuyongjun/PeriphHub/blob/main/docs/devices.md)。
+        已识别但未验证的型号默认只读，不会因为提出申请就开放写入。
+        适配需要真机测试者，请如实填写能否协助验证。
+  - type: input
+    id: model
+    attributes:
+      label: 品牌与准确型号
+      description: 例如“Logitech G Pro Wireless”。不接受“罗技无线鼠标”这类泛称。
+    validations:
+      required: true
+  - type: input
+    id: ids
+    attributes:
+      label: VID:PID
+      description: 运行 PeriphHubDiagnose list 查看；同一个鼠标走接收器和插线是两个 PID。
+  - type: dropdown
+    id: connection
+    attributes:
+      label: 连接方式
+      options:
+        - 2.4G 接收器
+        - USB 有线
+        - 蓝牙
+        - 不确定
+    validations:
+      required: true
+  - type: input
+    id: firmware
+    attributes:
+      label: 固件版本
+      description: 官方工具或说明书里查看；不知道可以留空。
+  - type: textarea
+    id: report
+    attributes:
+      label: 只读诊断报告
+      description: 粘贴 `PeriphHubDiagnose list --json` 的输出，或设置页“导出诊断报告”的内容。报告默认不含 HID 路径与序列号。
+      render: json
+  - type: input
+    id: references
+    attributes:
+      label: 参考资料
+      description: libratbag / rivalcfg / 拆解或抓包笔记等链接；没有可以留空。
+  - type: dropdown
+    id: testing
+    attributes:
+      label: 能否协助真机测试
+      description: 适配以真机验证为前提；不能测试时型号会停留在“待验证”。
+      options:
+        - 可以，能按步骤验证并回报
+        - 只能做简单检查（按管理员指令操作）
+        - 暂时不能
+    validations:
+      required: true
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: 确认
+      options:
+        - label: 我已阅读支持矩阵，理解未验证型号与字段默认只读
+          required: true
+        - label: 提交的报告不包含序列号、用户名等个人信息
+          required: true

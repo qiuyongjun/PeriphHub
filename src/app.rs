@@ -1,3 +1,5 @@
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -9,6 +11,7 @@ use eframe::egui::{
 use crate::autostart;
 use crate::config::{self, Config, RunMode};
 use crate::devices::{DeviceId, DeviceInfo, DeviceManager, Link, ReadMode};
+use crate::diagnose;
 use crate::theme::{self, ThemeMode};
 use crate::tray::{self, Tray, TrayAction};
 use crate::ui::mini;
@@ -23,6 +26,10 @@ use crate::ui::{chrome, config_page, home};
 /// 会让提示闪烁，也回不到"读得完"的体验。
 const ERR_TOAST_HOLD: Duration = Duration::from_secs(5);
 const ERR_TOAST_FADE: Duration = Duration::from_secs(1);
+
+/// 设置页诊断导出提示的展示时长。成功路径只是一条"文件写在哪"，没有
+/// 需要用户处理的状态，留在页面上反而会过期成误导信息。
+const DIAG_NOTICE_TTL: Duration = Duration::from_secs(8);
 
 /// 配置页浮层提示的状态：展示哪条设备错误、从何时开始计时、是否已经走完
 /// 整个展示周期。
@@ -117,6 +124,12 @@ pub struct Panel {
     autostart: bool,
     quitting: bool,
     error: Option<(String, Instant)>,
+    /// 设置页最近一次导出诊断报告的结果（成功路径或错误说明）与生成时刻。
+    /// 带时间戳是为了让提示自己消失：导出成功不需要用户再操作一次。
+    diag_notice: Option<(String, Instant)>,
+    /// 后台导出诊断报告的结果通道。枚举会逐个打开 HID 接口并写文件，
+    /// 慢速蓝牙/多接口设备上不是一帧能完成的量，不能卡在渲染回调里。
+    diag_export_rx: Option<Receiver<Result<PathBuf, String>>>,
     /// 配置页的浮层设备错误：最近一次展示的消息与首次出现时间。设备离线
     /// 提示不经过它——离线是持续状态，浮层画到恢复在线为止。
     err_toast: Option<ErrToast>,
@@ -206,6 +219,8 @@ impl Panel {
             autostart: autostart_on,
             quitting: false,
             error,
+            diag_notice: None,
+            diag_export_rx: None,
             err_toast: None,
             hwnd,
             mini_h: 0.0,
@@ -234,6 +249,62 @@ impl Panel {
         ctx.request_repaint();
     }
 
+    /// 后台生成诊断报告：枚举慢设备或写文件时界面保持可交互，结果在
+    /// `logic` 里回收。线程起不来才退化为同步导出，和扫描的兜底一致。
+    fn start_diag_export(&mut self, ctx: &egui::Context) {
+        if self.diag_export_rx.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let wake = ctx.clone();
+        let spawned = std::thread::Builder::new()
+            .name("diagnose-export".into())
+            .spawn(move || {
+                let result = diagnose::export_metadata_report();
+                let _ = tx.send(result);
+                wake.request_repaint();
+            });
+        if let Err(e) = spawned {
+            crate::log::line("WARN", &format!("启动诊断导出线程失败：{e}，改为同步导出"));
+            match diagnose::export_metadata_report() {
+                Ok(path) => {
+                    self.diag_notice = Some((format!("已导出：{}", path.display()), Instant::now()))
+                }
+                Err(e) => {
+                    self.diag_notice = None;
+                    self.error = Some((e, Instant::now()));
+                }
+            }
+            return;
+        }
+        self.diag_export_rx = Some(rx);
+        self.diag_notice = Some(("正在生成诊断报告…".into(), Instant::now()));
+    }
+
+    /// 回收后台导出结果；通道断开说明线程没有把结果送回来。
+    fn poll_diag_export(&mut self) {
+        let Some(rx) = self.diag_export_rx.as_ref() else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(path)) => {
+                self.diag_export_rx = None;
+                self.diag_notice = Some((format!("已导出：{}", path.display()), Instant::now()));
+            }
+            Ok(Err(e)) => {
+                self.diag_export_rx = None;
+                self.diag_notice = None;
+                self.error = Some((e, Instant::now()));
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.diag_export_rx = None;
+                self.diag_notice = None;
+                self.error = Some(("导出线程中断，诊断报告没有生成".into(), Instant::now()));
+            }
+        }
+    }
+
     fn fail(&mut self, msg: String) {
         self.error = Some((msg, Instant::now()));
     }
@@ -246,7 +317,7 @@ impl Panel {
             .iter()
             .filter_map(|e| {
                 let snap = e.state.snap.as_ref()?;
-                if !snap.caps.dpi || snap.dpi.is_empty() {
+                if !snap.caps.dpi.read || snap.dpi.is_empty() {
                     return None;
                 }
                 let key = dpi_baseline_key(&e.info);
@@ -1046,6 +1117,48 @@ impl Panel {
                             });
                         },
                     );
+                    ui.add_space(10.0);
+                    divider(ui, p);
+                    ui.add_space(10.0);
+                    split_row(
+                        ui,
+                        |ui| {
+                            let exporting = self.diag_export_rx.is_some();
+                            if chip(
+                                ui,
+                                p,
+                                if exporting {
+                                    "导出中…"
+                                } else {
+                                    "导出诊断报告"
+                                },
+                                false,
+                            )
+                            .on_hover_text("只读：只枚举设备身份，不发送厂商命令")
+                            .clicked()
+                            {
+                                self.start_diag_export(ctx);
+                            }
+                        },
+                        |ui| {
+                            ui.vertical(|ui| {
+                                ui.spacing_mut().item_spacing.y = 1.0;
+                                ui.label(RichText::new("诊断报告").size(13.0).color(p.text));
+                                ui.label(
+                                    RichText::new("导出只读设备清单，反馈问题时附上")
+                                        .size(12.0)
+                                        .color(p.dim),
+                                );
+                            });
+                        },
+                    );
+                    if let Some((msg, at)) = &self.diag_notice {
+                        // 过期后不再绘制，由 `logic` 负责清空字段。
+                        if at.elapsed() < DIAG_NOTICE_TTL {
+                            ui.add_space(8.0);
+                            ui.label(RichText::new(msg.as_str()).size(12.0).color(p.dim));
+                        }
+                    }
                 });
             }
             // 系统指针改的是 Windows 全局设置，单独一组，语义上不与应用
@@ -1202,6 +1315,19 @@ impl eframe::App for Panel {
             // 扫描完成/失败时间由 manager 维护，自动与手动扫描共用。
             self.capture_dpi_baselines();
             ctx.request_repaint();
+        }
+        self.poll_diag_export();
+        // 只采样一次 elapsed：到期判断和剩余时长各读一次的话，两次之间
+        // 跨过 8 秒边界就会让下面的 Duration 相减下溢 panic。
+        let notice_left = self
+            .diag_notice
+            .as_ref()
+            .map(|(_, at)| DIAG_NOTICE_TTL.saturating_sub(at.elapsed()));
+        match notice_left {
+            Some(left) if left.is_zero() => self.diag_notice = None,
+            // 提示到点要自己消失，不能等下一次输入才重绘。
+            Some(left) => ctx.request_repaint_after(left),
+            None => {}
         }
         // "Connecting" status dots breathe; give them frames to breathe in.
         // 扫描期间也保持短间隔：结果回来得再快，也要有下一帧才能合并进列表。
@@ -1827,15 +1953,13 @@ fn apply_card_region(hwnd: windows_sys::Win32::Foundation::HWND) {
     let mut ok = true;
     // SAFETY: 区域归系统所有（成功设置后由系统释放），不在这里删。
     unsafe {
-        if inset <= 0 {
-            if CLIPPED.swap(false, Ordering::Relaxed) {
-                if SetWindowRgn(hwnd, std::ptr::null_mut(), 1) == 0 {
-                    // 区域还在：保留 CLIPPED，下一帧重新尝试移除。
-                    CLIPPED.store(true, Ordering::Relaxed);
-                    ok = false;
-                }
+        if inset <= 0 && CLIPPED.swap(false, Ordering::Relaxed) {
+            if SetWindowRgn(hwnd, std::ptr::null_mut(), 1) == 0 {
+                // 区域还在：保留 CLIPPED，下一帧重新尝试移除。
+                CLIPPED.store(true, Ordering::Relaxed);
+                ok = false;
             }
-        } else {
+        } else if inset > 0 {
             // 区域是客户区往里收 `inset` 后的圆角矩形（卡片本体）；右下角
             // 是开区间，所以 +1。
             let rgn = CreateRoundRectRgn(

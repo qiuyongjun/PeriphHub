@@ -1,0 +1,26 @@
+{
+  "schema": 1,
+  "device": {
+    "brand": "Logitech",
+    "model": "G304",
+    "vid": "046D",
+    "pid": "C53F",
+    "connection": "receiver",
+    "firmware": null
+  },
+  "source": {
+    "kind": "derived",
+    "ref": "错误帧格式见 docs/logitech-g304.md §2；参数按 HID++ 2.0 约定构造（[4] 失败 feature，[5] 错误码）"
+  },
+  "session": "read_only_battery_error",
+  "exchanges": [
+    {
+      "request": "11 01 05 0B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 FF 0B 05 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "delay_ms": 20,
+      "note": "设备对 0x1000 回错误帧（feature 0xFF，错误码 0x01）：驱动应把错误原样报出来，不能当成没有电量"
+    }
+  ]
+}

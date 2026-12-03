@@ -194,8 +194,7 @@ fn overview(
             ui,
             |ui| {
                 // 失败状态悬到下一次成功扫描，状态点不能 2 秒后自己变绿。
-                let failed_recent =
-                    failed.is_some_and(|f| completed.is_none_or(|c| f > c));
+                let failed_recent = failed.is_some_and(|f| completed.is_none_or(|c| f > c));
                 // 状态点代表“整条检测链路是否可信”：自动检测不可用、扫描失败、
                 // 插拔合并中或设备连接中都算需要留意；全部离线不是正常态。
                 let color = if scanning || connecting > 0 || failed_recent || !auto_detect {
@@ -303,10 +302,7 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
     // 放在后面会盖住内部 Label 的悬浮提示和页脚链接的悬停反馈。
     let card_rect = egui::Rect::from_min_size(
         ui.cursor().min,
-        Vec2::new(
-            ui.available_width(),
-            CARD_H + CARD_PAD as f32 * 2.0,
-        ),
+        Vec2::new(ui.available_width(), CARD_H + CARD_PAD as f32 * 2.0),
     );
     let response = ui.interact(card_rect, card_id, Sense::click());
     let mut clicked_button = false;
@@ -500,8 +496,7 @@ fn metrics(ui: &mut Ui, p: &Palette, entry: &Entry) {
     let wired = entry.info.connection.is_wired();
     let level = battery_level(entry.state.battery, wired);
     let color = battery_color(level, p);
-    let active = snap.stage_active as usize;
-    let current = snap.dpi.get(active).copied();
+    let current = snap.current_dpi();
     let offline = matches!(entry.state.link, Link::Offline(_));
     let value_col = if offline { p.dim } else { p.text };
 
@@ -514,7 +509,7 @@ fn metrics(ui: &mut Ui, p: &Palette, entry: &Entry) {
     let dpi_text = current
         .map(|v| v.to_string())
         .unwrap_or_else(|| "--".into());
-    let hz = 1000 / snap.polling_ms.max(1) as u32;
+    let hz = snap.polling_hz;
 
     // Only the columns this device can actually fill; a fixed "1000 Hz" on a
     // mouse whose report rate cannot be read would just be a guess.
@@ -528,7 +523,7 @@ fn metrics(ui: &mut Ui, p: &Palette, entry: &Entry) {
     let cols = [
         // "有线"不是读数：连接方式已经写在卡头，没读到电量就不占一列。
         // 能力位为 false 时不显示电量列，避免一排永远读不到的 "--"。
-        (snap.caps.battery && (entry.state.battery.is_some() || !wired)).then_some(Col {
+        (snap.caps.battery.read && (entry.state.battery.is_some() || !wired)).then_some(Col {
             label: "电量",
             value: battery_text,
             unit: battery_unit,
@@ -542,14 +537,14 @@ fn metrics(ui: &mut Ui, p: &Palette, entry: &Entry) {
                 None => "还没读到电量，无线鼠标休眠时常见",
             },
         }),
-        snap.caps.dpi.then(|| Col {
+        snap.caps.dpi.read.then(|| Col {
             label: "当前 DPI",
             value: dpi_text,
             unit: "",
             color: if current.is_some() { value_col } else { p.dim },
             tip: "鼠标灵敏度，数值越高指针移动越快",
         }),
-        snap.caps.polling.then(|| Col {
+        snap.caps.polling.read.then(|| Col {
             label: "回报率",
             value: hz.to_string(),
             unit: "Hz",

@@ -1,0 +1,70 @@
+# 报文 fixtures
+
+只读诊断与驱动测试的原始报文回放资料。每份 fixture 都是**一次完整会话**
+的请求/应答序列，由 `src/driver/replay.rs` 的 `ReplayTransport` 逐字节匹配
+回放；任何不在表里的请求（包括写入/提交）都会让测试失败。
+
+## 目录
+
+```text
+tests/fixtures/
+  hidpp/<型号>/<连接方式>/*.json
+  rapoo/<型号>/<连接方式>/*.json
+```
+
+固件版本已知时在型号与连接方式之间加一层 `<固件版本>/`；未知时省略这一层，
+在 `device.firmware` 里写 `null`。
+
+## 格式
+
+```json
+{
+  "schema": 1,
+  "device": {
+    "brand": "Rapoo",
+    "model": "VT1 Pro",
+    "vid": "24AE",
+    "pid": "4414",
+    "connection": "wired",
+    "firmware": null
+  },
+  "source": {
+    "kind": "derived",
+    "ref": "docs/protocol.md §1.1/§4（真机数据）；请求帧按 §2 格式构造"
+  },
+  "session": "read_only_snapshot_and_battery",
+  "exchanges": [
+    {
+      "request": "BA A5 A4 04 80 08 00 00 …（32 字节）",
+      "responses": ["01 00 00 01 01 00 01 FF …（32 字节）"],
+      "delay_ms": 12,
+      "note": "读 0x0880 回报率块"
+    }
+  ]
+}
+```
+
+- `request`：驱动实际发出去的完整帧（含报告 ID 前缀字节，如雷柏的 `BA`、
+  HID++ 的 `11`），十六进制、空格分隔。
+- `responses`：这次请求之后按到达顺序交给驱动的原始帧；空数组表示设备
+  没有应答（超时）。可以放短帧、旧应答、错误帧来复现异常。
+- `delay_ms`：录制时的应答时延，只作记录与校验，单测不会真的等待。
+- `note`：这一帧在真机上的含义，匹配失败时原样出现在错误里。
+
+## 来源标注
+
+`source.kind` 只有三种，不能混用：
+
+| kind | 含义 |
+| --- | --- |
+| `capture` | 请求与应答都是本项目真机抓包 |
+| `derived` | 数据区来自真机笔记，帧头/时序按协议格式重构 |
+| `synthetic` | 为复现延迟、busy、短帧、丢应答等异常，或按真实帧格式生成完整会话构造；不对应真机时序 |
+
+上游项目（libratbag、rivalcfg 等）推导的数据在 `ref` 里注明来源与提交版本，
+并与本项目真机采集分开标注。
+
+## 脱敏
+
+fixture 只保留协议帧。设备实例路径、ContainerId、序列号、用户名和通用
+键鼠输入报文一律不写入；设备用 `device` 元数据描述。

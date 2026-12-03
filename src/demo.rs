@@ -29,7 +29,7 @@ fn info(n: u8, brand: &str, model: &str, connection: ConnectionType) -> DeviceIn
 fn snapshot(
     dpi: &[u16],
     active: u8,
-    polling_ms: u8,
+    polling_hz: u16,
     lod: u8,
     motion: bool,
     line_corr: bool,
@@ -40,11 +40,12 @@ fn snapshot(
     Snapshot {
         model: String::new(),
         caps: Caps::MOUSE_FULL,
-        polling_ms,
+        polling_hz,
         lod,
         motion,
         stage_count: dpi.len() as u8,
         stage_active: active,
+        dpi_current: dpi.get(active as usize).copied(),
         dpi: dpi.to_vec(),
         dpi_min: VT1_PRO_LIMITS.dpi.0,
         dpi_max: VT1_PRO_LIMITS.dpi.1,
@@ -64,7 +65,7 @@ pub fn devices() -> Vec<DemoDevice> {
             snap: snapshot(
                 &[400, 800, 1200, 1600, 3200, 6400, 26000],
                 3,
-                1,
+                1000,
                 2,
                 true,
                 false,
@@ -76,7 +77,17 @@ pub fn devices() -> Vec<DemoDevice> {
         },
         DemoDevice {
             info: info(2, "Rapoo", "VT3 Pro", ConnectionType::Bluetooth),
-            snap: snapshot(&[800, 1600, 3200], 1, 4, 2, true, false, false, (8, 8), 15),
+            snap: snapshot(
+                &[800, 1600, 3200],
+                1,
+                250,
+                2,
+                true,
+                false,
+                false,
+                (8, 8),
+                15,
+            ),
             battery: Some(34),
         },
         DemoDevice {
@@ -84,7 +95,7 @@ pub fn devices() -> Vec<DemoDevice> {
             snap: snapshot(
                 &[400, 800, 1600, 3200, 6400, 26000],
                 2,
-                1,
+                1000,
                 1,
                 true,
                 false,
@@ -99,7 +110,7 @@ pub fn devices() -> Vec<DemoDevice> {
             snap: snapshot(
                 &[400, 800, 1600, 3200, 6400, 26000],
                 4,
-                1,
+                1000,
                 2,
                 false,
                 true,
@@ -115,7 +126,7 @@ pub fn devices() -> Vec<DemoDevice> {
 pub fn apply(s: &mut Snapshot, cmd: Cmd) {
     match cmd {
         Cmd::Refresh => {}
-        Cmd::Polling(ms) => s.polling_ms = ms,
+        Cmd::Polling(hz) => s.polling_hz = hz,
         Cmd::Motion(v) => s.motion = v,
         Cmd::Line(v) => s.line_corr = v,
         Cmd::Wave(v) => s.wave_corr = v,
@@ -134,5 +145,32 @@ pub fn apply(s: &mut Snapshot, cmd: Cmd) {
                 *d = v;
             }
         }
+    }
+    // 演示设备没有独立的运行态读数，当前 DPI 只能由活动档推导。
+    // 不同步的话，切档或改当前档后 `current_dpi()` 仍返回初始化时的旧值。
+    s.dpi_current = s.dpi.get(s.stage_active as usize).copied();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn demo_snapshot_tracks_the_active_stage() {
+        let mut device = devices().remove(0);
+        assert_eq!(device.snap.current_dpi(), Some(1600));
+
+        apply(&mut device.snap, Cmd::Activate(1));
+        assert_eq!(device.snap.current_dpi(), Some(800), "切档后表头要换值");
+
+        apply(&mut device.snap, Cmd::Dpi(1, 900));
+        assert_eq!(device.snap.current_dpi(), Some(900), "改当前档要立刻生效");
+
+        apply(&mut device.snap, Cmd::Dpi(3, 1700));
+        assert_eq!(
+            device.snap.current_dpi(),
+            Some(900),
+            "改非活动档不能改动运行态读数"
+        );
     }
 }

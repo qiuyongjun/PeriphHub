@@ -28,8 +28,8 @@ use windows_sys::Win32::Graphics::Gdi::{
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetWindowRect, IsIconic, RegisterClassW, SetWindowPos,
-    ShowWindow, UpdateLayeredWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, IsIconic, RegisterClassW,
+    SetWindowPos, ShowWindow, UpdateLayeredWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
     SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP,
 };
@@ -68,7 +68,7 @@ static PAINTED: Mutex<Option<Painted>> = Mutex::new(None);
 static PAINT_FAILURES: AtomicU32 = AtomicU32::new(0);
 
 /// 建好投影窗口并挂到 `owner` 底下。返回 `false` 时调用方要退回自绘投影。
-pub fn attach(owner: HWND) -> bool {
+pub(crate) fn attach(owner: HWND) -> bool {
     if HANDLE.load(Ordering::Relaxed) != 0 {
         return true;
     }
@@ -128,7 +128,7 @@ pub fn attach(owner: HWND) -> bool {
 }
 
 /// 主窗口每帧调用：几何与外观一起对齐。
-pub fn follow(owner: HWND, pad: f32, radius: f32, scale: f32, dark: bool, focused: bool) {
+pub(crate) fn follow(owner: HWND, pad: f32, radius: f32, scale: f32, dark: bool, focused: bool) {
     let face = Face {
         pad,
         radius,
@@ -141,12 +141,12 @@ pub fn follow(owner: HWND, pad: f32, radius: f32, scale: f32, dark: bool, focuse
 
 /// 窗口过程里调用：拖动、缩放、改 z 序时几何必须立刻跟上，不能等下一帧——
 /// 系统拖动窗口时是模态循环，界面那侧根本不会再跑。
-pub fn follow_geometry(owner: HWND) {
+pub(crate) fn follow_geometry(owner: HWND) {
     sync(owner, None);
 }
 
 /// 隐藏投影（最小化、最大化、没有可见卡片时）。
-pub fn hide() {
+pub(crate) fn hide() {
     let hwnd = HANDLE.load(Ordering::Relaxed) as HWND;
     if hwnd.is_null() || HIDDEN.swap(true, Ordering::Relaxed) {
         return;
@@ -164,7 +164,7 @@ pub fn hide() {
 }
 
 /// 投影窗口是否可用。不可用时界面走自绘投影，窗口也不裁成卡片形状。
-pub fn attached() -> bool {
+pub(crate) fn attached() -> bool {
     HANDLE.load(Ordering::Relaxed) != 0
 }
 
@@ -206,6 +206,9 @@ fn sync(owner: HWND, face: Option<Face>) {
         if failures >= 3 {
             // 回退到主窗口自绘投影：attached() 变 false 后，调用方不再
             // 每帧要求绘制，也不再按卡片裁剪窗口。
+            // 先销毁隐藏的投影窗口再清句柄：只清句柄会把窗口和类资源留到
+            // 进程退出，持续失败的场景反而多泄漏一份 GDI 资源。
+            unsafe { DestroyWindow(hwnd) };
             HANDLE.store(0, Ordering::Relaxed);
             crate::log::line("WARN", "投影窗口连续绘制失败，已回退到自绘投影");
         }

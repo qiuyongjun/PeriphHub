@@ -1,5 +1,5 @@
 use std::collections::BTreeSet;
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -285,7 +285,7 @@ pub struct Entry {
     restarts: u8,
     last_restart: Option<Instant>,
     /// 采集线程正在执行一次可能写 EEPROM 的调用；退出时据此决定多等多久。
-    busy: Option<Arc<AtomicBool>>,
+    busy: Option<Arc<AtomicUsize>>,
     /// 该设备自己的读取策略。配置页只看当前设备，不能让别的设备跟着
     /// 4 秒一次地唤醒、反复读 EEPROM。
     read_mode: Arc<AtomicU8>,
@@ -309,6 +309,9 @@ pub struct Entry {
 struct RetiredWorker {
     id: DeviceId,
     join: std::thread::JoinHandle<()>,
+    /// 旧线程仍持有的写入计数。退出统计必须把它算进去，否则正在写
+    /// EEPROM 的被替换线程会被当成空闲，只等 1.5 秒就结束进程。
+    busy: Option<Arc<AtomicUsize>>,
     /// 进入回收队列的时刻，用于给“旧线程迟迟不退”一个明确的用户提示。
     since: Instant,
     warned: bool,
@@ -318,7 +321,7 @@ type WorkerParts = (
     Sender<QueuedCmd>,
     Receiver<DeviceMsg>,
     std::thread::JoinHandle<()>,
-    Arc<AtomicBool>,
+    Arc<AtomicUsize>,
     Arc<AtomicBool>,
 );
 
@@ -358,23 +361,23 @@ fn is_new_error(last: &mut Option<String>, msg: &str) -> bool {
     true
 }
 
-/// 采集线程"正在做可能写 EEPROM 的调用"的标志，作用域结束时自动复位。
+/// 采集线程"正在做可能写 EEPROM 的调用"的计数，归零才算空闲。
 ///
-/// 手工配对 `store(true)` / `store(false)` 在驱动 panic 时只执行前半段，
-/// `busy` 会永远留在 true 上，退出时 `shutdown` 白等满 6 秒。Drop 在
-/// unwind 时同样会跑，所以用它替换手工复位。
-struct BusyGuard(Arc<AtomicBool>);
+/// 必须是计数而不是布尔量：退出排空期间外层守卫一直举着它，内层单次
+/// 调用的守卫结束时直接清零，会让 `shutdown` 把仍在排空的线程当成空闲，
+/// 把 6 秒宽限缩短到 1.5 秒。
+struct BusyGuard(Arc<AtomicUsize>);
 
 impl BusyGuard {
-    fn new(flag: &Arc<AtomicBool>) -> Self {
-        flag.store(true, Ordering::Relaxed);
+    fn new(flag: &Arc<AtomicUsize>) -> Self {
+        flag.fetch_add(1, Ordering::Relaxed);
         Self(flag.clone())
     }
 }
 
 impl Drop for BusyGuard {
     fn drop(&mut self) {
-        self.0.store(false, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
@@ -390,7 +393,7 @@ fn spawn_worker(
 ) -> Result<WorkerParts, String> {
     let (tx, rx) = mpsc::channel();
     let (msg_tx, msg_rx) = mpsc::channel();
-    let busy = Arc::new(AtomicBool::new(false));
+    let busy = Arc::new(AtomicUsize::new(0));
     let abort = Arc::new(AtomicBool::new(false));
     let worker_busy = busy.clone();
     let worker_abort = abort.clone();
@@ -425,25 +428,25 @@ fn start_worker(entry: &mut Entry, ctx: &egui::Context, read_mode: &Arc<AtomicU8
             let _ = old.join();
         }
     }
-    let (tx, rx, join, busy, abort) =
-        match spawn_worker(spec, path, read_mode.clone(), ctx.clone()) {
-            Ok(parts) => parts,
-            Err(e) => {
-                crate::log::line("WARN", &e);
-                entry.tx = None;
-                entry.rx = None;
-                entry.busy = None;
-                entry.abort = None;
-                entry.needs_start = false;
-                entry.state.snap = None;
-                entry.state.link = Link::Offline(e);
-                entry.state.writing = false;
-                entry.state.pending_confirm = false;
-                entry.state.write_unconfirmed = false;
-                entry.state.sync = SyncState::default();
-                return;
-            }
-        };
+    let (tx, rx, join, busy, abort) = match spawn_worker(spec, path, read_mode.clone(), ctx.clone())
+    {
+        Ok(parts) => parts,
+        Err(e) => {
+            crate::log::line("WARN", &e);
+            entry.tx = None;
+            entry.rx = None;
+            entry.busy = None;
+            entry.abort = None;
+            entry.needs_start = false;
+            entry.state.snap = None;
+            entry.state.link = Link::Offline(e);
+            entry.state.writing = false;
+            entry.state.pending_confirm = false;
+            entry.state.write_unconfirmed = false;
+            entry.state.sync = SyncState::default();
+            return;
+        }
+    };
     entry.tx = Some(tx);
     entry.rx = Some(rx);
     entry.join = Some(join);
@@ -532,6 +535,8 @@ fn restart_worker(entry: &mut Entry, ctx: &egui::Context, read_mode: &Arc<Atomic
     ctx.request_repaint();
 }
 
+// 这些参数就是采集线程的全部状态；打包成结构体只会把同一组字段搬来搬去。
+#[allow(clippy::too_many_arguments)]
 fn real_worker(
     path: Vec<u16>,
     spec: DriverSpec,
@@ -539,7 +544,7 @@ fn real_worker(
     tx: Sender<DeviceMsg>,
     ctx: egui::Context,
     read_mode: Arc<AtomicU8>,
-    busy: Arc<AtomicBool>,
+    busy: Arc<AtomicUsize>,
     abort: Arc<AtomicBool>,
 ) {
     run_worker(
@@ -694,7 +699,7 @@ fn run_worker<F>(
     tx: Sender<DeviceMsg>,
     ctx: egui::Context,
     read_mode: Arc<AtomicU8>,
-    busy: Arc<AtomicBool>,
+    busy: Arc<AtomicUsize>,
     abort: Arc<AtomicBool>,
 ) where
     F: FnMut() -> Result<Box<dyn Driver>, String>,
@@ -1570,6 +1575,10 @@ fn refresh_info(entry: &mut Entry, dev: &hid::HidDevice) {
     }
 }
 
+/// 一轮枚举的结果。失败时必须保留现有设备表，不能把空/部分列表当成
+/// “设备都已移除”。
+type ScanResult = Result<Vec<hid::HidDevice>, String>;
+
 pub struct DeviceManager {
     entries: Vec<Entry>,
     demo: bool,
@@ -1585,7 +1594,7 @@ pub struct DeviceManager {
     /// preparsed data；几十个接口时是几百毫秒的量级，蓝牙设备更慢。
     /// 放在 UI 线程上，点一次"重新扫描"界面就僵一下，所以扫描整体挪到
     /// 后台，结果回到 `poll` 里再合并进设备表。
-    scan_rx: Option<Receiver<Vec<hid::HidDevice>>>,
+    scan_rx: Option<Receiver<ScanResult>>,
     /// 扫描进行中又收到了重扫请求；值表示那一轮是否由用户显式发起。
     rescan_queued: Option<bool>,
     /// 本轮正在跑的扫描是否由用户显式发起。只有手动重扫才清零采集线程的
@@ -1713,10 +1722,12 @@ impl DeviceManager {
         }
         entry.tx = None;
         entry.rx = None;
+        let busy = entry.busy.take();
         if let Some(join) = entry.join.take() {
             self.retired.push(RetiredWorker {
                 id: entry.info.id.clone(),
                 join,
+                busy,
                 since: Instant::now(),
                 warned: false,
             });
@@ -1746,16 +1757,12 @@ impl DeviceManager {
                     // 旧线程可能卡在没有超时的同步发送里。新 worker 不能
                     // 与它同时打开设备，只能明确告诉用户如何恢复。
                     // 只标记正在等 worker 的条目：设备改成只读时不需要它。
-                    entry.state.link = Link::Offline(
-                        "上一连接未能退出，请重新插拔设备，或再次点击重新扫描".to_string(),
-                    );
+                    entry.state.link =
+                        Link::Offline("上一连接未能退出，请重新插拔设备或重启应用".to_string());
                 }
                 if !r.warned {
                     r.warned = true;
-                    crate::log::line(
-                        "WARN",
-                        &format!("设备 {} 的旧采集线程迟迟没有退出", r.id.0),
-                    );
+                    crate::log::line("WARN", &format!("设备 {} 的旧采集线程迟迟没有退出", r.id.0));
                 }
             }
             alive.push(r);
@@ -1784,8 +1791,11 @@ impl DeviceManager {
     /// 等待有总时长上限：真卡在超时轮询里的线程不该让"退出"点了没反应。
     pub fn shutdown(&mut self) {
         let (done_tx, done_rx) = mpsc::channel::<()>();
-        let busy_flags: Vec<Arc<AtomicBool>> =
+        // 被替换的线程已经不在 entries 里，但仍可能握着 EEPROM 写序列；
+        // 它们的 busy 标志随 RetiredWorker 保留，必须一起并入宽限期判断。
+        let mut busy_flags: Vec<Arc<AtomicUsize>> =
             self.entries.iter().filter_map(|e| e.busy.clone()).collect();
+        busy_flags.extend(self.retired.iter().filter_map(|r| r.busy.clone()));
         let mut handles: Vec<std::thread::JoinHandle<()>> = Vec::new();
         for mut entry in self.entries.drain(..) {
             // 先丢发送端：`recv_timeout` 才会立刻返回 Disconnected 而不是等超时。
@@ -1811,7 +1821,7 @@ impl DeviceManager {
         // 通道关闭会唤醒采集线程，但它可能刚取走队列里最后一批写命令；
         // 等它进入 `BusyGuard` 后再采样，才能拿到正确的宽限期。
         std::thread::sleep(SHUTDOWN_SETTLE);
-        let busy = busy_flags.iter().any(|b| b.load(Ordering::Relaxed));
+        let busy = busy_flags.iter().any(|b| b.load(Ordering::Relaxed) > 0);
         let deadline = Instant::now()
             + if busy {
                 WRITE_SHUTDOWN_WAIT
@@ -1871,8 +1881,17 @@ impl DeviceManager {
             crate::log::line("WARN", &format!("启动设备枚举线程失败：{e}，改为同步扫描"));
             let found = hid::enumerate();
             let manual = std::mem::replace(&mut self.scan_manual, false);
-            self.reconcile(found, manual);
-            self.last_scan_completed = Some(Instant::now());
+            match found {
+                Ok(found) => {
+                    self.reconcile(found, manual);
+                    self.last_scan_completed = Some(Instant::now());
+                }
+                Err(e) => {
+                    // 枚举失败不能当成空列表：保留现有设备，只报告失败。
+                    self.last_scan_failed = Some(Instant::now());
+                    crate::log::line("WARN", &format!("设备枚举失败，保留现有设备列表：{e}"));
+                }
+            }
             return;
         }
         self.scan_rx = Some(rx);
@@ -1882,7 +1901,7 @@ impl DeviceManager {
     fn apply_scan_result(&mut self) -> bool {
         let result = self.scan_rx.as_ref().map(|rx| rx.try_recv());
         match result {
-            Some(Ok(found)) => {
+            Some(Ok(Ok(found))) => {
                 self.scan_rx = None;
                 // 只有结果真的应用了才算“已更新”；发起时间不算完成时间。
                 self.last_scan_completed = Some(Instant::now());
@@ -1890,6 +1909,17 @@ impl DeviceManager {
                 self.reconcile(found, manual);
                 // 排队那一轮保留它自己的来源：可能是用户点的，也可能是
                 // 插拔事件触发的，不能一律当成手动扫描。
+                if let Some(queued_manual) = self.rescan_queued.take() {
+                    self.start_scan(queued_manual);
+                }
+                true
+            }
+            Some(Ok(Err(e))) => {
+                // 枚举失败不是“设备都没有了”：保留现有列表，只显示失败。
+                self.scan_rx = None;
+                self.scan_manual = false;
+                self.last_scan_failed = Some(Instant::now());
+                crate::log::line("WARN", &format!("设备枚举失败，保留现有设备列表：{e}"));
                 if let Some(queued_manual) = self.rescan_queued.take() {
                     self.start_scan(queued_manual);
                 }
@@ -2006,16 +2036,9 @@ impl DeviceManager {
         // 必须在 retire 之后取快照：同一轮里刚被替换的 worker 也要算进
         // “尚未退出”，否则新条目会立刻打开设备，与旧线程重叠。
         let retired_ids: Vec<DeviceId> = self.retired.iter().map(|r| r.id.clone()).collect();
-        let stale_ids: Vec<DeviceId> = self
-            .retired
-            .iter()
-            .filter(|r| r.since.elapsed() >= RETIRED_WAIT_LIMIT)
-            .map(|r| r.id.clone())
-            .collect();
-        // 普通重建仍要等旧线程退出；超过 5 秒后用户显式重扫可以强制
-        // 重建，否则界面提示“重试”但按钮永远不会生效。
-        let blocked =
-            |id: &DeviceId| retired_ids.contains(id) && !(manual && stale_ids.contains(id));
+        // 旧线程可能还握着 EEPROM 写序列；即使是用户显式重扫也不能越过它
+        // 直接打开新句柄。等 `reap_retired` 确认线程结束后再接管。
+        let blocked = |id: &DeviceId| retired_ids.contains(id);
         // 手动重扫是用户明确要求"再试一次"，把自愈计数清零。自愈次数用尽
         // 后 worker 已经被丢掉（tx/rx 为空），只清零不会恢复，必须真的
         // 重建线程；否则同 id/path 的设备会一直停在离线状态。
@@ -2039,13 +2062,13 @@ impl DeviceManager {
                     // 旧线程还没退出：等 reap_retired 接续，避免两个句柄
                     // 同时访问同一台设备。只读设备没有 worker 可起。
                     e.needs_start = e.spec.is_some();
-                } else {
-                    if manual && retired_ids.contains(&e.info.id) {
+                    if manual {
                         crate::log::line(
                             "WARN",
-                            &format!("{} 的旧线程未退出，按用户要求强制重建", e.info.model),
+                            &format!("{} 的旧采集线程尚未退出，等它结束后再重建", e.info.model),
                         );
                     }
+                } else {
                     e.needs_start = false;
                     let read_mode = e.read_mode.clone();
                     start_worker(e, &self.ctx, &read_mode);
@@ -2062,12 +2085,6 @@ impl DeviceManager {
             let id = DeviceId(Arc::from(dev.id));
             let read_mode = Arc::new(AtomicU8::new(self.mode_for(&id) as u8));
             let deferred = blocked(&id);
-            if manual && !deferred && retired_ids.contains(&id) {
-                crate::log::line(
-                    "WARN",
-                    &format!("{} 的旧线程未退出，按用户要求强制重建", dev.model),
-                );
-            }
             let mut worker: Option<WorkerParts> = None;
             let mut spawn_error: Option<String> = None;
             if let Some(spec) = spec {
@@ -2246,7 +2263,7 @@ impl DeviceManager {
             // 不能把已经画出去的数据就地改掉。
             let s = Arc::make_mut(s);
             match cmd {
-                Cmd::Polling(ms) => s.polling_ms = ms,
+                Cmd::Polling(hz) => s.polling_hz = hz,
                 Cmd::Motion(v) => s.motion = v,
                 Cmd::Line(v) => s.line_corr = v,
                 Cmd::Wave(v) => s.wave_corr = v,
@@ -2483,11 +2500,11 @@ mod tests {
         let mut cmds = vec![
             QueuedCmd {
                 seq: 1,
-                cmd: Cmd::Polling(4),
+                cmd: Cmd::Polling(250),
             },
             QueuedCmd {
                 seq: 2,
-                cmd: Cmd::Polling(2),
+                cmd: Cmd::Polling(500),
             },
             QueuedCmd {
                 seq: 3,
@@ -2499,15 +2516,24 @@ mod tests {
         assert_eq!(superseded, vec![(1, CmdOutcome::Superseded)]);
     }
 
-    /// 驱动 panic 时也要复位：否则退出会白等满 6 秒的写等待。
+    /// 驱动 panic 时也要复位；嵌套守卫必须先归零计数，外层排空守卫仍算忙。
     #[test]
-    fn busy_guard_resets_the_flag_when_dropped() {
-        let flag = Arc::new(AtomicBool::new(false));
+    fn busy_guard_counts_nested_borrows() {
+        let flag = Arc::new(AtomicUsize::new(0));
         {
-            let _guard = BusyGuard::new(&flag);
-            assert!(flag.load(Ordering::Relaxed));
+            let _outer = BusyGuard::new(&flag);
+            assert!(flag.load(Ordering::Relaxed) > 0);
+            {
+                let _inner = BusyGuard::new(&flag);
+                assert_eq!(flag.load(Ordering::Relaxed), 2);
+            }
+            assert_eq!(
+                flag.load(Ordering::Relaxed),
+                1,
+                "内层结束不能清掉外层排空守卫"
+            );
         }
-        assert!(!flag.load(Ordering::Relaxed));
+        assert_eq!(flag.load(Ordering::Relaxed), 0);
     }
 
     /// 退出时发送端先被丢弃；已经排队的命令仍要取出来执行，不能因为通道
@@ -2517,7 +2543,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         tx.send(QueuedCmd {
             seq: 1,
-            cmd: Cmd::Polling(2),
+            cmd: Cmd::Polling(500),
         })
         .expect("queue polling");
         tx.send(QueuedCmd {
@@ -2529,7 +2555,7 @@ mod tests {
         drop(tx);
         let cmds = drain_queue(&rx, Some(first));
         assert_eq!(cmds.len(), 2);
-        assert!(matches!(cmds[0].cmd, Cmd::Polling(2)));
+        assert!(matches!(cmds[0].cmd, Cmd::Polling(500)));
         assert!(matches!(cmds[1].cmd, Cmd::Activate(1)));
     }
 
@@ -2542,7 +2568,7 @@ mod tests {
         manager.scan_rx = Some(rx);
         assert!(manager.is_scanning());
         assert!(!manager.poll(), "结果还没到，不该报告列表变化");
-        tx.send(Vec::new()).expect("send scan result");
+        tx.send(Ok(Vec::new())).expect("send scan result");
         assert!(manager.poll());
         assert!(!manager.is_scanning());
         assert!(manager.list().is_empty());
@@ -2565,6 +2591,27 @@ mod tests {
         assert!(manager.last_scan_failed().is_some());
         assert!(manager.last_scan_completed().is_none());
         assert!(!manager.auto_detect_enabled(), "测试管理器没有订阅");
+    }
+
+    /// 枚举失败（SetupAPI 报错）不能当成“设备都已移除”：现有列表必须保留，
+    /// 只显示扫描失败。
+    #[test]
+    fn failed_enumerate_keeps_the_device_list() {
+        let (tx, rx) = mpsc::channel();
+        let mut manager = test_manager();
+        manager.entries.push(read_only_entry(
+            "c:abc",
+            "通用有线键盘",
+            ConnectionType::Wired,
+        ));
+        manager.scan_rx = Some(rx);
+        tx.send(Err("枚举 HID 接口中断（错误码 5）".to_string()))
+            .expect("send scan error");
+        assert!(manager.poll());
+        assert!(!manager.is_scanning());
+        assert_eq!(manager.list().len(), 1, "枚举失败不能移除现有设备");
+        assert!(manager.last_scan_failed().is_some());
+        assert!(manager.last_scan_completed().is_none());
     }
 
     /// 插拔事件等待合并窗口的 400ms 也是“检测中”，首页/浮窗要给出反馈。
@@ -2606,6 +2653,12 @@ mod tests {
             pid: 0x010C,
             brand: "BY Tech".to_string(),
             model: model.to_string(),
+            product: model.to_string(),
+            usage_page: 0x0001,
+            usage: 0x0006,
+            input_report_len: 9,
+            output_report_len: 9,
+            collections: Vec::new(),
             kind: DeviceType::Keyboard,
             connection,
             // 只读设备：reconcile 不会给它起采集线程，测试里没有副作用。
@@ -2681,11 +2734,7 @@ mod tests {
             ConnectionType::Wired,
         ));
         manager.reconcile(
-            vec![found_device(
-                "c:abc",
-                "F87",
-                ConnectionType::Wireless24G,
-            )],
+            vec![found_device("c:abc", "F87", ConnectionType::Wireless24G)],
             false,
         );
         assert_eq!(manager.entries.len(), 1);
@@ -2709,6 +2758,41 @@ mod tests {
         assert!(manager.entries.is_empty());
     }
 
+    /// 旧采集线程还没退出时，即使用户显式重扫也不能启动新 worker：两个
+    /// 线程同时打开设备会交错写入。超过等待期限也不行，必须等线程结束。
+    #[test]
+    fn reconcile_never_takes_over_a_running_retired_worker() {
+        let mut manager = test_manager();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let join = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+        manager.retired.push(RetiredWorker {
+            id: DeviceId(Arc::from("c:abc")),
+            join,
+            busy: None,
+            // 已经等了超过期限：旧实现会在这里强制重建。
+            since: ago(RETIRED_WAIT_LIMIT),
+            warned: false,
+        });
+
+        let profile = crate::driver::profile(0x24AE, 0x1214).expect("VT1 接收器");
+        let mut dev = found_device("c:abc", "VT1 Pro", ConnectionType::Wireless24G);
+        dev.vid = 0x24AE;
+        dev.pid = 0x1214;
+        dev.driver = profile.driver;
+        manager.reconcile(vec![dev], true);
+
+        let entry = &manager.list()[0];
+        assert!(entry.tx.is_none(), "旧线程退出前不能启动新 worker");
+        assert!(entry.needs_start, "旧线程结束后要自动接续");
+
+        let _ = release_tx.send(());
+        for r in manager.retired.drain(..) {
+            let _ = r.join.join();
+        }
+    }
+
     /// 已经有了快照（设备自报的真实型号），就别让型号表里的占位名把它盖
     /// 回去；连接方式仍然要刷新。
     #[test]
@@ -2723,11 +2807,7 @@ mod tests {
         entry.info.kind = DeviceType::Mouse;
         manager.entries.push(entry);
         manager.reconcile(
-            vec![found_device(
-                "c:abc",
-                "接收器",
-                ConnectionType::Wireless24G,
-            )],
+            vec![found_device("c:abc", "接收器", ConnectionType::Wireless24G)],
             false,
         );
         assert_eq!(
@@ -2756,13 +2836,13 @@ mod tests {
         manager.entries.push(entry);
 
         let id = DeviceId(Arc::from("c:abc"));
-        manager.send(&id, Cmd::Polling(2));
+        manager.send(&id, Cmd::Polling(500));
         assert!(manager.list()[0].state.writing, "写命令发出后应为写入中");
         assert!(matches!(
             cmd_rx.try_recv(),
             Ok(QueuedCmd {
                 seq: 1,
-                cmd: Cmd::Polling(2)
+                cmd: Cmd::Polling(500)
             })
         ));
 
@@ -2788,7 +2868,7 @@ mod tests {
         manager.entries.push(entry);
 
         let id = DeviceId(Arc::from("c:abc"));
-        manager.send(&id, Cmd::Polling(2));
+        manager.send(&id, Cmd::Polling(500));
 
         msg_tx
             .send(DeviceMsg::Write {
@@ -2851,10 +2931,10 @@ mod tests {
         manager.entries.push(entry);
 
         let id = DeviceId(Arc::from("c:abc"));
-        manager.send(&id, Cmd::Polling(2));
+        manager.send(&id, Cmd::Polling(500));
 
         let old = Snapshot {
-            polling_ms: 8,
+            polling_hz: 125,
             ..Snapshot::default()
         };
         msg_tx
@@ -2865,13 +2945,13 @@ mod tests {
             .unwrap();
         manager.poll();
         assert_eq!(
-            manager.list()[0].state.snap.as_ref().map(|s| s.polling_ms),
-            Some(2),
+            manager.list()[0].state.snap.as_ref().map(|s| s.polling_hz),
+            Some(500),
             "读取发生在编辑之前的快照必须丢弃，保留乐观值"
         );
 
         let fresh = Snapshot {
-            polling_ms: 4,
+            polling_hz: 250,
             ..Snapshot::default()
         };
         msg_tx
@@ -2882,8 +2962,8 @@ mod tests {
             .unwrap();
         manager.poll();
         assert_eq!(
-            manager.list()[0].state.snap.as_ref().map(|s| s.polling_ms),
-            Some(4)
+            manager.list()[0].state.snap.as_ref().map(|s| s.polling_hz),
+            Some(250)
         );
     }
 
@@ -2941,7 +3021,7 @@ mod tests {
                 msg_tx,
                 egui::Context::default(),
                 Arc::new(AtomicU8::new(ReadMode::Full as u8)),
-                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicBool::new(false)),
             );
         });
@@ -2963,7 +3043,7 @@ mod tests {
         cmd_tx
             .send(QueuedCmd {
                 seq: 1,
-                cmd: Cmd::Polling(2),
+                cmd: Cmd::Polling(500),
             })
             .unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -3016,7 +3096,7 @@ mod tests {
         };
         let mut snap = Snapshot::default();
         assert_eq!(
-            dev.apply_batch(&[Cmd::Polling(2), Cmd::Polling(4)], &mut snap)
+            dev.apply_batch(&[Cmd::Polling(500), Cmd::Polling(250)], &mut snap)
                 .unwrap(),
             WriteOutcome::Committed
         );
@@ -3062,7 +3142,10 @@ mod tests {
         };
         let mut snap = Snapshot::default();
         let err = dev
-            .apply_batch(&[Cmd::Lod(3), Cmd::Polling(2), Cmd::Line(true)], &mut snap)
+            .apply_batch(
+                &[Cmd::Lod(3), Cmd::Polling(500), Cmd::Line(true)],
+                &mut snap,
+            )
             .unwrap_err();
         assert!(matches!(err, WriteError::Unconfirmed(_)));
         assert_eq!(
@@ -3106,14 +3189,14 @@ mod tests {
                 msg_tx,
                 egui::Context::default(),
                 Arc::new(AtomicU8::new(ReadMode::Full as u8)),
-                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicBool::new(false)),
             );
         });
         cmd_tx
             .send(QueuedCmd {
                 seq: 7,
-                cmd: Cmd::Polling(2),
+                cmd: Cmd::Polling(500),
             })
             .unwrap();
 
@@ -3180,7 +3263,7 @@ mod tests {
                 msg_tx,
                 egui::Context::default(),
                 Arc::new(AtomicU8::new(ReadMode::Full as u8)),
-                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicBool::new(false)),
             );
         });
@@ -3188,7 +3271,7 @@ mod tests {
         cmd_tx
             .send(QueuedCmd {
                 seq: 1,
-                cmd: Cmd::Polling(2),
+                cmd: Cmd::Polling(500),
             })
             .unwrap();
 
@@ -3260,7 +3343,7 @@ mod tests {
                 msg_tx,
                 egui::Context::default(),
                 Arc::new(AtomicU8::new(ReadMode::Full as u8)),
-                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicBool::new(false)),
             );
         });
@@ -3355,14 +3438,14 @@ mod tests {
                 msg_tx,
                 egui::Context::default(),
                 Arc::new(AtomicU8::new(ReadMode::Full as u8)),
-                Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicUsize::new(0)),
                 Arc::new(AtomicBool::new(false)),
             );
         });
         cmd_tx
             .send(QueuedCmd {
                 seq: 1,
-                cmd: Cmd::Polling(2),
+                cmd: Cmd::Polling(500),
             })
             .unwrap();
         // 等第一批真正写入后再发第二批并关通道：此刻 worker 在保护期里，
@@ -3375,7 +3458,7 @@ mod tests {
         cmd_tx
             .send(QueuedCmd {
                 seq: 2,
-                cmd: Cmd::Polling(4),
+                cmd: Cmd::Polling(250),
             })
             .unwrap();
         drop(cmd_tx);
@@ -3403,8 +3486,8 @@ mod tests {
         );
         let applied = applied.lock().unwrap();
         assert_eq!(applied.len(), 2, "两批修改都要写到设备");
-        assert!(matches!(applied[0], Cmd::Polling(2)));
-        assert!(matches!(applied[1], Cmd::Polling(4)));
+        assert!(matches!(applied[0], Cmd::Polling(500)));
+        assert!(matches!(applied[1], Cmd::Polling(250)));
         assert!(flushed.load(Ordering::SeqCst), "排空后仍要 flush");
     }
 }

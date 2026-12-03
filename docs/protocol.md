@@ -14,8 +14,10 @@
 | 状态通道（被动上报） | `0xFF00` | `0x02` | `0xBB` | 6 字节 |
 
 访问方式：SetupAPI 枚举 HID 接口 → `CreateFileW`(shared) → 用 `HidD_GetAttributes`
-匹配 VID/PID、`HidP_GetCaps` 匹配 usage page/usage。传输用
-`HidD_SetOutputReport` / `HidD_GetInputReport`（控制传输），不是重叠 I/O 的 ReadFile。
+匹配 VID/PID、`HidP_GetCaps` 匹配 usage page/usage。发送优先用 overlapped
+`WriteFile`，读取优先用 overlapped `ReadFile`（带超时）；集合不支持重叠 I/O 时回退到
+`HidD_SetOutputReport` / `HidD_GetInputReport`。读取路径若带报告 ID 前缀，由传输层
+剥掉，协议层拿到的应答一律是 32 字节、状态在首字节。
 官方程序会同时打开两个句柄（抓包里是 `0x85c` 写、`0x860` 读）。
 
 ### 1.1 有线模式

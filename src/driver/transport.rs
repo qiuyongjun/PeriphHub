@@ -20,8 +20,13 @@ use windows_sys::Win32::Storage::FileSystem::{
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
     fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read: *mut u32, ov: *mut Overlapped) -> i32;
-    fn WriteFile(h: HANDLE, buf: *const c_void, n: u32, written: *mut u32, ov: *mut Overlapped)
-        -> i32;
+    fn WriteFile(
+        h: HANDLE,
+        buf: *const c_void,
+        n: u32,
+        written: *mut u32,
+        ov: *mut Overlapped,
+    ) -> i32;
     fn CreateEventW(attr: *mut c_void, manual: i32, initial: i32, name: *const u16) -> HANDLE;
     fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
     fn GetOverlappedResult(h: HANDLE, ov: *mut Overlapped, transferred: *mut u32, wait: i32)
@@ -42,9 +47,7 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// 只有“这个集合没有对应端点”才回退。`ERROR_INVALID_PARAMETER` 对写来说
 /// 更可能是报文长度/格式错误，不能据此永久关闭发送超时。
 fn unsupported_read(code: u32) -> bool {
-    code == ERROR_INVALID_FUNCTION
-        || code == ERROR_NOT_SUPPORTED
-        || code == ERROR_INVALID_PARAMETER
+    code == ERROR_INVALID_FUNCTION || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_PARAMETER
 }
 
 fn unsupported_write(code: u32) -> bool {
@@ -140,10 +143,23 @@ pub(crate) struct OverlappedHid {
     read_unsupported: bool,
     /// 该集合不支持 overlapped 写入，已回退到同步 `HidD_SetOutputReport`。
     fallback_send: bool,
+    /// 只读诊断会话：不支持 overlapped 写入时直接失败，不回退到没有超时
+    /// 的同步发送。
+    strict: bool,
 }
 
 impl OverlappedHid {
     pub(crate) fn open(path: &[u16], report_len: usize) -> Result<Self, String> {
+        Self::with_mode(path, report_len, false)
+    }
+
+    /// 只读诊断会话：写入失败时不切换到同步 `HidD_SetOutputReport`，
+    /// 否则设备异常时查询请求的发送会绕过所有超时。
+    pub(crate) fn open_strict(path: &[u16], report_len: usize) -> Result<Self, String> {
+        Self::with_mode(path, report_len, true)
+    }
+
+    fn with_mode(path: &[u16], report_len: usize, strict: bool) -> Result<Self, String> {
         let p = wide_path(path);
         let handle = unsafe {
             CreateFileW(
@@ -169,6 +185,7 @@ impl OverlappedHid {
             abandoned_writes: Vec::new(),
             read_unsupported: false,
             fallback_send: false,
+            strict,
         })
     }
 
@@ -351,6 +368,11 @@ impl OverlappedHid {
             let code = GetLastError();
             if code != ERROR_IO_PENDING {
                 if unsupported_write(code) {
+                    // 只读诊断不切换同步发送：HidD_SetOutputReport 没有超时，
+                    // 设备异常时会把整个查询挂住。
+                    if self.strict {
+                        return Err("发送方式不支持（只读诊断不回退到同步发送）".into());
+                    }
                     self.fallback_send = true;
                     return Err("发送方式不支持".into());
                 }
@@ -434,6 +456,24 @@ fn split_timeout(timeout: Duration) -> (u32, u32) {
     (total.saturating_sub(grace), grace)
 }
 
+/// 把 `ReadFile` 的原始帧归一到协议层的应答格式。
+///
+/// Rapoo 的应答是 32 字节、状态在首字节；带报告 ID 的集合会让 `ReadFile`
+/// 多返回一个 ID 前缀字节。两种长度都接受，其余长度不是本通道的应答。
+fn normalize_reply(frame: Vec<u8>, report_id: u8, report_len: usize) -> Option<Vec<u8>> {
+    let frame = if frame.len() == report_len + 1 {
+        // 只有报告 ID 匹配才是本通道的应答；同集合其它输入报告不能剥掉
+        // 首字节后当成协议应答。
+        if frame[0] != report_id {
+            return None;
+        }
+        frame[1..].to_vec()
+    } else {
+        frame
+    };
+    (frame.len() == report_len).then_some(frame)
+}
+
 impl HidTransport for OverlappedHid {
     fn send(&mut self, report: &[u8]) -> Result<(), String> {
         if self.fallback_send {
@@ -476,7 +516,11 @@ unsafe impl Send for OverlappedHid {}
 /// 以前这里直接调 `HidD_GetInputReport`：它是同步 IOCTL，没有超时，
 /// 设备卡死时采集线程会永久停在这次调用上，上层所有写入期限、退出预算
 /// 和 `link_alive` 都失效。现在复用 `OverlappedHid` 的 `ReadFile` 路径，
-/// 把超时真正交给内核；报告 ID 不符的输入帧继续等待剩余预算。
+/// 把超时真正交给内核；长度不符的输入帧继续等待剩余预算。
+///
+/// 协议层的应答以状态字节开头（见 `docs/protocol.md` §2），而带报告 ID 的
+/// 集合会让 `ReadFile` 在输入报告前多放一个 ID 字节。这里统一剥掉前缀，
+/// 让两条读取路径交给协议层的都是同一个 32 字节格式。
 pub(crate) struct BlockingHid {
     inner: OverlappedHid,
     report_id: u8,
@@ -490,17 +534,47 @@ pub(crate) struct BlockingHid {
     /// 连续无数据次数，用于提示“可能只支持控制端点”。
     timeouts: u32,
     hinted: bool,
+    /// 只读诊断会话：不允许回退到没有超时的同步查询或同步发送，也不接受
+    /// legacy 开关。
+    strict: bool,
 }
 
 impl BlockingHid {
     pub(crate) fn open(path: &[u16], report_id: u8, report_len: usize) -> Result<Self, String> {
+        Self::with_mode(path, report_id, report_len, false)
+    }
+
+    /// 只读诊断会话：集合不支持 overlapped 读取时直接失败，而不是切到
+    /// 无超时的 `HidD_GetInputReport`。`PERIPHHUB_RAPOO_LEGACY_READ` 是
+    /// 真机排查用的运行期开关，诊断路径忽略它。
+    pub(crate) fn open_strict(
+        path: &[u16],
+        report_id: u8,
+        report_len: usize,
+    ) -> Result<Self, String> {
+        Self::with_mode(path, report_id, report_len, true)
+    }
+
+    fn with_mode(
+        path: &[u16],
+        report_id: u8,
+        report_len: usize,
+        strict: bool,
+    ) -> Result<Self, String> {
         // 部分只暴露控制端点的设备会让 ReadFile 永远超时；留一个显式开关，
         // 便于真机排查时强制走旧的同步查询。
-        let fallback = std::env::var("PERIPHHUB_RAPOO_LEGACY_READ")
-            .map(|v| v == "1")
-            .unwrap_or(false);
+        let fallback = !strict
+            && std::env::var("PERIPHHUB_RAPOO_LEGACY_READ")
+                .map(|v| v == "1")
+                .unwrap_or(false);
         Ok(Self {
-            inner: OverlappedHid::open(path, report_len)?,
+            // 多留一个字节：集合带报告 ID 时，ReadFile 会把 ID 放在首字节。
+            // strict 要同时传给发送路径，否则查询请求仍可能回退到同步发送。
+            inner: if strict {
+                OverlappedHid::open_strict(path, report_len + 1)?
+            } else {
+                OverlappedHid::open(path, report_len + 1)?
+            },
             report_id,
             report_len,
             path: path.to_vec(),
@@ -508,6 +582,7 @@ impl BlockingHid {
             legacy: None,
             timeouts: 0,
             hinted: false,
+            strict,
         })
     }
 
@@ -515,10 +590,14 @@ impl BlockingHid {
         self.timeouts = self.timeouts.saturating_add(1);
         if self.timeouts >= 5 && !self.hinted {
             self.hinted = true;
-            crate::log::line(
-                "WARN",
-                "连续读取超时；若该设备只支持控制端点，可设置 PERIPHHUB_RAPOO_LEGACY_READ=1 后重启",
-            );
+            if self.strict {
+                crate::log::line("WARN", "只读诊断连续读取超时，已停止；不会回退到同步查询");
+            } else {
+                crate::log::line(
+                    "WARN",
+                    "连续读取超时；若该设备只支持控制端点，可设置 PERIPHHUB_RAPOO_LEGACY_READ=1 后重启",
+                );
+            }
         }
     }
 
@@ -592,9 +671,9 @@ impl HidTransport for BlockingHid {
             match self.inner.recv(left) {
                 Ok(Some(frame)) => {
                     self.timeouts = 0;
-                    // 同一集合里的其他输入报告不是协议应答，丢掉后继续等。
-                    if frame.first() == Some(&self.report_id) {
-                        return Ok(Some(frame));
+                    // 其他输入报告（长度不符）不是协议应答，丢掉后继续等。
+                    if let Some(reply) = normalize_reply(frame, self.report_id, self.report_len) {
+                        return Ok(Some(reply));
                     }
                 }
                 Ok(None) => {
@@ -603,6 +682,9 @@ impl HidTransport for BlockingHid {
                 }
                 Err(e) => {
                     if self.inner.read_unsupported() {
+                        if self.strict {
+                            return Err("该集合不支持带超时的读取，只读诊断不回退到同步查询".into());
+                        }
                         self.fallback = true;
                         crate::log::line(
                             "WARN",
@@ -618,5 +700,71 @@ impl HidTransport for BlockingHid {
 
     fn alive(&self) -> bool {
         self.inner.alive()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::normalize_reply;
+
+    const REPORT_LEN: usize = 32;
+    const REPORT_ID: u8 = 0xBA;
+
+    /// 真机应答（状态在首字节）原样交给协议层。
+    #[test]
+    fn status_first_reply_passes_through() {
+        let mut frame = vec![0u8; REPORT_LEN];
+        frame[0] = 1;
+        frame[1] = 0x7D;
+        assert_eq!(
+            normalize_reply(frame.clone(), REPORT_ID, REPORT_LEN),
+            Some(frame)
+        );
+    }
+
+    /// 带报告 ID 的集合：`ReadFile` 多返回一个前缀字节，必须剥掉后才能
+    /// 按协议解析状态。原始报文 `BA 01 7D 00…` 应变成 `01 7D 00…`。
+    #[test]
+    fn report_id_prefix_is_stripped() {
+        let mut raw = vec![0u8; REPORT_LEN + 1];
+        raw[0] = REPORT_ID;
+        raw[1] = 1;
+        raw[2] = 0x7D;
+        let reply = normalize_reply(raw, REPORT_ID, REPORT_LEN).expect("应剥掉报告 ID 前缀");
+        assert_eq!(reply.len(), REPORT_LEN);
+        assert_eq!(&reply[..2], &[1, 0x7D]);
+    }
+
+    /// 长度不符的帧（其他输入报告）不能当成应答。
+    #[test]
+    fn frames_of_other_lengths_are_rejected() {
+        assert_eq!(
+            normalize_reply(vec![0u8; REPORT_LEN - 1], REPORT_ID, REPORT_LEN),
+            None
+        );
+        assert_eq!(
+            normalize_reply(vec![0u8; REPORT_LEN + 2], REPORT_ID, REPORT_LEN),
+            None
+        );
+    }
+
+    /// 同集合的其它输入报告可能恰好也是 33 字节；报告 ID 不匹配时必须丢弃，
+    /// 不能剥掉首字节后当成协议应答。
+    #[test]
+    fn frames_with_other_report_ids_are_rejected() {
+        let mut raw = vec![0u8; REPORT_LEN + 1];
+        raw[0] = 0xBB;
+        raw[1] = 1;
+        raw[2] = 0x7D;
+        assert_eq!(normalize_reply(raw, REPORT_ID, REPORT_LEN), None);
+    }
+
+    /// 总超时按“等待数据 + 取消确认”拆分，绝不超出调用方的预算。
+    #[test]
+    fn timeout_budget_includes_cancel_grace() {
+        let split = |ms| super::split_timeout(std::time::Duration::from_millis(ms));
+        assert_eq!(split(400), (350, 50));
+        assert_eq!(split(30), (0, 30), "短超时必须全部留给取消确认");
+        assert_eq!(split(0), (0, 0));
     }
 }

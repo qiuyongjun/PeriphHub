@@ -267,7 +267,7 @@ fn status_card(ui: &mut Ui, p: &Palette, info: &DeviceInfo, state: &DeviceState,
         // 这里没有百分比就不摆电量区，避免把状态词当成数值展示。
         let wired = info.connection.is_wired();
         // 能力位说没有电量，就不摆一列永远读不到的 "--"。
-        let show_battery = snap.caps.battery && (state.battery.is_some() || !wired);
+        let show_battery = snap.caps.battery.read && (state.battery.is_some() || !wired);
         ui.add_space(if show_battery { 14.0 } else { 10.0 });
 
         if show_battery {
@@ -300,13 +300,11 @@ fn status_card(ui: &mut Ui, p: &Palette, info: &DeviceInfo, state: &DeviceState,
             ui.add_space(10.0);
         }
 
-        let hz = 1000 / snap.polling_ms.max(1) as u32;
-        if snap.caps.polling {
-            status_row(ui, p, "回报率", &hz.to_string(), "Hz");
+        if snap.caps.polling.read {
+            status_row(ui, p, "回报率", &snap.polling_hz.to_string(), "Hz");
         }
-        if snap.caps.dpi {
-            let active = snap.stage_active as usize;
-            let current = snap.dpi.get(active).copied().unwrap_or(0);
+        if snap.caps.dpi.read {
+            let current = snap.current_dpi().unwrap_or(0);
             status_row(ui, p, "当前 DPI", &current.to_string(), "");
         }
     });
@@ -346,7 +344,7 @@ fn settings_column(
     cmds: &mut Vec<Cmd>,
 ) {
     let mut action = ViewAction { cmds: Vec::new() };
-    if snap.caps.dpi {
+    if snap.caps.dpi.write {
         dpi_card(
             ui,
             p,
@@ -358,15 +356,15 @@ fn settings_column(
         );
         ui.add_space(14.0);
     }
-    if snap.caps.polling {
-        polling_card(ui, p, snap, writable, info.limits.polling, &mut action);
+    if snap.caps.polling.write {
+        polling_card(ui, p, snap, writable, info.limits.polling_hz, &mut action);
         ui.add_space(14.0);
     }
-    if snap.caps.sensor {
+    if snap.caps.has_sensor_settings() {
         settings_card(ui, p, state, ed, info.limits, writable, &mut action);
         ui.add_space(14.0);
     }
-    if !snap.caps.polling && !snap.caps.sensor {
+    if !snap.caps.polling.write && !snap.caps.has_sensor_settings() {
         limited_card(ui, p, snap);
         ui.add_space(14.0);
     }
@@ -384,8 +382,8 @@ fn dpi_card(
     action: &mut ViewAction,
 ) {
     let active = snap.stage_active as usize;
-    let current = snap.dpi.get(active).copied().unwrap_or(0);
-    let stages = snap.caps.dpi_stages;
+    let current = snap.current_dpi().unwrap_or(0);
+    let stages = snap.caps.dpi_stages.write;
     // 只收集真正偏离基线的档位；没有偏离时不显示恢复入口，正常状态下少一个按钮。
     let diffs: Vec<(usize, u16)> = baseline
         .map(|base| {
@@ -475,7 +473,7 @@ fn dpi_editor(
     let stage = snap.stage_active;
     let active = stage as usize;
     let current = snap.dpi.get(active).copied().unwrap_or(0);
-    let stages = snap.caps.dpi_stages;
+    let stages = snap.caps.dpi_stages.write;
     // 被改动过才把初始值摆出来：用户随时能看出“原来是多少”，又不会在没改
     // 的时候多一行干扰信息。
     let initial = baseline.and_then(|b| b.get(active).copied());
@@ -634,7 +632,7 @@ fn polling_card(
     p: &Palette,
     snap: &Snapshot,
     enabled: bool,
-    options: &'static [u8],
+    options: &'static [u16],
     action: &mut ViewAction,
 ) {
     card(ui, p, |ui| {
@@ -647,11 +645,10 @@ fn polling_card(
         ui.add_space(10.0);
         ui.add_enabled_ui(enabled, |ui| {
             ui.horizontal_wrapped(|ui| {
-                for &ms in options {
-                    let hz = 1000 / ms.max(1) as u32;
-                    let selected = snap.polling_ms == ms;
+                for &hz in options {
+                    let selected = snap.polling_hz == hz;
                     if chip(ui, p, &format!("{hz} Hz"), selected).clicked() && !selected {
-                        action.cmds.push(Cmd::Polling(ms));
+                        action.cmds.push(Cmd::Polling(hz));
                     }
                 }
             });
@@ -694,7 +691,7 @@ fn limited_card(ui: &mut Ui, p: &Palette, snap: &Snapshot) {
         row(
             ui,
             "DPI",
-            snap.caps.dpi,
+            snap.caps.dpi.write,
             &format!("{}–{}", snap.dpi_min, snap.dpi_max),
         );
         // `surface` 把垂直间距清零了，能力行之间要显式留白。
@@ -702,17 +699,22 @@ fn limited_card(ui: &mut Ui, p: &Palette, snap: &Snapshot) {
         row(
             ui,
             "电量",
-            snap.caps.battery,
-            if snap.caps.battery {
+            snap.caps.battery.read,
+            if snap.caps.battery.read {
                 "后台定期读取"
             } else {
                 "固件未上报"
             },
         );
         ui.add_space(6.0);
-        row(ui, "回报率", snap.caps.polling, "固件固定，不可调");
+        row(ui, "回报率", snap.caps.polling.write, "固件固定，不可调");
         ui.add_space(6.0);
-        row(ui, "静默高度 / 防抖 / 休眠", snap.caps.sensor, "未开放");
+        row(
+            ui,
+            "静默高度 / 防抖 / 休眠",
+            snap.caps.has_sensor_settings(),
+            "未开放",
+        );
         ui.add_space(6.0);
         setting_note(
             ui,
@@ -734,146 +736,170 @@ fn settings_card(
     let Some(snap) = state.snap.as_ref() else {
         return;
     };
+    let caps = snap.caps;
+    // 卡片里的每一行都按自己的能力位显示；固件只开放一部分时不能整组
+    // 隐掉，也不能把不支持的开关摆出来点了没反应。
+    let toggles = caps.motion_sync.write || caps.line_corr.write || caps.wave_corr.write;
+    let steppers = caps.debounce_press.write
+        || caps.debounce_release.write
+        || caps.sleep.write
+        || caps.lod.write;
     card(ui, p, |ui| {
         section_heading(ui, p, "传感器与按键", "调整追踪修正、按键响应和休眠行为");
         ui.add_space(12.0);
         ui.add_enabled_ui(enabled, |ui| {
-            toggle_row(
-                ui,
-                p,
-                "移动同步",
-                "把鼠标的移动轨迹交给算法做平滑修正，让追踪更稳；关闭后指针更跟手、更接近原始输入",
-                "竞技关闭",
-                snap.motion,
-                |v| {
-                    action.cmds.push(Cmd::Motion(v));
-                },
-            );
-            toggle_row(
-                ui,
-                p,
-                "直线修正",
-                "横向拖动时把轨迹“拉直”，消除手上的细微抖动；开启后画不出小幅斜线",
-                "办公开启",
-                snap.line_corr,
-                |v| {
-                    action.cmds.push(Cmd::Line(v));
-                },
-            );
-            toggle_row(
-                ui,
-                p,
-                "波纹修正",
-                "在高 DPI 下抑制轨迹的波浪状抖动，让慢速移动更顺；低 DPI 时几乎感觉不到",
-                "3200 以上开启",
-                snap.wave_corr,
-                |v| {
-                    action.cmds.push(Cmd::Wave(v));
-                },
-            );
-            ui.add_space(4.0);
-            divider(ui, p);
-            ui.add_space(10.0);
+            if caps.motion_sync.write {
+                toggle_row(
+                    ui,
+                    p,
+                    "移动同步",
+                    "把鼠标的移动轨迹交给算法做平滑修正，让追踪更稳；关闭后指针更跟手、更接近原始输入",
+                    "竞技关闭",
+                    snap.motion,
+                    |v| {
+                        action.cmds.push(Cmd::Motion(v));
+                    },
+                );
+            }
+            if caps.line_corr.write {
+                toggle_row(
+                    ui,
+                    p,
+                    "直线修正",
+                    "横向拖动时把轨迹“拉直”，消除手上的细微抖动；开启后画不出小幅斜线",
+                    "办公开启",
+                    snap.line_corr,
+                    |v| {
+                        action.cmds.push(Cmd::Line(v));
+                    },
+                );
+            }
+            if caps.wave_corr.write {
+                toggle_row(
+                    ui,
+                    p,
+                    "波纹修正",
+                    "在高 DPI 下抑制轨迹的波浪状抖动，让慢速移动更顺；低 DPI 时几乎感觉不到",
+                    "3200 以上开启",
+                    snap.wave_corr,
+                    |v| {
+                        action.cmds.push(Cmd::Wave(v));
+                    },
+                );
+            }
+            if toggles && steppers {
+                ui.add_space(4.0);
+                divider(ui, p);
+                ui.add_space(10.0);
+            }
 
-            stepper_row(
-                ui,
-                p,
-                "按下防抖",
-                "按下瞬间的过滤时长，用来挡掉触点抖动造成的误触双击",
-                "常用 8 ms",
-                &ed.deb_press
-                    .clamp(limits.debounce.0, limits.debounce.1)
-                    .to_string(),
-                "ms",
-                |m, c| {
-                    let base = ed.deb_press.clamp(limits.debounce.0, limits.debounce.1);
-                    if m {
-                        action.cmds.push(Cmd::Debounce(
-                            base.saturating_sub(1).max(limits.debounce.0),
-                            true,
-                        ));
-                    }
-                    if c {
-                        action
-                            .cmds
-                            .push(Cmd::Debounce((base + 1).min(limits.debounce.1), true));
-                    }
-                },
-            );
-            stepper_row(
-                ui,
-                p,
-                "抬起防抖",
-                "松开瞬间的过滤时长；调得太大会让连点跟不上手速",
-                "常用 8 ms",
-                &ed.deb_release
-                    .clamp(limits.debounce.0, limits.debounce.1)
-                    .to_string(),
-                "ms",
-                |m, c| {
-                    let base = ed.deb_release.clamp(limits.debounce.0, limits.debounce.1);
-                    if m {
-                        action.cmds.push(Cmd::Debounce(
-                            base.saturating_sub(1).max(limits.debounce.0),
-                            false,
-                        ));
-                    }
-                    if c {
-                        action
-                            .cmds
-                            .push(Cmd::Debounce((base + 1).min(limits.debounce.1), false));
-                    }
-                },
-            );
-            stepper_row(
-                ui,
-                p,
-                "休眠等待",
-                "闲置多久后进入休眠省电，唤醒要再点一下或晃一下鼠标；有线连接时不休眠",
-                "常用 10 分钟",
-                &ed.sleep_min
-                    .clamp(limits.sleep.0, limits.sleep.1)
-                    .to_string(),
-                "分钟",
-                |m, c| {
-                    let base = ed.sleep_min.clamp(limits.sleep.0, limits.sleep.1);
-                    if m {
-                        action
-                            .cmds
-                            .push(Cmd::Sleep(base.saturating_sub(1).max(limits.sleep.0)));
-                    }
-                    if c {
-                        action.cmds.push(Cmd::Sleep((base + 1).min(limits.sleep.1)));
-                    }
-                },
-            );
-            let lod_rec = limits
-                .lod_recommended
-                .map(|range| lod_range_text(range, limits.lod_scale))
-                .unwrap_or_default();
-            // "1.0 mm" / "—"：拆成数值与单位两段，单位和数字各用各的字族。
-            let lod = lod_text(ed.lod.clamp(limits.lod.0, limits.lod.1), limits.lod_scale);
-            let (lod_value, lod_unit) = lod.split_once(' ').unwrap_or((lod.as_str(), ""));
-            stepper_row(
-                ui,
-                p,
-                "静默高度 LOD",
-                "鼠标离开桌面多少毫米后停止追踪。越低，抬鼠归位后指针越不容易漂",
-                &lod_rec,
-                lod_value,
-                lod_unit,
-                |m, c| {
-                    let base = ed.lod.clamp(limits.lod.0, limits.lod.1);
-                    if m {
-                        action
-                            .cmds
-                            .push(Cmd::Lod(base.saturating_sub(1).max(limits.lod.0)));
-                    }
-                    if c {
-                        action.cmds.push(Cmd::Lod((base + 1).min(limits.lod.1)));
-                    }
-                },
-            );
+            if caps.debounce_press.write {
+                stepper_row(
+                    ui,
+                    p,
+                    "按下防抖",
+                    "按下瞬间的过滤时长，用来挡掉触点抖动造成的误触双击",
+                    "常用 8 ms",
+                    &ed.deb_press
+                        .clamp(limits.debounce.0, limits.debounce.1)
+                        .to_string(),
+                    "ms",
+                    |m, c| {
+                        let base = ed.deb_press.clamp(limits.debounce.0, limits.debounce.1);
+                        if m {
+                            action.cmds.push(Cmd::Debounce(
+                                base.saturating_sub(1).max(limits.debounce.0),
+                                true,
+                            ));
+                        }
+                        if c {
+                            action
+                                .cmds
+                                .push(Cmd::Debounce((base + 1).min(limits.debounce.1), true));
+                        }
+                    },
+                );
+            }
+            if caps.debounce_release.write {
+                stepper_row(
+                    ui,
+                    p,
+                    "抬起防抖",
+                    "松开瞬间的过滤时长；调得太大会让连点跟不上手速",
+                    "常用 8 ms",
+                    &ed.deb_release
+                        .clamp(limits.debounce.0, limits.debounce.1)
+                        .to_string(),
+                    "ms",
+                    |m, c| {
+                        let base = ed.deb_release.clamp(limits.debounce.0, limits.debounce.1);
+                        if m {
+                            action.cmds.push(Cmd::Debounce(
+                                base.saturating_sub(1).max(limits.debounce.0),
+                                false,
+                            ));
+                        }
+                        if c {
+                            action
+                                .cmds
+                                .push(Cmd::Debounce((base + 1).min(limits.debounce.1), false));
+                        }
+                    },
+                );
+            }
+            if caps.sleep.write {
+                stepper_row(
+                    ui,
+                    p,
+                    "休眠等待",
+                    "闲置多久后进入休眠省电，唤醒要再点一下或晃一下鼠标；有线连接时不休眠",
+                    "常用 10 分钟",
+                    &ed.sleep_min
+                        .clamp(limits.sleep.0, limits.sleep.1)
+                        .to_string(),
+                    "分钟",
+                    |m, c| {
+                        let base = ed.sleep_min.clamp(limits.sleep.0, limits.sleep.1);
+                        if m {
+                            action
+                                .cmds
+                                .push(Cmd::Sleep(base.saturating_sub(1).max(limits.sleep.0)));
+                        }
+                        if c {
+                            action.cmds.push(Cmd::Sleep((base + 1).min(limits.sleep.1)));
+                        }
+                    },
+                );
+            }
+            if caps.lod.write {
+                let lod_rec = limits
+                    .lod_recommended
+                    .map(|range| lod_range_text(range, limits.lod_scale))
+                    .unwrap_or_default();
+                // "1.0 mm" / "—"：拆成数值与单位两段，单位和数字各用各的字族。
+                let lod = lod_text(ed.lod.clamp(limits.lod.0, limits.lod.1), limits.lod_scale);
+                let (lod_value, lod_unit) = lod.split_once(' ').unwrap_or((lod.as_str(), ""));
+                stepper_row(
+                    ui,
+                    p,
+                    "静默高度 LOD",
+                    "鼠标离开桌面多少毫米后停止追踪。越低，抬鼠归位后指针越不容易漂",
+                    &lod_rec,
+                    lod_value,
+                    lod_unit,
+                    |m, c| {
+                        let base = ed.lod.clamp(limits.lod.0, limits.lod.1);
+                        if m {
+                            action
+                                .cmds
+                                .push(Cmd::Lod(base.saturating_sub(1).max(limits.lod.0)));
+                        }
+                        if c {
+                            action.cmds.push(Cmd::Lod((base + 1).min(limits.lod.1)));
+                        }
+                    },
+                );
+            }
 
             if matches!(state.link, Link::Connecting) {
                 ui.add_space(8.0);

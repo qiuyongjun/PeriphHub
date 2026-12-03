@@ -1,0 +1,28 @@
+{
+  "schema": 1,
+  "device": {
+    "brand": "Logitech",
+    "model": "G304",
+    "vid": "046D",
+    "pid": "C53F",
+    "connection": "receiver",
+    "firmware": null
+  },
+  "source": {
+    "kind": "derived",
+    "ref": "docs/logitech-g304.md §5（2026-10-31 真机电量应答 11 01 05 0A 1E 14 00 00）；请求帧按 HID++ 2.0 长通道格式构造，swid 取驱动首个请求 0x0B"
+  },
+  "session": "read_only_battery",
+  "exchanges": [
+    {
+      "request": "11 01 05 0B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+        "11 01 05",
+        "11 01 05 0A 1E 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "delay_ms": 12,
+      "note": "查询 0x1000 电量：先来一条别的 feature 的迟到应答（乱序），再来一条 3 字节短帧，最后是电量 30%"
+    }
+  ]
+}

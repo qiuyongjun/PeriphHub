@@ -1,27 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
-// 整个程序直接调用 SetupAPI / hid.dll / 注册表，没有任何跨平台回退路径。
-// 让别的平台在编译期就得到一句人话，而不是一屏链接错误。
-#[cfg(not(windows))]
-compile_error!(
-    "PeriphHub 直接调用 Win32 API（SetupAPI / hid.dll / 注册表），只能在 Windows 上构建。"
-);
-
-mod app;
-mod autostart;
-mod config;
-mod demo;
-mod devices;
-mod driver;
-mod hid;
-mod log;
-mod shadow;
-mod sysinput;
-mod theme;
-mod tray;
-mod ui;
-
+// 共享实现都在 lib.rs 里；这里只保留窗口创建与单实例逻辑。
 use eframe::egui;
+use periphhub::{app, config, log, theme, ui};
 
 fn main() -> eframe::Result<()> {
     // 双开没有任何好处：两个进程会互相覆盖 config.json（原子替换防不住两个
@@ -84,7 +65,8 @@ fn single_instance() -> bool {
     use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        FindWindowW, IsIconic, SetForegroundWindow, ShowWindow, SW_RESTORE, SW_SHOW,
+        FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONINFORMATION,
+        MB_OK, SW_RESTORE, SW_SHOW,
     };
 
     fn wide(s: &str) -> Vec<u16> {
@@ -118,6 +100,20 @@ fn single_instance() -> bool {
                 ShowWindow(hwnd, SW_SHOW);
             }
             SetForegroundWindow(hwnd);
+        } else {
+            // 互斥体在、窗口不在：`PeriphHubDiagnose inspect` 查询期间会持有
+            // 同一个互斥体。以前这里直接返回，用户看到的是"双击没反应"。
+            let text = wide(
+                "PeriphHub 正在运行，或正在进行只读诊断查询。\n\n\
+                 如果是诊断查询，请等它结束后再启动（通常只需要几秒）。",
+            );
+            let caption = wide("PeriphHub");
+            MessageBoxW(
+                std::ptr::null_mut(),
+                text.as_ptr(),
+                caption.as_ptr(),
+                MB_OK | MB_ICONINFORMATION,
+            );
         }
         false
     }

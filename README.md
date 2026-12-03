@@ -55,7 +55,7 @@
 
 表里没有的鼠标键盘也会列出来，标成“未适配”，只显示身份和连接状态，不会乱写参数。内置触摸板、虚拟 HID 等系统设备会被自动过滤。
 
-目前只有鼠标能配置；键盘只识别和显示状态，不提供灯效、按键设置。各型号为什么只读，见 [docs](docs/) 里对应的笔记。
+目前只有鼠标能配置；键盘只识别和显示状态，不提供灯效、按键设置。各型号为什么只读见 [docs](docs/) 里对应的笔记；验证状态、逐功能支持与候选型号见 [设备支持矩阵](docs/devices.md)。
 
 ## 常见问题
 
@@ -66,6 +66,18 @@
 
 - 配置：`%APPDATA%\PeriphHub\config.json`
 - 日志：`%LOCALAPPDATA%\PeriphHub\log\periphhub.log`
+- 诊断报告：设置 → 设备检测 → “导出诊断报告”，写到 `%LOCALAPPDATA%\PeriphHub\log\diagnostic-*.json`
+
+**设备不识别或功能不对，怎么反馈？**
+
+先导出上面的只读诊断报告，附到 issue；也可以命令行生成：
+
+```powershell
+PeriphHubDiagnose list --json --output devices.json
+PeriphHubDiagnose inspect --device 1 --json --output report.json
+```
+
+`inspect` 需要先退出主程序，避免两个进程同时访问设备。报告默认不含 HID 路径、序列号与按键输入。设备申请与测试记录用对应的 issue 模板，流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
 **怎么卸载？**
 在设置里关掉“开机自启动”，退出程序，删掉 `PeriphHub.exe`。想彻底清理，再删上面的两个目录。
@@ -84,10 +96,12 @@
 ```powershell
 cargo run                    # 开发运行
 cargo test                   # 只测纯逻辑，不碰硬件
-cargo build --release        # 产物：target\release\PeriphHub.exe
+cargo build --release        # 产物：PeriphHub.exe 与 PeriphHubDiagnose.exe
 ```
 
-新增同协议的型号，优先在 [mod.rs](src/driver/mod.rs) 的 `PROFILES` 表里加一条（VID/PID、协议、布局、取值范围），不用复制驱动。
+新增同协议的型号，优先在 [registry](src/driver/registry/mod.rs) 的对应厂商文件里加一条（VID/PID、协议、布局、取值范围、证据），不用复制驱动。
+
+开源适配的开发批次、首批型号和验收标准见 [设备适配执行方案](docs/open-source-adaptation-plan.md)；贡献路径、真机验证要求和许可注意事项见 [CONTRIBUTING.md](CONTRIBUTING.md)，报文 fixture 规则见 [tests/fixtures/README.md](tests/fixtures/README.md)。
 
 ## 发布
 

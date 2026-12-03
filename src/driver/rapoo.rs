@@ -13,7 +13,10 @@ use std::thread::sleep;
 use std::time::{Duration, Instant};
 
 use super::transport::{BlockingHid, HidTransport};
-use super::{Caps, Cmd, ConfirmResult, Driver, Limits, Snapshot, WriteError, WriteOutcome};
+use super::{
+    hz_from_interval_ms, interval_ms_from_hz, Caps, Cmd, ConfirmResult, Driver, Limits, Snapshot,
+    WriteError, WriteOutcome,
+};
 
 const RID: u8 = 0xBA;
 const REPORT_LEN: usize = 32;
@@ -262,6 +265,8 @@ pub struct Rapoo {
     /// 已提交、等待只读确认的寄存器块（地址与写入值）。
     pending: Vec<(u32, [u8; 4])>,
     limits: Limits,
+    /// 只读诊断会话：变更路径在驱动边界一律拒绝。
+    read_only: bool,
 }
 
 impl Rapoo {
@@ -270,7 +275,36 @@ impl Rapoo {
         layout: &'static RapooLayout,
         limits: Limits,
     ) -> Result<Rapoo, String> {
-        let io = BlockingHid::open(path, RID, REPORT_LEN)?;
+        Self::with_io(
+            BlockingHid::open(path, RID, REPORT_LEN)?,
+            layout,
+            limits,
+            false,
+        )
+    }
+
+    /// 只读诊断入口：读取都走带超时的 overlapped 路径；集合不支持时直接
+    /// 失败，不会回退到没有超时的同步查询或同步发送。会话内的 `apply` /
+    /// `apply_batch` 也在驱动边界拒绝。
+    pub fn open_read_only(
+        path: &[u16],
+        layout: &'static RapooLayout,
+        limits: Limits,
+    ) -> Result<Rapoo, String> {
+        Self::with_io(
+            BlockingHid::open_strict(path, RID, REPORT_LEN)?,
+            layout,
+            limits,
+            true,
+        )
+    }
+
+    fn with_io(
+        io: BlockingHid,
+        layout: &'static RapooLayout,
+        limits: Limits,
+        read_only: bool,
+    ) -> Result<Rapoo, String> {
         // 布局是按型号验证的。VID/PID 不在白名单里就拒绝打开，避免把
         // VT1 Pro 的地址写到另一款鼠标的 EEPROM 上。这只能挡住"未验证的
         // PID 复用了 VT1 布局"；同一个接收器换鼠标时协议还没有可靠的
@@ -291,6 +325,7 @@ impl Rapoo {
             guard_until: None,
             pending: Vec::new(),
             limits,
+            read_only,
         })
     }
 
@@ -498,11 +533,12 @@ impl Rapoo {
             Snapshot {
                 model: String::new(),
                 caps: self.layout.caps,
-                polling_ms: p[0],
+                polling_hz: hz_from_interval_ms(p[0]),
                 lod: lm[0],
                 motion: lm[1] != 0,
                 stage_count,
                 stage_active: x[self.layout.active_stage_at].min(stage_count.saturating_sub(1)),
+                dpi_current: None,
                 dpi,
                 dpi_min: self.limits.dpi.0,
                 dpi_max: self.limits.dpi.1,
@@ -518,13 +554,28 @@ impl Rapoo {
     }
 }
 
+impl Rapoo {
+    /// 只读白名单：只发读命令，不补写、不提交、不保存。
+    pub fn read_only_snapshot(&mut self) -> Result<Snapshot, String> {
+        self.read_config().map(|(snapshot, _)| snapshot)
+    }
+
+    /// 只读电量：协议没有写入电量的命令。
+    pub fn read_only_battery(&mut self) -> Result<Option<u8>, String> {
+        if !self.layout.caps.battery.read {
+            return Ok(None);
+        }
+        self.battery_level()
+    }
+}
+
 impl Driver for Rapoo {
     fn snapshot(&mut self) -> Result<Snapshot, String> {
         self.read_config().map(|(snapshot, _)| snapshot)
     }
 
     fn battery(&mut self) -> Result<Option<u8>, String> {
-        if !self.layout.caps.battery {
+        if !self.layout.caps.battery.read {
             return Ok(None);
         }
         self.battery_level()
@@ -544,6 +595,9 @@ impl Driver for Rapoo {
         cmds: &[Cmd],
         snap: &mut Snapshot,
     ) -> Result<WriteOutcome, WriteError> {
+        if self.read_only {
+            return Err(WriteError::Rejected("只读诊断会话不能写入设备".into()));
+        }
         let mut blocks: BTreeMap<u32, ([u8; 4], bool)> = BTreeMap::new();
         let mut dpi_loaded = false;
 
@@ -553,10 +607,15 @@ impl Driver for Rapoo {
             }
             match *cmd {
                 Cmd::Refresh => {}
-                Cmd::Polling(ms) => {
-                    if !self.limits.polling.contains(&ms) {
-                        return Err(WriteError::Rejected(format!("不支持的回报率档位：{ms} ms")));
+                Cmd::Polling(hz) => {
+                    if !self.limits.polling_hz.contains(&hz) {
+                        return Err(WriteError::Rejected(format!("不支持的回报率：{hz} Hz")));
                     }
+                    // 寄存器存的是整数毫秒间隔；2000 Hz 以上没有整数毫秒
+                    // 编码，明确拒绝而不是截断。
+                    let ms = interval_ms_from_hz(hz).ok_or_else(|| {
+                        WriteError::Rejected(format!("{hz} Hz 无法编码成毫秒间隔"))
+                    })?;
                     let e = self
                         .load_block(&mut blocks, self.layout.poll_addr)
                         .map_err(WriteError::Rejected)?;
@@ -1068,9 +1127,9 @@ mod tests {
         }
     }
 
-    fn test_rapoo(io: FakeIo) -> Rapoo {
+    fn rapood_with_io(io: Box<dyn HidTransport>) -> Rapoo {
         Rapoo {
-            io: Box::new(io),
+            io,
             layout: &VT1_PRO,
             last: Cell::new([0u8; 32]),
             last_read: Cell::new(None),
@@ -1078,7 +1137,38 @@ mod tests {
             guard_until: None,
             pending: Vec::new(),
             limits: VT1_PRO_LIMITS,
+            read_only: false,
         }
+    }
+
+    fn test_rapoo(io: FakeIo) -> Rapoo {
+        rapood_with_io(Box::new(io))
+    }
+
+    /// 回放真机笔记里的只读序列：busy、吞命令后的过期应答、短帧和丢应答
+    /// 重发都能被稳定消化，整个会话不出现任何写/提交帧。
+    #[test]
+    fn replay_read_only_session_matches_the_captured_sequence() {
+        let (transport, log) = crate::driver::replay::ReplayTransport::from_fixture(
+            "rapoo/vt1-pro/wired/read_config.json",
+        );
+        let expected = transport.expected_requests();
+        let mut dev = rapood_with_io(Box::new(transport));
+
+        let snap = dev.read_only_snapshot().expect("回放只读快照");
+        assert_eq!(snap.polling_hz, 1000);
+        assert_eq!(snap.lod, 2);
+        assert!(!snap.motion, "有线实测移动同步为 0");
+        assert_eq!(snap.stage_count, 7);
+        assert_eq!(snap.stage_active, 3);
+        assert_eq!(snap.dpi, vec![400, 800, 1200, 1600, 3200, 6400, 26000]);
+        assert_eq!((snap.debounce_press, snap.debounce_release), (8, 8));
+        assert_eq!(snap.sleep_min, 10);
+        assert!(!snap.line_corr && !snap.wave_corr);
+
+        assert_eq!(dev.read_only_battery().expect("回放电量"), Some(71));
+        assert_eq!(log.sent().len(), expected, "回放表必须恰好用完");
+        log.assert_rapoo_read_only();
     }
 
     fn seven_stages() -> Snapshot {
@@ -1141,6 +1231,73 @@ mod tests {
         assert_eq!(snap.dpi[2], 2400);
     }
 
+    /// 只读诊断入口：快照和电量都只发读命令，不写寄存器、不提交。
+    #[test]
+    fn read_only_session_never_writes() {
+        let (io, state) = FakeIo::new();
+        let mut dev = test_rapoo(io);
+        let snap = dev.read_only_snapshot().expect("只读快照");
+        assert_eq!(snap.polling_hz, 1000);
+        let _ = dev.read_only_battery().expect("只读电量");
+        let s = state.lock().unwrap();
+        assert_eq!(s.writes, 0, "只读会话不能写寄存器");
+        assert_eq!(s.commits, 0, "只读会话不能提交");
+    }
+
+    /// 只读会话的变更路径必须在驱动边界拒绝，不能靠调用方自觉只调读取方法。
+    #[test]
+    fn read_only_session_rejects_writes() {
+        let (io, state) = FakeIo::new();
+        let mut dev = test_rapoo(io);
+        dev.read_only = true;
+        let mut snap = seven_stages();
+        let before = {
+            let s = state.lock().unwrap();
+            (s.writes, s.commits)
+        };
+
+        assert!(matches!(
+            dev.apply(Cmd::Lod(3), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        assert!(matches!(
+            dev.apply_batch(&[Cmd::Lod(3)], &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+
+        let s = state.lock().unwrap();
+        assert_eq!((s.writes, s.commits), before, "只读会话不能写寄存器或提交");
+    }
+
+    /// 125/250/500/1000 Hz 的寄存器编码回归：领域单位是 Hz，写进 0x0880
+    /// 的必须仍是原固件的整数毫秒（8/4/2/1），换单位不能改发包。
+    #[test]
+    fn polling_rates_keep_the_original_ms_encoding() {
+        for (hz, ms) in [(125u16, 8u8), (250, 4), (500, 2), (1000, 1)] {
+            let (io, state) = FakeIo::new();
+            let mut dev = test_rapoo(io);
+            let mut snap = seven_stages();
+            dev.apply(Cmd::Polling(hz), &mut snap).unwrap();
+            let s = state.lock().unwrap();
+            assert_eq!(s.mem[&VT1_PRO.poll_addr][0], ms, "{hz} Hz 应写成 {ms} ms");
+        }
+    }
+
+    /// 现有固件只开放到 1000 Hz。2000+ 在领域里能表示（u16 Hz），但写入
+    /// 入口必须拒绝：寄存器只有整数毫秒编码，型号档位表里也没有这些值。
+    #[test]
+    fn rates_above_1000_hz_are_rejected_without_writing() {
+        let (io, state) = FakeIo::new();
+        let mut dev = test_rapoo(io);
+        let mut snap = seven_stages();
+        for hz in [2000u16, 4000, 8000] {
+            let err = dev.apply(Cmd::Polling(hz), &mut snap).unwrap_err();
+            assert!(matches!(err, WriteError::Rejected(_)), "{hz} Hz 应拒绝");
+        }
+        assert_eq!(state.lock().unwrap().writes, 0, "被拒绝的命令不能写设备");
+        assert_eq!(snap.polling_hz, 0, "快照保持原值");
+    }
+
     /// 写命令回 OK 但没落盘时，提交后的只读确认必须把这次写入判为失败；
     /// 确认只读，不会自动重放写入。
     #[test]
@@ -1149,7 +1306,7 @@ mod tests {
         state.lock().unwrap().drop_writes = true;
         let mut dev = test_rapoo(io);
         let mut snap = seven_stages();
-        let outcome = dev.apply(Cmd::Polling(2), &mut snap).unwrap();
+        let outcome = dev.apply(Cmd::Polling(500), &mut snap).unwrap();
         assert_eq!(outcome, WriteOutcome::Committed);
         let writes_after_apply = state.lock().unwrap().writes;
 

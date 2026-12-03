@@ -18,7 +18,7 @@ use windows_sys::Win32::Devices::HumanInterfaceDevice::{
     HidD_GetPreparsedData, HidD_GetProductString, HidP_GetCaps, HIDD_ATTRIBUTES, HIDP_CAPS,
 };
 use windows_sys::Win32::Foundation::{
-    CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+    CloseHandle, GetLastError, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
@@ -49,6 +49,16 @@ impl ConnectionType {
     }
 }
 
+/// 一个 HID 集合的脱敏元数据：诊断报告只用它判断适配通道，不含路径、
+/// 实例或序列号。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollectionInfo {
+    pub usage_page: u16,
+    pub usage: u16,
+    pub input_report_len: u16,
+    pub output_report_len: u16,
+}
+
 #[derive(Clone, Debug)]
 pub struct HidDevice {
     pub id: String,
@@ -62,6 +72,16 @@ pub struct HidDevice {
     pub pid: u16,
     pub brand: String,
     pub model: String,
+    /// 设备自报的产品字符串；诊断报告里作为元数据输出，不含序列号。
+    pub product: String,
+    /// 主接口的 HID 集合与报文长度，供只读诊断报告使用。
+    pub usage_page: u16,
+    pub usage: u16,
+    pub input_report_len: u16,
+    pub output_report_len: u16,
+    /// 该物理设备下所有 HID 集合的脱敏元数据。复合键鼠的厂商配置集合
+    /// 可能不是主接口，报告不能只保留一个集合。
+    pub collections: Vec<CollectionInfo>,
     /// 设备形态，界面用来选图标。
     pub kind: DeviceType,
     pub connection: ConnectionType,
@@ -94,6 +114,8 @@ struct Interface {
     manufacturer: String,
     usage_page: u16,
     usage: u16,
+    input_len: u16,
+    output_len: u16,
 }
 
 /// 从定长缓冲里取一个以 NUL 结尾的宽字符串。`max` 是缓冲能容纳的 u16 个数，
@@ -311,7 +333,18 @@ unsafe fn open_for_query(path: &[u16]) -> HANDLE {
     open(0)
 }
 
-unsafe fn read_interface(path: &[u16]) -> Option<(u16, u16, String, String, u16, u16)> {
+struct InterfaceCaps {
+    vid: u16,
+    pid: u16,
+    product: String,
+    manufacturer: String,
+    usage_page: u16,
+    usage: u16,
+    input_len: u16,
+    output_len: u16,
+}
+
+unsafe fn read_interface(path: &[u16]) -> Option<InterfaceCaps> {
     let h = open_for_query(path);
     if h == INVALID_HANDLE_VALUE {
         return None;
@@ -334,27 +367,37 @@ unsafe fn read_interface(path: &[u16]) -> Option<(u16, u16, String, String, u16,
     }
     let mut usage_page = 0;
     let mut usage = 0;
+    let mut input_len = 0;
+    let mut output_len = 0;
     let mut pp: isize = 0;
     if HidD_GetPreparsedData(h, &mut pp) != 0 {
         let mut caps: HIDP_CAPS = std::mem::zeroed();
         if HidP_GetCaps(pp, &mut caps) >= 0 {
             usage_page = caps.UsagePage;
             usage = caps.Usage;
+            input_len = caps.InputReportByteLength;
+            output_len = caps.OutputReportByteLength;
         }
         HidD_FreePreparsedData(pp);
     }
     CloseHandle(h);
-    Some((
-        attr.VendorID,
-        attr.ProductID,
+    Some(InterfaceCaps {
+        vid: attr.VendorID,
+        pid: attr.ProductID,
         product,
         manufacturer,
         usage_page,
         usage,
-    ))
+        input_len,
+        output_len,
+    })
 }
 
-fn collect_interfaces() -> Vec<Interface> {
+/// `SetupDiEnumDeviceInterfaces` 枚举到末尾时的错误码；其它错误不能当成
+/// “没有更多设备”。
+const ERROR_NO_MORE_ITEMS: u32 = 259;
+
+fn collect_interfaces() -> Result<Vec<Interface>, String> {
     unsafe {
         let mut guid: windows_sys::core::GUID = std::mem::zeroed();
         HidD_GetHidGuid(&mut guid);
@@ -365,7 +408,7 @@ fn collect_interfaces() -> Vec<Interface> {
             DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
         );
         if set == -1 {
-            return Vec::new();
+            return Err(format!("枚举 HID 设备失败（错误码 {}）", GetLastError()));
         }
         let mut out = Vec::new();
         let mut index = 0u32;
@@ -373,7 +416,14 @@ fn collect_interfaces() -> Vec<Interface> {
             let mut did: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
             did.cbSize = std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32;
             if SetupDiEnumDeviceInterfaces(set, std::ptr::null(), &guid, index, &mut did) == 0 {
-                break;
+                let code = GetLastError();
+                if code == ERROR_NO_MORE_ITEMS {
+                    break;
+                }
+                // 中途失败的结果不完整，上层不能据此把没出现的设备当成
+                // 已移除；整轮作废，保留现有列表。
+                SetupDiDestroyDeviceInfoList(set);
+                return Err(format!("枚举 HID 接口中断（错误码 {code}）"));
             }
             index += 1;
             let mut needed = 0u32;
@@ -409,8 +459,7 @@ fn collect_interfaces() -> Vec<Interface> {
             let instance = instance_id(set, &info);
             // 所有 HID 接口都要打开一次才知道 usage/产品串；扫描在后台线程，
             // 这点开销换来未知设备也能以只读卡片出现在列表里。
-            let Some((vid, pid, product, manufacturer, usage_page, usage)) = read_interface(&path)
-            else {
+            let Some(caps) = read_interface(&path) else {
                 continue;
             };
             // 分组优先级：ContainerId（Windows 帮我们算好的物理设备归属）
@@ -430,16 +479,18 @@ fn collect_interfaces() -> Vec<Interface> {
                 group,
                 physical,
                 system,
-                vid,
-                pid,
-                product,
-                manufacturer,
-                usage_page,
-                usage,
+                vid: caps.vid,
+                pid: caps.pid,
+                product: caps.product,
+                manufacturer: caps.manufacturer,
+                usage_page: caps.usage_page,
+                usage: caps.usage,
+                input_len: caps.input_len,
+                output_len: caps.output_len,
             });
         }
         SetupDiDestroyDeviceInfoList(set);
-        out
+        Ok(out)
     }
 }
 
@@ -460,11 +511,93 @@ fn identity(vid: u16, pid: u16, product: &str, manufacturer: &str) -> (String, S
     (brand, model)
 }
 
-pub fn enumerate() -> Vec<HidDevice> {
+/// 枚举 HID 设备。
+///
+/// SetupAPI 在设备正在枚举/复位/被别的进程扫描时会短暂返回
+/// `ERROR_ACCESS_DENIED`；真机日志里这类失败会在一次会话里反复出现。整轮
+/// 重试几次比把一次瞬时错误当成“设备全没了”更接近事实：调用方拿到 `Err`
+/// 就保留旧列表，所以多试两次只是延后几十毫秒，不会掩盖持续性的失败。
+pub fn enumerate() -> Result<Vec<HidDevice>, String> {
+    const ATTEMPTS: u32 = 3;
+    const RETRY_DELAY_MS: u64 = 40;
+    let mut last = String::new();
+    for attempt in 1..=ATTEMPTS {
+        match enumerate_once() {
+            Ok(devices) => return Ok(devices),
+            Err(e) => {
+                last = e;
+                if attempt < ATTEMPTS {
+                    std::thread::sleep(std::time::Duration::from_millis(RETRY_DELAY_MS));
+                }
+            }
+        }
+    }
+    Err(last)
+}
+
+fn collection_key(c: &CollectionInfo) -> (u16, u16, u16, u16) {
+    (
+        c.usage_page,
+        c.usage,
+        c.input_report_len,
+        c.output_report_len,
+    )
+}
+
+/// 集合按用途页/用途/报文长度排序后去重：同一台复合设备的不同接口分组
+/// 常常会报出完全相同的集合。
+fn normalize_collections(collections: &mut Vec<CollectionInfo>) {
+    collections.sort_by_key(collection_key);
+    collections.dedup();
+}
+
+/// 把散落在不同 container 的接口折回同一台物理设备。
+///
+/// Windows 会把复合键鼠的不同功能分到不同 container，枚举结果就是两张
+/// 卡片：一张带厂商配置通道，一张只有键鼠集合。折叠时**必须连集合一起
+/// 搬过去**——诊断报告读的是 `collections`，只删设备不合并，报告里就只剩
+/// 配置通道，看不到同一物理设备的键鼠接口。
+fn fold_composite(devices: &mut Vec<HidDevice>) {
+    let configs: Vec<(String, u16, u16, ConnectionType)> = devices
+        .iter()
+        .filter(|d| d.has_config())
+        .map(|d| (d.physical.clone(), d.vid, d.pid, d.connection))
+        .collect();
+    // 先收集再改：目标下标要用整张表算，边遍历边 mutable 借用不行。
+    let extras: Vec<(usize, Vec<CollectionInfo>)> = devices
+        .iter()
+        .filter(|d| !d.has_config())
+        .filter_map(|d| {
+            if !configs.contains(&(d.physical.clone(), d.vid, d.pid, d.connection)) {
+                return None;
+            }
+            let target = devices.iter().position(|c| {
+                c.has_config()
+                    && c.physical == d.physical
+                    && c.vid == d.vid
+                    && c.pid == d.pid
+                    && c.connection == d.connection
+            })?;
+            Some((target, d.collections.clone()))
+        })
+        .collect();
+    for (target, extra) in extras {
+        let collections = &mut devices[target].collections;
+        collections.extend(extra);
+        normalize_collections(collections);
+    }
+    // 物理身份必须参与匹配：VID/PID/连接方式单独比，会把同型号的另一台
+    // 设备也当成这台的一部分删掉。
+    devices.retain(|d| {
+        d.has_config() || !configs.contains(&(d.physical.clone(), d.vid, d.pid, d.connection))
+    });
+}
+
+fn enumerate_once() -> Result<Vec<HidDevice>, String> {
     use std::collections::BTreeMap;
 
     let mut groups: BTreeMap<String, Vec<Interface>> = BTreeMap::new();
-    for it in collect_interfaces() {
+    for it in collect_interfaces()? {
         groups.entry(it.group.clone()).or_default().push(it);
     }
 
@@ -506,6 +639,16 @@ pub fn enumerate() -> Vec<HidDevice> {
         let kind = profile
             .map(|p| p.kind)
             .unwrap_or_else(|| infer_kind(&info.product, &usages));
+        let mut collections: Vec<CollectionInfo> = group
+            .iter()
+            .map(|i| CollectionInfo {
+                usage_page: i.usage_page,
+                usage: i.usage,
+                input_report_len: i.input_len,
+                output_report_len: i.output_len,
+            })
+            .collect();
+        normalize_collections(&mut collections);
         let has_config = channel.is_some();
         let reason = if has_config {
             None
@@ -522,6 +665,12 @@ pub fn enumerate() -> Vec<HidDevice> {
             pid,
             brand,
             model,
+            product: info.product.clone(),
+            usage_page: info.usage_page,
+            usage: info.usage,
+            input_report_len: info.input_len,
+            output_report_len: info.output_len,
+            collections,
             kind,
             connection,
             driver: channel.map(|(s, _)| s),
@@ -531,20 +680,11 @@ pub fn enumerate() -> Vec<HidDevice> {
     }
 
     // Composite USB functions can land in different containers; fold the
-    // read-only leftovers into the matching configurable device. Physical
-    // identity must be part of the key: VID/PID/connection alone also match a
-    // second unit of the same model and would delete that device's card.
-    let configs: Vec<(String, u16, u16, ConnectionType)> = devices
-        .iter()
-        .filter(|d| d.has_config())
-        .map(|d| (d.physical.clone(), d.vid, d.pid, d.connection))
-        .collect();
-    devices.retain(|d| {
-        d.has_config() || !configs.contains(&(d.physical.clone(), d.vid, d.pid, d.connection))
-    });
+    // read-only leftovers into the matching configurable device.
+    fold_composite(&mut devices);
     // 排序键里有两个 String：用 cached_key，别在每次比较时重新分配。
     devices.sort_by_cached_key(|d| (!d.has_config(), d.model.to_ascii_lowercase(), d.id.clone()));
-    devices
+    Ok(devices)
 }
 
 /// 一个 HID 接口插拔订阅的句柄。
@@ -938,6 +1078,97 @@ mod tests {
         assert_eq!(mi_00, "usb\\vid_3554&pid_fa09");
         assert_eq!(mi_01, mi_00);
     }
+
+    fn fake_device(
+        id: &str,
+        physical: &str,
+        driver: Option<DriverSpec>,
+        collections: Vec<CollectionInfo>,
+    ) -> HidDevice {
+        HidDevice {
+            id: id.into(),
+            physical: physical.into(),
+            path: vec![0x1234],
+            vid: 0x046D,
+            pid: 0xC53F,
+            brand: "Logitech".into(),
+            model: "G304".into(),
+            product: "USB Receiver".into(),
+            usage_page: 0x01,
+            usage: 0x02,
+            input_report_len: 8,
+            output_report_len: 0,
+            collections,
+            kind: DeviceType::Mouse,
+            connection: ConnectionType::Wireless24G,
+            driver,
+            limits: Limits::default(),
+            reason: None,
+        }
+    }
+
+    fn collection(usage_page: u16, usage: u16, len: u16) -> CollectionInfo {
+        CollectionInfo {
+            usage_page,
+            usage,
+            input_report_len: len,
+            output_report_len: len,
+        }
+    }
+
+    /// 配置通道和键鼠通道分属不同 container 时，折叠只读分组不能把它的
+    /// 集合一起丢掉：诊断报告列举接口，少了这些就看不出复合设备的全貌。
+    #[test]
+    fn folding_keeps_collections_from_other_containers() {
+        let spec = driver::profile(0x046D, 0xC53F)
+            .and_then(|p| p.driver)
+            .expect("接收器注册项必须带驱动");
+        let mouse = collection(0x01, 0x02, 8);
+        let vendor = collection(0xFF00, 0x0002, 20);
+        let mut devices = vec![
+            fake_device("cfg", "phys-1", Some(spec), vec![vendor.clone()]),
+            fake_device("mouse", "phys-1", None, vec![mouse.clone()]),
+        ];
+
+        fold_composite(&mut devices);
+
+        assert_eq!(devices.len(), 1, "同一物理设备的只读分组应被折叠");
+        assert_eq!(devices[0].id, "cfg");
+        assert_eq!(
+            devices[0].collections,
+            vec![mouse, vendor],
+            "折叠后要保留并排序两边集合"
+        );
+    }
+
+    /// 折叠键里必须有物理身份：同型号的第二台设备不能被当成这台的一部分
+    /// 删掉，它的集合也不能并进第一台。
+    #[test]
+    fn folding_keeps_a_second_unit_of_the_same_model() {
+        let spec = driver::profile(0x046D, 0xC53F)
+            .and_then(|p| p.driver)
+            .expect("接收器注册项必须带驱动");
+        let mut devices = vec![
+            fake_device(
+                "cfg-1",
+                "phys-1",
+                Some(spec),
+                vec![collection(0xFF00, 2, 20)],
+            ),
+            fake_device(
+                "cfg-2",
+                "phys-2",
+                Some(spec),
+                vec![collection(0xFF00, 2, 20)],
+            ),
+        ];
+
+        fold_composite(&mut devices);
+
+        assert_eq!(devices.len(), 2);
+        assert_eq!(devices[0].collections.len(), 1);
+        assert_eq!(devices[1].collections.len(), 1);
+    }
 }
 
 #[cfg(test)]
@@ -945,7 +1176,7 @@ mod dump {
     #[test]
     #[ignore]
     fn dump_devices() {
-        for d in super::enumerate() {
+        for d in super::enumerate().expect("枚举失败") {
             println!("{:?}", d);
         }
     }
