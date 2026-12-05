@@ -60,3 +60,30 @@
 - 枚举失败保留设备列表：日志有 2026-12-03 19:46、19:59、20:02 三次“枚举失败，
   保留现有设备列表”记录并随后恢复；未做受控复现。
 - VT1 Pro 的只读 CLI 协议查询：受上述 USB 限制，本机未通过（设计上拒绝无超时回退）。
+
+## 2026-12-05：schema v3、轨迹与写入闸门
+
+环境同前：Windows 10.0.19045，VT1 Pro 有线 `24AE:4414` 与 BY Tech 通用键盘
+`258A:010C`。
+
+`PeriphHubDiagnose list --json`：
+
+- 报告 `schema_version` 为 3；VT1 `writable: true`（`persist_verified`），
+  通用键盘 `writable: false`（`identified`），与注册表一致。
+
+`PeriphHubDiagnose inspect --device 1 --json`（VT1）：
+
+- 本机 USB 通道仍不支持 overlapped 读取，strict 模式按设计超时；
+  `snapshot` / `battery` 均为 `unknown`，没有发生写入。
+- `trace` 段记录 4 条请求、`dropped: 0`：读命令超时重发各留一条请求
+  （0/494 ms 与 1016/1526 ms），确认重试不会被合并成一次慢应答。
+
+`PeriphHubDiagnose inspect --device 2 --json`（通用键盘）：
+
+- `writable: false`、无 `fallback`、无 `trace`，读取项为
+  `vendor_query=skipped`：没有驱动的只读设备不发送厂商命令。
+
+未执行：未登记罗技 HID++ 回退（本机没有对应设备）。仍需在真实设备上确认
+电量/当前 DPI 可读、配置页没有写入控件，以及 `trace` 能覆盖一次完整会话。
+写入安全修复（后台补写身份复核、切档后扇区失败转未确认）目前只有自动测试
+覆盖；休眠恢复、重扫接管、修改后立即退出再启动回读仍待手动验收。

@@ -248,8 +248,10 @@ cargo test
 | RK98（含 2.4G 接收器） | `25A7:FA70` | 只读：能识别设备，但连电量都读不到 |
 | 键盘插线时的控制器 | `258A:010C` | 只读：F87/RK98 用线连接后都以 BY Tech 这个通用控制器出现，设备自报的名字只有 `Gaming Keyboard`，认不出具体型号；只有 feature 报表、没有应答通道，协议未破解（见 `docs/aula-f87.md` §9） |
 
-表外的外部 HID 设备现在也会出现在列表里，但只有只读卡片：没有驱动、不会打开厂商命令通道，
-卡片和配置页会标注"未适配"。连接方式只在产品串明确写了接收器 / 无线时才标 2.4G，否则显示"未知"。
+表外的外部 HID 设备也会出现在列表里，默认标成"未适配"，只显示身份与连接状态。
+未登记的罗技鼠标/接收器若能应答 HID++，会以只读方式读出电量与当前 DPI，卡片和
+配置页标注"未验证"，不会写入任何设置。连接方式只在产品串明确写了接收器 / 无线时
+才标 2.4G，否则显示"未知"。
 `ROOT\` / `VHF\` / `ACPI\` / `SWD\` 树下的内置触摸板、虚拟 HID 等系统设备会被过滤，不占工作台位置。
 
 配置页目前只覆盖鼠标域：DPI、回报率、传感器参数、系统指针。键盘只读，不提供灯效/按键映射；
@@ -261,8 +263,10 @@ cargo test
 没有证据就标"未知"——只看实例路径的话，接收器和插线设备都是 `USB\` 开头，分不出来。
 
 两套协议分别放在 `src/driver/` 下：`rapoo.rs`（32 字节 `0xBA` 帧，EEPROM 读写）、
-`hidpp.rs`（罗技 HID++ 2.0，20 字节 `0x11` 帧）。`PROFILES` 里登记的是已验证型号（含只读型号）；
-表外设备没有驱动，作为未适配设备只读列出。
+`hidpp.rs`（罗技 HID++ 2.0，20 字节 `0x11` 帧）。型号数据集中在
+`src/driver/registry/devices.toml`：`[[device]]` 登记已验证型号（含只读型号），
+`[[fallback]]` 声明未登记型号可用的通用只读通道。表外设备没有可用通道时只列身份；
+罗技设备命中 HID++ 回退时只读显示电量与当前 DPI，不会写入设置。
 
 为什么后两台只读：
 
@@ -316,7 +320,12 @@ PeriphHubDiagnose inspect --device 1 --json --output report.json
 ```
 
 - `inspect` 查询期间持有设备访问锁：**先退出面板**，也不要同时开两个 `inspect`。
-- 未知型号保持纯元数据，零厂商请求；`inspect` 只读取，不写、不提交、不保存。
+- `list` 只枚举元数据，对任何设备都不发厂商命令。`inspect` 只做白名单读取：
+  已登记型号按布局查询；未登记的罗技设备若命中 HID++ 回退，也只读电量与当前
+  DPI；其余未知型号保持纯元数据，零厂商请求。`inspect` 不写、不提交、不保存。
+- `inspect --json` 的报告带 `trace` 段（最多 256 帧，含方向与相对时延；应答标注
+  `accepted`/`stale`/`late`/`short`/`busy`/`error` 等处理结果），可按
+  [fixtures 说明](../tests/fixtures/README.md) 转成回放用例。
 - 报告默认不含 HID 路径、ContainerId、序列号与按键输入，设备用本次运行的会话编号区分。
 - 退出码：`0` 成功，`1` 运行失败，`2` 用法错误。超时/无应答在报告里记为 `unknown`，
   不算失败；其它错误才是 `failed`。
@@ -433,13 +442,13 @@ src/
   devices.rs     设备管理器：枚举、每设备工作线程、命令队列、快照轮询节奏
   driver/        协议驱动层：向上只暴露 Cmd / Snapshot / Caps
     mod.rs       能力位（Access）、命令定义、Driver trait、Hz ↔ 毫秒编码
-    registry/    型号注册表：VID/PID、协议、范围、来源与验证等级（按厂商分文件）
+    registry/    型号注册表：mod.rs 负责解析校验，devices.toml 存 VID/PID、协议、范围、来源与验证等级
     rapoo.rs     雷柏 VT1 Pro：32 字节 0xBA 帧 + EEPROM 读写
     hidpp.rs     罗技 HID++ 2.0：电量、DPI、设备名
     transport.rs 重叠 IO 传输：超时、只读 strict 模式、应答归一化
     replay.rs    报文回放传输（仅测试）：逐字节匹配 fixtures
   hid.rs         HID 枚举：SetupAPI、caps、容器分组、设备表与只读原因
-  diagnose.rs    只读诊断：元数据报告、白名单读取、脱敏与访问锁
+  diagnose.rs    只读诊断：元数据报告、白名单读取、原始报文轨迹、脱敏与访问锁
   config.rs      %APPDATA%\PeriphHub\config.json 读写
   autostart.rs   HKCU Run 键的增删查
   tray.rs        托盘图标与菜单

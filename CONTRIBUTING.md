@@ -25,14 +25,15 @@ cargo test --locked
 | 路径 | 职责 |
 | --- | --- |
 | `src/hid.rs` | SetupAPI 枚举、接口识别、设备元数据（不做厂商读写） |
-| `src/driver/` | 协议实现与型号注册表；`registry/` 是支持矩阵的唯一代码来源 |
+| `src/driver/` | 协议实现；`registry/devices.toml` 是型号注册表与支持矩阵的唯一数据来源 |
 | `src/devices.rs` | 设备生命周期：扫描、每设备一个采集线程、写入合并与退出排空 |
 | `src/diagnose.rs` | 只读诊断：元数据报告与白名单读取，GUI/CLI 共用 |
 | `src/ui/` | egui 界面；不直接访问 HID |
 | `src/bin/diagnose.rs` | `PeriphHubDiagnose` CLI 入口 |
 
 型号差异（VID/PID、协议、布局、取值范围、资料来源）只写在
-`src/driver/registry/<厂商>.rs`，不要把寄存器偏移或能力假设写回通用层。
+`src/driver/registry/devices.toml`，不要把寄存器偏移或能力假设写回通用层；
+寄存器地址与报文格式仍在 `src/driver/<协议>.rs`，数据文件只按名字引用布局。
 
 ## 两条贡献路径
 
@@ -40,7 +41,9 @@ cargo test --locked
 
 1. 先用只读诊断拿到设备身份与元数据：
    `PeriphHubDiagnose list --json --output devices.json`。
-2. 在对应厂商文件里加一条注册项，并在 `docs/devices.md` 登记证据与状态。
+2. 在 `src/driver/registry/devices.toml` 里加一条 `[[device]]`，并在
+   `docs/devices.md` 登记证据与状态。不需要改 Rust：`cargo test` 会校验重复
+   VID:PID、布局名、取值范围、键盘只读等约束。
 3. 复用现有协议布局前，必须完成真机验证；不能仅凭型号名、VID/PID 或同系列
    名称认定布局相同。
 4. 一次只开放已经验证的字段：先身份/电量/当前 DPI 等读取，再单项写入，
@@ -48,12 +51,29 @@ cargo test --locked
 
 ### 2. 新的协议族
 
-1. 在 `src/driver/` 下新建协议模块，在 `registry/` 下新建厂商文件；
+1. 在 `src/driver/` 下新建协议模块，在 `registry/mod.rs` 的
+   `rapoo_layout` / `hidpp_layout` 里登记布局名，再在 `devices.toml` 引用它；
    一次只推进一个协议族。
 2. 在 `tests/fixtures/<协议>/<型号>/<连接方式>/` 放原始报文，按
    [tests/fixtures/README.md](tests/fixtures/README.md) 标注来源
    （`capture`/`derived`/`synthetic`），确保脱敏。
 3. 协议解码、异常帧与只读边界都要有回放或假传输测试，不能只靠真机试。
+
+## 从诊断报告生成回放测试
+
+`PeriphHubDiagnose inspect --json` 的报告里有 `trace` 段：按时间顺序排列的
+协议帧。把它变成 `tests/fixtures/` 里的回放用例，是"没有设备也能修 bug"的
+关键一步：
+
+1. 按顺序扫描 `frames`：一条 `out` 开始一次交换，后续连续的 `in` 都是它的
+   应答；遇到下一条 `out` 就换下一次交换。只有 `outcome = "accepted"` 的
+   应答写进正常用例，`short` / `late` / `stale` / `busy` / `error` 用于
+   解释现场，复现异常时另建 `synthetic` fixture。
+2. `delay_ms` 取第一条 `in` 的 `at_ms` 减去该条 `out` 的 `at_ms`；没有应答
+   （超时）写 `[]` 并把 `delay_ms` 留空。
+3. `source.kind` 填 `capture`（帧来自用户真机）；如果报告本身来自
+   `derived` 的数据，保持 `derived` 并写清楚依据。
+4. 跑一遍 `cargo test`：回放测试会逐字节比对请求，任何不在表里的帧都会失败。
 
 ## 真机验证要求
 

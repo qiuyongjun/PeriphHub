@@ -64,6 +64,24 @@ tests/fixtures/
 上游项目（libratbag、rivalcfg 等）推导的数据在 `ref` 里注明来源与提交版本，
 并与本项目真机采集分开标注。
 
+## 从诊断报告转成 fixture
+
+`PeriphHubDiagnose inspect --json` 的报告带 `trace.frames`（`dir` / `at_ms` /
+`data` / `outcome`）。转换规则：
+
+- 一条 `out` 开始一次 `exchange`，紧随其后的 `in` 都算它的 `responses`；
+  下一条 `out` 开新条目。
+- 只有 `outcome = "accepted"` 的 `in` 才能写进正常回放用例；`short` /
+  `late` / `stale` / `busy` / `error` / `other-device` / `malformed` 用来
+  解释现场，要复现异常时另建 `synthetic` fixture。
+- `delay_ms` = 第一条应答的 `at_ms` 减去请求的 `at_ms`；没有应答就写空数组。
+- 帧里的十六进制已经是大写、空格分隔，和本文件格式一致，不需要重排。
+- `trace.dropped` 不为 0 时前面的帧已经缺失，只能截取后半段，并在
+  `session` 里说明。
+
+这类 fixture 的 `source.kind` 是 `capture`；如果报告是用 `derived` 数据构造
+的，保持 `derived`。
+
 ## 脱敏
 
 fixture 只保留协议帧。设备实例路径、ContainerId、序列号、用户名和通用
