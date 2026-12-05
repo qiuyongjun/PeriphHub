@@ -758,6 +758,19 @@ struct Lifecycle {
     exit_busy: Option<BusyGuard>,
 }
 
+/// 采集循环在当前时刻该做什么。只决定何时唤醒，不改变各分支的执行逻辑。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NextAction {
+    Stop,
+    FinishShutdown,
+    Open,
+    Confirm,
+    ApplyBatch,
+    ReadSnapshot,
+    ReadBattery,
+    Wait(Duration),
+}
+
 /// 一台设备的采集线程。字段按职责分组，为后续把隐式状态收敛成显式状态机
 /// 做准备；当前行为与分组前完全一致。
 struct Worker<F> {
@@ -838,6 +851,88 @@ impl<F> Worker<F>
 where
     F: FnMut() -> Result<Box<dyn Driver>, String>,
 {
+    /// 只读当前状态，选出下一步动作；不产生任何副作用。
+    fn next_action(&self, now: Instant, mode: ReadMode) -> NextAction {
+        if self.io.abort.load(Ordering::Relaxed) {
+            return NextAction::Stop;
+        }
+        if self.lifecycle.shutting_down {
+            let blocked = self.conn.snap.is_none() || self.read.stale || self.write.baseline_dirty;
+            let done = self.write.pending.is_empty() && self.write.confirm_at.is_none();
+            if self.conn.dev.is_none()
+                || done
+                || now >= self.lifecycle.shutdown_deadline
+                || (blocked && self.write.confirm_at.is_none())
+            {
+                return NextAction::FinishShutdown;
+            }
+            let mut wait = self.lifecycle.shutdown_deadline - now;
+            if let Some(at) = self.write.confirm_at {
+                wait = wait.min(at.saturating_duration_since(now));
+            }
+            wait = wait.min(self.read.guard.saturating_duration_since(now));
+            return NextAction::Wait(wait);
+        }
+
+        let idle = Duration::from_millis(mode.wait_ms());
+        if self.conn.dev.is_none() {
+            let at = self.conn.last_open + RETRY_EVERY;
+            if now >= at {
+                return NextAction::Open;
+            }
+            return NextAction::Wait((at - now).min(idle));
+        }
+
+        let guard_ok = now >= self.read.guard;
+        if let Some(at) = self.write.confirm_at {
+            if at <= now && guard_ok {
+                return NextAction::Confirm;
+            }
+            let wait = if at > now {
+                at - now
+            } else {
+                self.read.guard - now
+            };
+            return NextAction::Wait(wait.min(idle));
+        }
+
+        if !self.write.pending.is_empty()
+            && self.conn.snap.is_some()
+            && !self.read.stale
+            && !self.write.baseline_dirty
+            && guard_ok
+        {
+            return NextAction::ApplyBatch;
+        }
+
+        let mut wait = idle;
+        if self.read.schedule.due(
+            now,
+            mode,
+            self.read.force_read || self.read.stale,
+            self.conn.snap.is_none(),
+        ) {
+            if guard_ok {
+                return NextAction::ReadSnapshot;
+            }
+            wait = wait.min(self.read.guard - now);
+        } else if let Some(at) = self.read.schedule.next_due(mode) {
+            wait = wait.min(at.saturating_duration_since(now));
+        }
+
+        // 确认/写入期间已在上面提前返回，这里只排电量轮询。
+        if now >= self.read.next_battery {
+            if guard_ok {
+                return NextAction::ReadBattery;
+            }
+            wait = wait.min(self.read.guard - now);
+        } else {
+            wait = wait.min(self.read.next_battery - now);
+        }
+
+        NextAction::Wait(wait)
+    }
+
     fn run(&mut self) {
         loop {
             // 条目已被替换：不再排空写入，尽快让出设备。正常退出不会走这条，
@@ -849,134 +944,78 @@ where
             let now = Instant::now();
 
             let first = if self.lifecycle.shutting_down {
-                // 通道已关，不会有新命令：pending 里可能还有被通信保护期挡住的
-                // 修改，直接退出会静默丢掉。这里继续遵守保护期写完并确认，再
-                // flush；预算耗尽或基准不可信时结算成“未写入”，不无限拖住退出。
-                let blocked =
-                    self.conn.snap.is_none() || self.read.stale || self.write.baseline_dirty;
-                let done = self.write.pending.is_empty() && self.write.confirm_at.is_none();
-                if self.conn.dev.is_none()
-                    || done
-                    || now >= self.lifecycle.shutdown_deadline
-                    || (blocked && self.write.confirm_at.is_none())
-                {
-                    let reason = if self.read.stale {
-                        "设备配置同步异常，命令未写入"
-                    } else if self.conn.snap.is_none() {
-                        "还没读到设备配置，命令未写入"
-                    } else {
-                        "上一批写入尚未结算，命令未写入"
-                    };
-                    let batch = std::mem::take(&mut self.write.pending);
-                    if !batch.is_empty() {
-                        crate::log::line(
-                            "WARN",
-                            &format!("退出前放弃写入：{reason}（{} 条命令）", batch.len()),
-                        );
-                    }
-                    let results = batch
-                        .iter()
-                        .map(|q| (q.seq, CmdOutcome::Unavailable(reason.to_string())))
-                        .collect();
-                    resolve(
-                        &self.io.tx,
-                        &self.io.ctx,
-                        &mut self.cmds.unresolved,
-                        results,
-                    );
-                    let batch = std::mem::take(&mut self.write.awaiting);
-                    let results = batch
-                        .iter()
-                        .map(|q| {
-                            (
-                                q.seq,
-                                CmdOutcome::Unconfirmed("退出前未能确认写入结果".into()),
-                            )
-                        })
-                        .collect();
-                    resolve(
-                        &self.io.tx,
-                        &self.io.ctx,
-                        &mut self.cmds.unresolved,
-                        results,
-                    );
-                    if let Some(d) = self.conn.dev.as_mut() {
-                        if let Err(e) = d.flush() {
-                            crate::log::line("WARN", &format!("退出前保存设备配置失败：{e}"));
+                match self.next_action(now, mode) {
+                    NextAction::FinishShutdown => {
+                        // 通道已关，不会有新命令：pending 里可能还有被通信保护期挡住的
+                        // 修改，直接退出会静默丢掉。这里继续遵守保护期写完并确认，再
+                        // flush；预算耗尽或基准不可信时结算成“未写入”，不无限拖住退出。
+                        let reason = if self.read.stale {
+                            "设备配置同步异常，命令未写入"
+                        } else if self.conn.snap.is_none() {
+                            "还没读到设备配置，命令未写入"
+                        } else {
+                            "上一批写入尚未结算，命令未写入"
+                        };
+                        let batch = std::mem::take(&mut self.write.pending);
+                        if !batch.is_empty() {
+                            crate::log::line(
+                                "WARN",
+                                &format!("退出前放弃写入：{reason}（{} 条命令）", batch.len()),
+                            );
                         }
+                        let results = batch
+                            .iter()
+                            .map(|q| (q.seq, CmdOutcome::Unavailable(reason.to_string())))
+                            .collect();
+                        resolve(
+                            &self.io.tx,
+                            &self.io.ctx,
+                            &mut self.cmds.unresolved,
+                            results,
+                        );
+                        let batch = std::mem::take(&mut self.write.awaiting);
+                        let results = batch
+                            .iter()
+                            .map(|q| {
+                                (
+                                    q.seq,
+                                    CmdOutcome::Unconfirmed("退出前未能确认写入结果".into()),
+                                )
+                            })
+                            .collect();
+                        resolve(
+                            &self.io.tx,
+                            &self.io.ctx,
+                            &mut self.cmds.unresolved,
+                            results,
+                        );
+                        if let Some(d) = self.conn.dev.as_mut() {
+                            if let Err(e) = d.flush() {
+                                crate::log::line("WARN", &format!("退出前保存设备配置失败：{e}"));
+                            }
+                        }
+                        break;
                     }
-                    break;
+                    NextAction::Wait(wait) => {
+                        std::thread::sleep(wait.max(Duration::from_millis(1)));
+                        None
+                    }
+                    NextAction::Stop => break,
+                    // 排空阶段只会出现 FinishShutdown / Wait；其余保守等一拍。
+                    _ => {
+                        std::thread::sleep(Duration::from_millis(1));
+                        None
+                    }
                 }
-                let mut wait = self.lifecycle.shutdown_deadline - now;
-                if let Some(at) = self.write.confirm_at {
-                    wait = wait.min(at.saturating_duration_since(now));
-                }
-                wait = wait.min(self.read.guard.saturating_duration_since(now));
-                std::thread::sleep(wait.max(Duration::from_millis(1)));
-                None
             } else {
                 // recv_timeout 跟着最近的任务期限缩短；浮窗的 900ms 空闲等待不能
                 // 拖慢写后确认。
-                let mut wait = Duration::from_millis(mode.wait_ms());
-                let mut ready = false;
-                if self.conn.dev.is_none() {
-                    let at = self.conn.last_open + RETRY_EVERY;
-                    if now >= at {
-                        ready = true;
-                    } else {
-                        wait = wait.min(at - now);
-                    }
-                } else {
-                    let guard_ok = now >= self.read.guard;
-                    if let Some(at) = self.write.confirm_at {
-                        if at <= now && guard_ok {
-                            ready = true;
-                        } else if at > now {
-                            wait = wait.min(at - now);
-                        } else {
-                            wait = wait.min(self.read.guard - now);
-                        }
-                    } else {
-                        if !self.write.pending.is_empty()
-                            && self.conn.snap.is_some()
-                            && !self.read.stale
-                            && !self.write.baseline_dirty
-                            && guard_ok
-                        {
-                            ready = true;
-                        }
-                        // 配置过期后仍要继续尝试恢复，哪怕浮窗模式没有周期全量读。
-                        if self.read.schedule.due(
-                            now,
-                            mode,
-                            self.read.force_read || self.read.stale,
-                            self.conn.snap.is_none(),
-                        ) {
-                            if guard_ok {
-                                ready = true;
-                            } else {
-                                wait = wait.min(self.read.guard - now);
-                            }
-                        } else if let Some(at) = self.read.schedule.next_due(mode) {
-                            wait = wait.min(at.saturating_duration_since(now));
-                        }
-                    }
-                    // 确认/写入期间不再插入电量查询，否则会变成 1ms 空转。
-                    if self.write.confirm_at.is_none() {
-                        if now >= self.read.next_battery {
-                            if guard_ok {
-                                ready = true;
-                            } else {
-                                wait = wait.min(self.read.guard - now);
-                            }
-                        } else {
-                            wait = wait.min(self.read.next_battery - now);
-                        }
-                    }
-                }
-                if ready {
-                    wait = Duration::from_millis(1);
-                }
+                let wait = match self.next_action(now, mode) {
+                    NextAction::Stop => break,
+                    NextAction::Wait(wait) => wait.max(Duration::from_millis(1)),
+                    // 其余动作表示现在就该执行：用 1ms 超时让循环走到公共执行逻辑。
+                    _ => Duration::from_millis(1),
+                };
 
                 match self.io.rx.recv_timeout(wait) {
                     Ok(c) => Some(c),
@@ -3926,5 +3965,191 @@ mod tests {
         assert!(matches!(applied[0], Cmd::Polling(500)));
         assert!(matches!(applied[1], Cmd::Polling(250)));
         assert!(flushed.load(Ordering::SeqCst), "排空后仍要 flush");
+    }
+
+    /// 测试用的打开函数类型，避免 helper 签名重复复杂类型。
+    type TestOpen = fn() -> Result<Box<dyn Driver>, String>;
+
+    /// 未连接、无队列的 Worker，只用于单独验证动作选择器。
+    fn selector_worker() -> Worker<TestOpen> {
+        fn never_opens() -> Result<Box<dyn Driver>, String> {
+            Err("测试不打开设备".into())
+        }
+        let (_cmd_tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, _msg_rx) = mpsc::channel();
+        Worker {
+            open: never_opens,
+            io: WorkerIo {
+                rx: cmd_rx,
+                tx: msg_tx,
+                ctx: egui::Context::default(),
+                read_mode: Arc::new(AtomicU8::new(ReadMode::Full as u8)),
+                busy: Arc::new(AtomicUsize::new(0)),
+                abort: Arc::new(AtomicBool::new(false)),
+            },
+            conn: ConnectionState {
+                dev: None,
+                snap: None,
+                link: Link::Connecting,
+                last_open: Instant::now(),
+                last_open_error: None,
+            },
+            read: ReadState {
+                schedule: SyncSchedule::new(Instant::now()),
+                next_battery: Instant::now(),
+                guard: Instant::now(),
+                last_battery_error: None,
+                sync_error: None,
+                stale: false,
+                force_read: false,
+                manual_refresh: false,
+            },
+            write: WritePipeline {
+                pending: Vec::new(),
+                pending_since: None,
+                awaiting: Vec::new(),
+                confirm_at: None,
+                confirm_started: Instant::now(),
+                confirm_retries: 0,
+                correction: false,
+                baseline_dirty: false,
+                unconfirmed: false,
+            },
+            cmds: CommandTracker {
+                unresolved: BTreeSet::new(),
+                max_seen: 0,
+            },
+            lifecycle: Lifecycle {
+                shutting_down: false,
+                shutdown_deadline: Instant::now(),
+                exit_busy: None,
+            },
+        }
+    }
+
+    #[test]
+    fn selector_stops_when_aborted() {
+        let worker = selector_worker();
+        worker.io.abort.store(true, Ordering::SeqCst);
+        assert_eq!(
+            worker.next_action(Instant::now(), ReadMode::Full),
+            NextAction::Stop
+        );
+    }
+
+    #[test]
+    fn selector_opens_after_retry_interval() {
+        let mut worker = selector_worker();
+        worker.conn.last_open = ago(RETRY_EVERY);
+        let now = Instant::now();
+        assert_eq!(worker.next_action(now, ReadMode::Full), NextAction::Open);
+
+        worker.conn.last_open = now;
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full),
+            NextAction::Wait(Duration::from_millis(ReadMode::Full.wait_ms()))
+        );
+    }
+
+    #[test]
+    fn selector_confirms_only_after_guard() {
+        let mut worker = selector_worker();
+        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        let now = Instant::now();
+        let past = ago(Duration::from_millis(1));
+
+        worker.write.confirm_at = Some(past);
+        worker.read.guard = past;
+        assert_eq!(worker.next_action(now, ReadMode::Full), NextAction::Confirm);
+
+        worker.write.confirm_at = Some(now + Duration::from_millis(50));
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full),
+            NextAction::Wait(Duration::from_millis(50))
+        );
+
+        worker.write.confirm_at = Some(past);
+        worker.read.guard = now + Duration::from_millis(30);
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full),
+            NextAction::Wait(Duration::from_millis(30))
+        );
+    }
+
+    #[test]
+    fn selector_applies_batch_only_with_clean_baseline() {
+        let mut worker = selector_worker();
+        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.snap = Some(Snapshot::default());
+        worker.read.guard = ago(Duration::from_millis(1));
+        worker.write.pending = vec![QueuedCmd {
+            seq: 1,
+            cmd: Cmd::Polling(500),
+        }];
+        let now = Instant::now();
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full),
+            NextAction::ApplyBatch
+        );
+
+        worker.write.baseline_dirty = true;
+        assert_ne!(
+            worker.next_action(now, ReadMode::Full),
+            NextAction::ApplyBatch
+        );
+    }
+
+    #[test]
+    fn selector_reads_snapshot_when_due() {
+        let mut worker = selector_worker();
+        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.read.guard = ago(Duration::from_millis(1));
+        // 还没有快照，周期读一定到期。
+        assert_eq!(
+            worker.next_action(Instant::now(), ReadMode::Full),
+            NextAction::ReadSnapshot
+        );
+    }
+
+    #[test]
+    fn selector_reads_battery_in_battery_only_mode() {
+        let mut worker = selector_worker();
+        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.snap = Some(Snapshot::default());
+        let now = Instant::now();
+        worker.read.guard = ago(Duration::from_millis(1));
+        worker.read.next_battery = ago(Duration::from_millis(1));
+        // BatteryOnly 没有周期全量读：需要把调度器置为已成功过，电量才会被选中。
+        worker.read.schedule = SyncSchedule::new(now);
+        worker.read.schedule.ok(now);
+        assert_eq!(
+            worker.next_action(now, ReadMode::BatteryOnly),
+            NextAction::ReadBattery
+        );
+    }
+
+    #[test]
+    fn selector_finishes_shutdown_when_drained() {
+        let mut worker = selector_worker();
+        let now = Instant::now();
+        worker.lifecycle.shutting_down = true;
+        worker.lifecycle.shutdown_deadline = now + SHUTDOWN_DRAIN;
+        // 没有设备：没有必要再排空。
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full),
+            NextAction::FinishShutdown
+        );
+
+        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.snap = Some(Snapshot::default());
+        worker.write.pending = vec![QueuedCmd {
+            seq: 1,
+            cmd: Cmd::Polling(500),
+        }];
+        worker.read.guard = now + Duration::from_millis(20);
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full),
+            NextAction::Wait(Duration::from_millis(20))
+        );
     }
 }
