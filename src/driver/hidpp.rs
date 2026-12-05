@@ -26,6 +26,9 @@ use super::{
 };
 
 const REPORT_LEN: usize = 20;
+/// 错误帧里错误码的位置（`params[1]`）。短于这个位置的一截只是被截断的
+/// 应答：缺少错误码时不能拿 0 冒充设备的结论。
+const ERROR_CODE_AT: usize = 5;
 const SW_ID: u8 = 0x0A;
 const TIMEOUT_MS: u32 = 600;
 /// 整扇区读的总预算。单块 600ms × 16 块会把采集线程拖住近 10 秒，
@@ -421,18 +424,22 @@ impl Hidpp {
             let short = buf.len() < REPORT_LEN;
             let same_device = buf.get(1) == frame.get(1);
             let is_error = buf.get(2) == Some(&0xFF);
+            // 截断的错误帧只有半个头部：错误码还没到，不能当成设备已经
+            // 给出结论。让它和普通短帧一样继续等，别提前结束这次查询。
+            let complete_error = is_error && buf.len() > ERROR_CODE_AT;
             let same_feature = buf.get(2) == Some(&want_feature);
             let same_func = buf.get(3).map(|b| b & 0xF0) == Some(frame[3] & 0xF0);
             let same_sw = !self.match_swid || buf.get(3).map(|b| b & 0x0F) == Some(frame[3] & 0x0F);
             let accept = same_device
-                && (is_error || (buf.len() >= 4 && buf[2] == want_feature && same_func && same_sw));
+                && (complete_error || (!is_error && same_feature && same_func && same_sw));
             // 在过滤前记录并标注结果：短帧、迟到帧和错误帧本身就是排查
             // “设备没反应/值不对”的证据，只留最终接受的应答会丢掉现场。
             let outcome = if !same_device {
                 "other-device"
-            } else if is_error {
+            } else if complete_error {
                 "error"
-            } else if short {
+            } else if is_error || short {
+                // 被截断的错误帧按 short 记：它既不是完整错误，也不是应答。
                 "short"
             } else if accept {
                 "accepted"
@@ -471,10 +478,7 @@ impl Hidpp {
         crate::driver::trace::push("out", &f);
         let r = self.xfer(&f, feature, ms)?;
         match r {
-            Some(r) if r.get(2) == Some(&0xFF) => Err(format!(
-                "设备返回错误 0x{:02X}",
-                r.get(5).copied().unwrap_or_default()
-            )),
+            Some(r) if r.get(2) == Some(&0xFF) => Err(error_message(&r)),
             other => Ok(other),
         }
     }
@@ -745,10 +749,7 @@ impl Hidpp {
             .await_reply(&f, feature, TIMEOUT_MS)
             .map_err(WriteError::Unconfirmed)?
         {
-            Some(r) if r.get(2) == Some(&0xFF) => Err(WriteError::Rejected(format!(
-                "设备返回错误 0x{:02X}",
-                r.get(5).copied().unwrap_or_default()
-            ))),
+            Some(r) if r.get(2) == Some(&0xFF) => Err(WriteError::Rejected(error_message(&r))),
             Some(_) => Ok(()),
             None => Err(WriteError::Unconfirmed(
                 "开始写扇区失败（设备无应答）".into(),
@@ -1182,6 +1183,15 @@ fn build_frame(dev_idx: u8, feature: u8, func: u8, sw_id: u8, params: &[u8]) -> 
         f[4 + i] = *b;
     }
     f
+}
+
+/// 错误应答的文案。`await_reply` 只接受带错误码的完整错误帧；这里的兜底
+/// 宁可说“不完整”，也不能把缺失的错误码报成 0（看起来像设备明确拒绝）。
+fn error_message(reply: &[u8]) -> String {
+    match reply.get(ERROR_CODE_AT) {
+        Some(code) => format!("设备返回错误 0x{code:02X}"),
+        None => "设备返回了不完整的错误帧".to_string(),
+    }
 }
 
 /// 扇区读取的起始偏移：从 0 开始每 `read_chunk` 字节一次，再补一次尾读。
@@ -2196,6 +2206,18 @@ mod tests {
         vec![0x11, 1, F_NAME, 0]
     }
 
+    /// 完整错误帧：`params[0]` 是出错的功能，`params[1]` 是错误码。
+    fn error_frame(feature: u8, code: u8) -> Vec<u8> {
+        let mut f = vec![0u8; REPORT_LEN];
+        f[0] = 0x11;
+        f[1] = 1;
+        f[2] = 0xFF;
+        f[3] = 0x0B; // func 0 + swid 11；错误帧本来就不比对 swid。
+        f[4] = feature;
+        f[5] = code;
+        f
+    }
+
     /// 头帧缺失长度字节时先重试一次：偶发短帧能被救回来，不能让会话降级。
     #[test]
     fn short_name_head_is_retried_once() {
@@ -2241,6 +2263,66 @@ mod tests {
         let mut dev = hidpp_with(io);
         let err = dev.read_name(F_NAME).unwrap_err();
         assert!(err.contains("过短"), "{err}");
+    }
+
+    /// 截断的错误帧只是半条应答：不能把缺失的错误码当成 0 而提前结束
+    /// 查询；完整错误帧随后到达时仍要按真实错误码上报。
+    #[test]
+    fn truncated_error_frame_is_skipped_until_a_complete_one_arrives() {
+        crate::driver::trace::begin();
+        let (io, _) = ScriptIo::script(vec![
+            // 3 字节：连功能索引都没到。
+            Some(vec![0x11, 1, 0xFF]),
+            // 5 字节：有功能索引，但错误码还没到。
+            Some(vec![0x11, 1, 0xFF, 0x0B, F_NAME]),
+            Some(error_frame(F_NAME, 0x03)),
+        ]);
+        let mut dev = hidpp_with(io);
+        let err = dev.call_within(F_NAME, 0, &[], 100).unwrap_err();
+        assert!(err.contains("错误 0x03"), "{err}");
+
+        let (frames, _) = crate::driver::trace::take();
+        let ins: Vec<_> = frames.iter().filter(|f| f.dir == "in").collect();
+        assert_eq!(ins[0].outcome, Some("short"), "截断错误帧不能标 error");
+        assert_eq!(ins[1].outcome, Some("short"), "截断错误帧不能标 error");
+        assert_eq!(ins[2].outcome, Some("error"), "完整错误帧才标 error");
+    }
+
+    /// 只有截断错误帧时应按无应答处理，而不是报“错误 0x00”。
+    #[test]
+    fn truncated_error_frame_alone_is_not_an_error_reply() {
+        let (io, _) = ScriptIo::script(vec![Some(vec![0x11, 1, 0xFF])]);
+        let mut dev = hidpp_with(io);
+        assert!(
+            dev.call_within(F_NAME, 0, &[], 50).unwrap().is_none(),
+            "缺错误码的帧必须继续等待，不能当作设备拒绝"
+        );
+    }
+
+    /// 写序列里错误帧代表“设备明确拒绝”；截断帧没有错误码，只能算未确认，
+    /// 否则界面会误报一次根本没发生的写入拒绝。
+    #[test]
+    fn truncated_error_frame_does_not_reject_a_write() {
+        let (io, _) = ScriptIo::script(vec![Some(vec![0x11, 1, 0xFF])]);
+        let mut dev = hidpp_with(io);
+        let err = dev
+            .begin_sector_write(7, &[0, 1, 0, 0, 0, 255])
+            .unwrap_err();
+        assert!(matches!(err, WriteError::Unconfirmed(_)), "{err:?}");
+    }
+
+    /// 完整错误帧仍然要按“已拒绝”结算，别为了过滤截断帧把真实拒绝吞掉。
+    #[test]
+    fn complete_error_frame_still_rejects_a_write() {
+        let (io, _) = ScriptIo::script(vec![Some(error_frame(7, 0x02))]);
+        let mut dev = hidpp_with(io);
+        let err = dev
+            .begin_sector_write(7, &[0, 1, 0, 0, 0, 255])
+            .unwrap_err();
+        match err {
+            WriteError::Rejected(m) => assert!(m.contains("错误 0x02"), "{m}"),
+            other => panic!("完整错误帧必须按已拒绝处理：{other:?}"),
+        }
     }
 
     /// 分片短帧也不能当成“名字到此结束”：截断名（这里是 "G30"）过不了
