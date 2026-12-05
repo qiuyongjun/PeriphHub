@@ -726,6 +726,59 @@ struct ReadState {
     manual_refresh: bool,
 }
 
+/// 写后确认的显式阶段。`AwaitingConfirm` / `Correcting` 都带下次重试时刻、
+/// 起算点和已重试次数，分别对应“已提交待确认”和“结果未知、只能回读纠正”。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WritePhase {
+    #[default]
+    Idle,
+    AwaitingConfirm {
+        retry_at: Instant,
+        started: Instant,
+        attempts: u8,
+    },
+    Correcting {
+        retry_at: Instant,
+        started: Instant,
+        attempts: u8,
+    },
+}
+
+impl WritePhase {
+    fn is_idle(self) -> bool {
+        matches!(self, WritePhase::Idle)
+    }
+
+    fn retry_at(self) -> Option<Instant> {
+        match self {
+            WritePhase::Idle => None,
+            WritePhase::AwaitingConfirm { retry_at, .. }
+            | WritePhase::Correcting { retry_at, .. } => Some(retry_at),
+        }
+    }
+
+    fn is_correcting(self) -> bool {
+        matches!(self, WritePhase::Correcting { .. })
+    }
+
+    fn started(self) -> Instant {
+        match self {
+            WritePhase::AwaitingConfirm { started, .. }
+            | WritePhase::Correcting { started, .. } => started,
+            // 确认块内先排除 Idle 才会读起点，这里的兜底不会被业务路径使用。
+            WritePhase::Idle => Instant::now(),
+        }
+    }
+
+    fn attempts(self) -> u8 {
+        match self {
+            WritePhase::AwaitingConfirm { attempts, .. }
+            | WritePhase::Correcting { attempts, .. } => attempts,
+            WritePhase::Idle => 0,
+        }
+    }
+}
+
 /// 待写命令、写后确认与读改写基准。
 struct WritePipeline {
     pending: Vec<QueuedCmd>,
@@ -733,10 +786,7 @@ struct WritePipeline {
     /// 快照）时用它判断该不该放弃等待，见 `WRITE_STALL`。
     pending_since: Option<Instant>,
     awaiting: Vec<QueuedCmd>,
-    confirm_at: Option<Instant>,
-    confirm_started: Instant,
-    confirm_retries: u8,
-    correction: bool,
+    phase: WritePhase,
     /// 读改写基准是否可信。写后未确认、确认读取又失败时必须先重新读回
     /// 实际配置，之后才允许执行后续写入。
     baseline_dirty: bool,
@@ -827,10 +877,7 @@ fn run_worker<F>(
             pending: Vec::new(),
             pending_since: None,
             awaiting: Vec::new(),
-            confirm_at: None,
-            confirm_started: Instant::now(),
-            confirm_retries: 0,
-            correction: false,
+            phase: WritePhase::Idle,
             baseline_dirty: false,
             unconfirmed: false,
         },
@@ -858,16 +905,16 @@ where
         }
         if self.lifecycle.shutting_down {
             let blocked = self.conn.snap.is_none() || self.read.stale || self.write.baseline_dirty;
-            let done = self.write.pending.is_empty() && self.write.confirm_at.is_none();
+            let done = self.write.pending.is_empty() && self.write.phase.is_idle();
             if self.conn.dev.is_none()
                 || done
                 || now >= self.lifecycle.shutdown_deadline
-                || (blocked && self.write.confirm_at.is_none())
+                || (blocked && self.write.phase.is_idle())
             {
                 return NextAction::FinishShutdown;
             }
             let mut wait = self.lifecycle.shutdown_deadline - now;
-            if let Some(at) = self.write.confirm_at {
+            if let Some(at) = self.write.phase.retry_at() {
                 wait = wait.min(at.saturating_duration_since(now));
             }
             wait = wait.min(self.read.guard.saturating_duration_since(now));
@@ -884,7 +931,7 @@ where
         }
 
         let guard_ok = now >= self.read.guard;
-        if let Some(at) = self.write.confirm_at {
+        if let Some(at) = self.write.phase.retry_at() {
             if at <= now && guard_ok {
                 return NextAction::Confirm;
             }
@@ -1089,7 +1136,7 @@ where
                         self.read.force_read = false;
                         self.read.manual_refresh = false;
                         self.write.baseline_dirty = false;
-                        self.write.correction = false;
+                        self.write.phase = WritePhase::Idle;
                         // 断线时特意保留的“写入未确认”只属于上一条链路：新链路
                         // 会重新读实际配置，旧警告再挂着就是误报。这里和
                         // `start_worker` 保持一致（它也是重连即清零），否则休眠
@@ -1140,7 +1187,7 @@ where
                 self.write.pending.clear();
                 self.write.pending_since = None;
                 self.write.awaiting.clear();
-                self.write.confirm_at = None;
+                self.write.phase = WritePhase::Idle;
                 if !self.cmds.unresolved.is_empty() {
                     let items = self
                         .cmds
@@ -1159,11 +1206,13 @@ where
             let now = Instant::now();
 
             // 1) 写后确认优先：它决定后续写入能不能开始。
-            if let Some(at) = self.write.confirm_at {
+            if let Some(at) = self.write.phase.retry_at() {
                 if now >= at && now >= self.read.guard {
-                    self.write.confirm_at = None;
+                    // 先取出当前阶段并立即回到 Idle，后续按取出的阶段判定。
+                    let phase = std::mem::take(&mut self.write.phase);
+                    let correcting = phase.is_correcting();
                     did_io = true;
-                    // 正常路径下 `dev = None` 会同时清掉 `confirm_at` 和 `snap`，
+                    // 正常路径下 `dev = None` 会同时清掉 `phase` 和 `snap`，
                     // 所以这里拿不到基准说明状态机被破坏了。也不能 panic：那会把
                     // 整条采集线程连同队列里还没执行的命令一起丢掉。
                     let Some(target) = self.conn.snap.as_mut() else {
@@ -1185,8 +1234,6 @@ where
                         );
                         self.write.unconfirmed = true;
                         self.write.baseline_dirty = false;
-                        self.write.correction = false;
-                        self.write.confirm_retries = 0;
                         self.read.force_read = true;
                         emit(
                             &self.io.tx,
@@ -1207,9 +1254,7 @@ where
                     // 提交结果本来就未确认时，即使回读到了目标值，也只能说明
                     // 当前配置是什么，不能据此宣称已经持久化。
                     let result = match result {
-                        Ok(ConfirmResult::Verified) if self.write.correction => {
-                            Ok(ConfirmResult::ReadOnly)
-                        }
+                        Ok(ConfirmResult::Verified) if correcting => Ok(ConfirmResult::ReadOnly),
                         other => other,
                     };
                     match result {
@@ -1218,7 +1263,6 @@ where
                             let recovered = self.write.unconfirmed;
                             self.write.unconfirmed = false;
                             self.write.baseline_dirty = false;
-                            self.write.correction = false;
                             // 这次读取已经刷新了 `snap`，第 3 步不必再读一遍。
                             self.read.force_read = false;
                             self.read.schedule.defer(Instant::now());
@@ -1279,10 +1323,9 @@ where
                             if !batch.is_empty() {
                                 self.write.unconfirmed = true;
                             }
-                            // 没有待确认目标时保持原值：correction 路径本来就为
+                            // 没有待确认目标时保持原值：correcting 路径本来就为
                             // true，而一次普通只读刷新不该凭空标成「写入未确认」。
                             self.write.baseline_dirty = false;
-                            self.write.correction = false;
                             self.read.force_read = false;
                             self.read.schedule.defer(Instant::now());
                             emit(
@@ -1309,7 +1352,6 @@ where
                             let batch = std::mem::take(&mut self.write.awaiting);
                             self.write.unconfirmed = false;
                             self.write.baseline_dirty = false;
-                            self.write.correction = false;
                             self.read.force_read = false;
                             self.read.schedule.defer(Instant::now());
                             let results = batch
@@ -1345,12 +1387,12 @@ where
                         Err(e) => {
                             if !d.link_alive() {
                                 drop_reason = Some(e);
-                            } else if now.saturating_duration_since(self.write.confirm_started)
+                            } else if now.saturating_duration_since(phase.started())
                                 >= RECOVERY_BUDGET
-                                || self.write.confirm_retries as usize >= CONFIRM_RETRY.len()
+                                || phase.attempts() as usize >= CONFIRM_RETRY.len()
                             {
                                 // 只能继续读，不能重放写入。
-                                if !self.write.correction {
+                                if !correcting {
                                     let batch = std::mem::take(&mut self.write.awaiting);
                                     let results = batch
                                         .iter()
@@ -1366,7 +1408,6 @@ where
                                 self.write.unconfirmed = true;
                                 // 只能先读回实际配置，之后才允许新的读改写。
                                 self.write.baseline_dirty = true;
-                                self.write.correction = false;
                                 self.read.force_read = true;
                                 self.read.schedule.expedite(Instant::now());
                                 emit(
@@ -1379,12 +1420,22 @@ where
                                 );
                                 crate::log::line("WARN", &format!("写入已提交但确认读取失败：{e}"));
                             } else {
-                                self.write.confirm_at = Some(
-                                    Instant::now()
-                                        + CONFIRM_RETRY[self.write.confirm_retries as usize],
-                                );
-                                self.write.confirm_retries =
-                                    self.write.confirm_retries.saturating_add(1);
+                                let attempts = phase.attempts();
+                                let retry_at = Instant::now() + CONFIRM_RETRY[attempts as usize];
+                                let started = phase.started();
+                                self.write.phase = if correcting {
+                                    WritePhase::Correcting {
+                                        retry_at,
+                                        started,
+                                        attempts: attempts.saturating_add(1),
+                                    }
+                                } else {
+                                    WritePhase::AwaitingConfirm {
+                                        retry_at,
+                                        started,
+                                        attempts: attempts.saturating_add(1),
+                                    }
+                                };
                             }
                         }
                     }
@@ -1393,7 +1444,7 @@ where
 
             // 2) 写入：基准配置没有恢复时暂停，命令继续留在队列里合并。
             if !did_io
-                && self.write.confirm_at.is_none()
+                && self.write.phase.is_idle()
                 && !self.write.baseline_dirty
                 && now >= self.read.guard
                 && !self.read.stale
@@ -1483,10 +1534,11 @@ where
                             // 提交之后、确认之前，基准值不能再拿来做下一次读改写。
                             self.write.baseline_dirty = true;
                             let at = d.next_io_at().unwrap_or_else(Instant::now);
-                            self.write.confirm_at = Some(at);
-                            self.write.confirm_started = Instant::now();
-                            self.write.confirm_retries = 0;
-                            self.write.correction = false;
+                            self.write.phase = WritePhase::AwaitingConfirm {
+                                retry_at: at,
+                                started: Instant::now(),
+                                attempts: 0,
+                            };
                             self.write.awaiting = batch;
                             let results = self
                                 .write
@@ -1542,10 +1594,11 @@ where
                             );
                             self.write.unconfirmed = true;
                             self.write.baseline_dirty = true;
-                            self.write.correction = true;
-                            self.write.confirm_at = Some(Instant::now() + CONFIRM_RETRY[0]);
-                            self.write.confirm_started = Instant::now();
-                            self.write.confirm_retries = 1;
+                            self.write.phase = WritePhase::Correcting {
+                                retry_at: Instant::now() + CONFIRM_RETRY[0],
+                                started: Instant::now(),
+                                attempts: 1,
+                            };
                             self.read.force_read = true;
                             emit(
                                 &self.io.tx,
@@ -1602,7 +1655,7 @@ where
 
             // 3) 全量读：退避与通信保护间隔都不能绕过。退出排空只写不读。
             if !did_io
-                && self.write.confirm_at.is_none()
+                && self.write.phase.is_idle()
                 && now >= self.read.guard
                 && !self.lifecycle.shutting_down
             {
@@ -1627,7 +1680,7 @@ where
                             self.read.schedule.ok(Instant::now());
                             self.read.force_read = false;
                             self.write.baseline_dirty = false;
-                            self.write.correction = false;
+                            self.write.phase = WritePhase::Idle;
                             // 手动刷新是显式操作：成功读到实际值后清掉旧的
                             // “写入结果未确认”，但不会把它伪装成写入成功。
                             if self.read.manual_refresh && self.write.unconfirmed {
@@ -1713,7 +1766,7 @@ where
 
             // 4) 电量心跳。失败不影响连接状态，除非句柄失效。
             if !did_io
-                && self.write.confirm_at.is_none()
+                && self.write.phase.is_idle()
                 && now >= self.read.guard
                 && !self.lifecycle.shutting_down
                 && Instant::now() >= self.read.next_battery
@@ -1752,12 +1805,10 @@ where
                 self.read.stale = false;
                 self.read.sync_error = None;
                 self.write.baseline_dirty = false;
-                self.write.correction = false;
                 self.write.pending.clear();
                 self.write.pending_since = None;
                 self.write.awaiting.clear();
-                self.write.confirm_at = None;
-                self.write.confirm_retries = 0;
+                self.write.phase = WritePhase::Idle;
                 self.conn.last_open = Instant::now();
                 crate::log::line("WARN", &format!("设备已断开：{reason}"));
                 emit(
@@ -4008,10 +4059,7 @@ mod tests {
                 pending: Vec::new(),
                 pending_since: None,
                 awaiting: Vec::new(),
-                confirm_at: None,
-                confirm_started: Instant::now(),
-                confirm_retries: 0,
-                correction: false,
+                phase: WritePhase::Idle,
                 baseline_dirty: false,
                 unconfirmed: false,
             },
@@ -4058,17 +4106,29 @@ mod tests {
         let now = Instant::now();
         let past = ago(Duration::from_millis(1));
 
-        worker.write.confirm_at = Some(past);
+        worker.write.phase = WritePhase::AwaitingConfirm {
+            retry_at: past,
+            started: past,
+            attempts: 0,
+        };
         worker.read.guard = past;
         assert_eq!(worker.next_action(now, ReadMode::Full), NextAction::Confirm);
 
-        worker.write.confirm_at = Some(now + Duration::from_millis(50));
+        worker.write.phase = WritePhase::AwaitingConfirm {
+            retry_at: now + Duration::from_millis(50),
+            started: now,
+            attempts: 0,
+        };
         assert_eq!(
             worker.next_action(now, ReadMode::Full),
             NextAction::Wait(Duration::from_millis(50))
         );
 
-        worker.write.confirm_at = Some(past);
+        worker.write.phase = WritePhase::AwaitingConfirm {
+            retry_at: past,
+            started: past,
+            attempts: 0,
+        };
         worker.read.guard = now + Duration::from_millis(30);
         assert_eq!(
             worker.next_action(now, ReadMode::Full),
@@ -4151,5 +4211,47 @@ mod tests {
             worker.next_action(now, ReadMode::Full),
             NextAction::Wait(Duration::from_millis(20))
         );
+    }
+
+    /// 三种阶段分别对应原 confirm_* / correction 组合，selector 按它决策。
+    #[test]
+    fn write_phase_matches_confirm_transitions() {
+        let mut worker = selector_worker();
+        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.snap = Some(Snapshot::default());
+        let now = Instant::now();
+        let past = ago(Duration::from_millis(1));
+        worker.read.guard = past;
+
+        // Committed 之后：待确认已到期，选择确认。
+        worker.write.phase = WritePhase::AwaitingConfirm {
+            retry_at: past,
+            started: past,
+            attempts: 0,
+        };
+        assert_eq!(worker.next_action(now, ReadMode::Full), NextAction::Confirm);
+
+        // Unconfirmed 之后：纠正阶段同样只能确认，重试次数已计一次。
+        worker.write.phase = WritePhase::Correcting {
+            retry_at: past,
+            started: past,
+            attempts: 1,
+        };
+        assert_eq!(worker.next_action(now, ReadMode::Full), NextAction::Confirm);
+        assert!(worker.write.phase.is_correcting());
+        assert!(!worker.write.phase.is_idle());
+        assert_eq!(worker.write.phase.attempts(), 1);
+
+        // 确认成功或清理后回到 Idle：写入不再被确认阻塞。
+        worker.write.phase = WritePhase::Idle;
+        worker.write.pending = vec![QueuedCmd {
+            seq: 1,
+            cmd: Cmd::Polling(500),
+        }];
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full),
+            NextAction::ApplyBatch
+        );
+        assert_eq!(worker.write.phase.retry_at(), None);
     }
 }
