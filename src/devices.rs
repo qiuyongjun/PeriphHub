@@ -707,7 +707,9 @@ struct WorkerIo {
 
 /// 当前链路与最近一次打开设备的结果。
 struct ConnectionState {
-    dev: Option<Box<dyn Driver>>,
+    /// 当前是否有打开的驱动；驱动对象本身放在 `Worker::run` 的局部槽里，
+    /// 避免设备借用横跨整轮循环。
+    connected: bool,
     snap: Option<Snapshot>,
     link: Link,
     last_open: Instant,
@@ -867,7 +869,7 @@ fn run_worker<F>(
             abort,
         },
         conn: ConnectionState {
-            dev: None,
+            connected: false,
             snap: None,
             link: Link::Connecting,
             last_open: ago(RETRY_EVERY),
@@ -912,7 +914,7 @@ where
         if let Lifecycle::Draining { deadline, .. } = self.lifecycle {
             let blocked = self.conn.snap.is_none() || self.read.stale || self.write.baseline_dirty;
             let done = self.write.pending.is_empty() && self.write.phase.is_idle();
-            if self.conn.dev.is_none()
+            if !self.conn.connected
                 || done
                 || now >= deadline
                 || (blocked && self.write.phase.is_idle())
@@ -928,7 +930,7 @@ where
         }
 
         let idle = Duration::from_millis(mode.wait_ms());
-        if self.conn.dev.is_none() {
+        if !self.conn.connected {
             let at = self.conn.last_open + RETRY_EVERY;
             if now >= at {
                 return NextAction::Open;
@@ -988,7 +990,7 @@ where
 
     /// 退出排空收尾：结算未写入命令、标记未确认批次并 flush。
     /// 调用方负责在返回后退出循环。
-    fn finish_shutdown(&mut self) {
+    fn finish_shutdown(&mut self, dev: &mut Option<Box<dyn Driver>>) {
         // 通道已关，不会有新命令：pending 里可能还有被通信保护期挡住的
         // 修改，直接退出会静默丢掉。这里继续遵守保护期写完并确认，再
         // flush；预算耗尽或基准不可信时结算成“未写入”，不无限拖住退出。
@@ -1032,7 +1034,7 @@ where
             &mut self.cmds.unresolved,
             results,
         );
-        if let Some(d) = self.conn.dev.as_mut() {
+        if let Some(d) = dev.as_mut() {
             if let Err(e) = d.flush() {
                 crate::log::line("WARN", &format!("退出前保存设备配置失败：{e}"));
             }
@@ -1040,12 +1042,20 @@ where
     }
 
     fn run(&mut self) {
+        // 驱动槽放在局部的意图：设备借用只活一轮循环，后续按阶段拆处理器时
+        // 不会与 `&mut self` 互相牵制。
+        let mut dev: Option<Box<dyn Driver>> = None;
         loop {
             // 条目已被替换：不再排空写入，尽快让出设备。正常退出不会走这条，
             // 它会带预算排空待写命令。
             if self.io.abort.load(Ordering::Relaxed) {
                 break;
             }
+            debug_assert_eq!(
+                self.conn.connected,
+                dev.is_some(),
+                "connected 必须与驱动槽一致"
+            );
             debug_assert!(
                 !matches!(self.write.phase, WritePhase::AwaitingConfirm { .. })
                     || !self.write.awaiting.is_empty(),
@@ -1065,7 +1075,7 @@ where
             let first = if self.lifecycle.is_draining() {
                 match self.next_action(now, mode) {
                     NextAction::FinishShutdown => {
-                        self.finish_shutdown();
+                        self.finish_shutdown(&mut dev);
                         break;
                     }
                     NextAction::Wait(wait) => {
@@ -1143,13 +1153,14 @@ where
             }
 
             if !self.lifecycle.is_draining()
-                && self.conn.dev.is_none()
+                && dev.is_none()
                 && self.conn.last_open.elapsed() >= RETRY_EVERY
             {
                 self.conn.last_open = Instant::now();
                 match (self.open)() {
                     Ok(d) => {
-                        self.conn.dev = Some(d);
+                        dev = Some(d);
+                        self.conn.connected = true;
                         self.conn.snap = None;
                         self.conn.link = Link::Connecting;
                         self.read.schedule = SyncSchedule::new(Instant::now());
@@ -1204,7 +1215,7 @@ where
                 }
             }
 
-            let Some(d) = self.conn.dev.as_mut() else {
+            let Some(d) = dev.as_mut() else {
                 // 离线时命令不能无限挂着：每条都要有明确结果。
                 let reason = match &self.conn.link {
                     Link::Offline(e) => e.clone(),
@@ -1821,7 +1832,8 @@ where
             }
 
             if let Some(reason) = drop_reason {
-                self.conn.dev = None;
+                dev = None;
+                self.conn.connected = false;
                 self.conn.snap = None;
                 self.conn.link = Link::Offline(reason.clone());
                 self.read.schedule = SyncSchedule::new(Instant::now());
@@ -4065,7 +4077,7 @@ mod tests {
                 abort: Arc::new(AtomicBool::new(false)),
             },
             conn: ConnectionState {
-                dev: None,
+                connected: false,
                 snap: None,
                 link: Link::Connecting,
                 last_open: Instant::now(),
@@ -4124,7 +4136,7 @@ mod tests {
     #[test]
     fn selector_confirms_only_after_guard() {
         let mut worker = selector_worker();
-        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.connected = true;
         let now = Instant::now();
         let past = ago(Duration::from_millis(1));
 
@@ -4161,7 +4173,7 @@ mod tests {
     #[test]
     fn selector_applies_batch_only_with_clean_baseline() {
         let mut worker = selector_worker();
-        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.connected = true;
         worker.conn.snap = Some(Snapshot::default());
         worker.read.guard = ago(Duration::from_millis(1));
         worker.write.pending = vec![QueuedCmd {
@@ -4184,7 +4196,7 @@ mod tests {
     #[test]
     fn selector_reads_snapshot_when_due() {
         let mut worker = selector_worker();
-        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.connected = true;
         worker.read.guard = ago(Duration::from_millis(1));
         // 还没有快照，周期读一定到期。
         assert_eq!(
@@ -4196,7 +4208,7 @@ mod tests {
     #[test]
     fn selector_reads_battery_in_battery_only_mode() {
         let mut worker = selector_worker();
-        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.connected = true;
         worker.conn.snap = Some(Snapshot::default());
         let now = Instant::now();
         worker.read.guard = ago(Duration::from_millis(1));
@@ -4226,7 +4238,7 @@ mod tests {
             NextAction::FinishShutdown
         );
 
-        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.connected = true;
         worker.conn.snap = Some(Snapshot::default());
         worker.write.pending = vec![QueuedCmd {
             seq: 1,
@@ -4243,7 +4255,7 @@ mod tests {
     #[test]
     fn write_phase_matches_confirm_transitions() {
         let mut worker = selector_worker();
-        worker.conn.dev = Some(Box::new(ReadOnlyProbe));
+        worker.conn.connected = true;
         worker.conn.snap = Some(Snapshot::default());
         let now = Instant::now();
         let past = ago(Duration::from_millis(1));
