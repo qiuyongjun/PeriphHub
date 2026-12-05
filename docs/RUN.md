@@ -439,7 +439,7 @@ src/
   main.rs        PeriphHub 入口：窗口参数、图标、单实例与启动壳
   bin/diagnose.rs  PeriphHubDiagnose 入口：list / inspect、退出码与文本输出
   app.rs         应用外壳：两种外壳的切换与窗口尺寸、标题栏、设置弹窗、托盘事件分发
-  devices.rs     设备管理器：枚举、每设备工作线程、命令队列、快照轮询节奏
+  devices.rs     设备管理器：枚举、每设备工作线程、动作选择与写入阶段状态机
   driver/        协议驱动层：向上只暴露 Cmd / Snapshot / Caps
     mod.rs       能力位（Access）、命令定义、Driver trait、Hz ↔ 毫秒编码
     registry/    型号注册表：mod.rs 负责解析校验，devices.toml 存 VID/PID、协议、范围、来源与验证等级

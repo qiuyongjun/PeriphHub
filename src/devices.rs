@@ -986,6 +986,59 @@ where
         NextAction::Wait(wait)
     }
 
+    /// 退出排空收尾：结算未写入命令、标记未确认批次并 flush。
+    /// 调用方负责在返回后退出循环。
+    fn finish_shutdown(&mut self) {
+        // 通道已关，不会有新命令：pending 里可能还有被通信保护期挡住的
+        // 修改，直接退出会静默丢掉。这里继续遵守保护期写完并确认，再
+        // flush；预算耗尽或基准不可信时结算成“未写入”，不无限拖住退出。
+        let reason = if self.read.stale {
+            "设备配置同步异常，命令未写入"
+        } else if self.conn.snap.is_none() {
+            "还没读到设备配置，命令未写入"
+        } else {
+            "上一批写入尚未结算，命令未写入"
+        };
+        let batch = std::mem::take(&mut self.write.pending);
+        if !batch.is_empty() {
+            crate::log::line(
+                "WARN",
+                &format!("退出前放弃写入：{reason}（{} 条命令）", batch.len()),
+            );
+        }
+        let results = batch
+            .iter()
+            .map(|q| (q.seq, CmdOutcome::Unavailable(reason.to_string())))
+            .collect();
+        resolve(
+            &self.io.tx,
+            &self.io.ctx,
+            &mut self.cmds.unresolved,
+            results,
+        );
+        let batch = std::mem::take(&mut self.write.awaiting);
+        let results = batch
+            .iter()
+            .map(|q| {
+                (
+                    q.seq,
+                    CmdOutcome::Unconfirmed("退出前未能确认写入结果".into()),
+                )
+            })
+            .collect();
+        resolve(
+            &self.io.tx,
+            &self.io.ctx,
+            &mut self.cmds.unresolved,
+            results,
+        );
+        if let Some(d) = self.conn.dev.as_mut() {
+            if let Err(e) = d.flush() {
+                crate::log::line("WARN", &format!("退出前保存设备配置失败：{e}"));
+            }
+        }
+    }
+
     fn run(&mut self) {
         loop {
             // 条目已被替换：不再排空写入，尽快让出设备。正常退出不会走这条，
@@ -993,60 +1046,26 @@ where
             if self.io.abort.load(Ordering::Relaxed) {
                 break;
             }
+            debug_assert!(
+                !matches!(self.write.phase, WritePhase::AwaitingConfirm { .. })
+                    || !self.write.awaiting.is_empty(),
+                "AwaitingConfirm 必须保留待确认批次"
+            );
+            debug_assert!(
+                !self.write.phase.is_correcting() || self.write.baseline_dirty,
+                "Correcting 必须保持基准不可信"
+            );
+            debug_assert!(
+                self.write.pending.is_empty() || self.write.pending_since.is_some(),
+                "pending 非空必须有入队时间"
+            );
             let mode = ReadMode::from_u8(self.io.read_mode.load(Ordering::Relaxed));
             let now = Instant::now();
 
             let first = if self.lifecycle.is_draining() {
                 match self.next_action(now, mode) {
                     NextAction::FinishShutdown => {
-                        // 通道已关，不会有新命令：pending 里可能还有被通信保护期挡住的
-                        // 修改，直接退出会静默丢掉。这里继续遵守保护期写完并确认，再
-                        // flush；预算耗尽或基准不可信时结算成“未写入”，不无限拖住退出。
-                        let reason = if self.read.stale {
-                            "设备配置同步异常，命令未写入"
-                        } else if self.conn.snap.is_none() {
-                            "还没读到设备配置，命令未写入"
-                        } else {
-                            "上一批写入尚未结算，命令未写入"
-                        };
-                        let batch = std::mem::take(&mut self.write.pending);
-                        if !batch.is_empty() {
-                            crate::log::line(
-                                "WARN",
-                                &format!("退出前放弃写入：{reason}（{} 条命令）", batch.len()),
-                            );
-                        }
-                        let results = batch
-                            .iter()
-                            .map(|q| (q.seq, CmdOutcome::Unavailable(reason.to_string())))
-                            .collect();
-                        resolve(
-                            &self.io.tx,
-                            &self.io.ctx,
-                            &mut self.cmds.unresolved,
-                            results,
-                        );
-                        let batch = std::mem::take(&mut self.write.awaiting);
-                        let results = batch
-                            .iter()
-                            .map(|q| {
-                                (
-                                    q.seq,
-                                    CmdOutcome::Unconfirmed("退出前未能确认写入结果".into()),
-                                )
-                            })
-                            .collect();
-                        resolve(
-                            &self.io.tx,
-                            &self.io.ctx,
-                            &mut self.cmds.unresolved,
-                            results,
-                        );
-                        if let Some(d) = self.conn.dev.as_mut() {
-                            if let Err(e) = d.flush() {
-                                crate::log::line("WARN", &format!("退出前保存设备配置失败：{e}"));
-                            }
-                        }
+                        self.finish_shutdown();
                         break;
                     }
                     NextAction::Wait(wait) => {
