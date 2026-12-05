@@ -19,7 +19,7 @@
 
 use std::time::{Duration, Instant};
 
-use super::transport::{HidTransport, OverlappedHid};
+use super::transport::{HidTransport, OverlappedHid, SendError};
 use super::{
     hz_from_interval_ms, interval_ms_from_hz, Access, Caps, Cmd, ConfirmResult, Driver, Limits,
     Snapshot, WriteError, WriteOutcome,
@@ -381,13 +381,14 @@ impl Hidpp {
         want_feature: u8,
         ms: u32,
     ) -> Result<Option<Vec<u8>>, String> {
-        self.send_request(frame)?;
+        self.send_request(frame)
+            .map_err(|e| e.message().to_string())?;
         self.await_reply(frame, want_feature, ms)
     }
 
     /// 只负责把请求交给传输层。发送与等待应答拆开后，调用方才能区分
     /// “命令没送达”和“送达后没读到应答”，两者的可恢复性不同。
-    fn send_request(&mut self, frame: &[u8; REPORT_LEN]) -> Result<(), String> {
+    fn send_request(&mut self, frame: &[u8; REPORT_LEN]) -> Result<(), SendError> {
         self.io.send(frame)
     }
 
@@ -734,10 +735,10 @@ impl Hidpp {
         let swid = self.next_swid();
         let f = build_frame(self.dev_idx, feature, 6, swid, params);
         if let Err(e) = self.send_request(&f) {
-            return Err(if e.contains("超时") {
-                WriteError::Unconfirmed(e)
+            return Err(if e.timed_out() {
+                WriteError::Unconfirmed(e.message().to_string())
             } else {
-                WriteError::Rejected(e)
+                WriteError::Rejected(e.message().to_string())
             });
         }
         match self
@@ -1923,7 +1924,7 @@ mod tests {
 
     // ---- 可靠写入的假设备 -------------------------------------------------
 
-    use super::super::transport::HidTransport;
+    use super::super::transport::{HidTransport, SendError};
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -1948,6 +1949,8 @@ mod tests {
         lose_commit_reply: bool,
         /// 模拟 setDpi 被吞：照样回应答，传感器值不变。
         swallow_dpi_set: bool,
+        /// 模拟 startWrite 在发送阶段就失败（命令根本没交出去）。
+        start_write_send: Option<SendError>,
         write_buf: Vec<u8>,
         sector_writes: usize,
         sent: Vec<Vec<u8>>,
@@ -1974,6 +1977,7 @@ mod tests {
                 swallow_commit: false,
                 lose_commit_reply: false,
                 swallow_dpi_set: false,
+                start_write_send: None,
                 write_buf: Vec::new(),
                 sector_writes: 0,
                 sent: Vec::new(),
@@ -1984,7 +1988,7 @@ mod tests {
     }
 
     impl HidTransport for FakeIo {
-        fn send(&mut self, report: &[u8]) -> Result<(), String> {
+        fn send(&mut self, report: &[u8]) -> Result<(), SendError> {
             let mut dev = self.0.lock().unwrap();
             dev.sent.push(report.to_vec());
             let feature = report[2];
@@ -2018,6 +2022,9 @@ mod tests {
                     }
                     // startWrite
                     6 => {
+                        if let Some(err) = dev.start_write_send.clone() {
+                            return Err(err);
+                        }
                         if !dev.fail_start_write {
                             dev.write_buf.clear();
                             dev.replies.push_back(reply);
@@ -2156,7 +2163,7 @@ mod tests {
     }
 
     impl HidTransport for ScriptIo {
-        fn send(&mut self, _report: &[u8]) -> Result<(), String> {
+        fn send(&mut self, _report: &[u8]) -> Result<(), SendError> {
             *self.sends.lock().unwrap() += 1;
             Ok(())
         }
@@ -2493,6 +2500,42 @@ mod tests {
         assert_eq!(s.sector_writes, 1);
         assert_eq!(s.sector[G304.default_index_at], 2);
         assert_eq!(s.dpi, 800);
+    }
+
+    /// 发送阶段的失败必须按类型分类，而不是靠错误文案里有没有“超时”：
+    /// 超时说明命令可能没送到设备（按未确认），其他发送失败说明设备状态
+    /// 未变（按已拒绝）。错误文案仍原样透传给界面。
+    #[test]
+    fn start_write_send_error_is_classified_by_type_not_text() {
+        for (injected, unconfirmed) in [
+            (SendError::Timeout("发送命令超时".to_string()), true),
+            (SendError::Failed("发送命令失败".to_string()), false),
+        ] {
+            let expected = injected.message().to_string();
+            let (io, state) = FakeIo::new(fake_sector(), 800);
+            state.lock().unwrap().start_write_send = Some(injected);
+            let mut dev = test_hidpp(io);
+            let mut snap = Snapshot {
+                dpi: vec![400, 800, 1600, 3200, 6400],
+                stage_count: 5,
+                stage_active: 0,
+                ..Snapshot::default()
+            };
+
+            let err = dev
+                .apply_batch(&[Cmd::Polling(250)], &mut snap)
+                .unwrap_err();
+            match err {
+                WriteError::Unconfirmed(m) if unconfirmed => assert_eq!(m, expected),
+                WriteError::Rejected(m) if !unconfirmed => assert_eq!(m, expected),
+                other => panic!("发送阶段错误分类不对：{other:?}"),
+            }
+            assert_eq!(
+                state.lock().unwrap().sector_writes,
+                0,
+                "startWrite 没送达时不能有数据块落盘"
+            );
+        }
     }
 
     /// 落盘失败必须从 flush 返回错误，供退出路径记录，而不是静默成功。

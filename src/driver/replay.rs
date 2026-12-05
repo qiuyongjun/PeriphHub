@@ -15,7 +15,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
-use super::transport::HidTransport;
+use super::transport::{HidTransport, SendError};
 
 #[derive(Deserialize)]
 struct Fixture {
@@ -173,18 +173,21 @@ impl ReplayTransport {
 }
 
 impl HidTransport for ReplayTransport {
-    fn send(&mut self, report: &[u8]) -> Result<(), String> {
+    fn send(&mut self, report: &[u8]) -> Result<(), SendError> {
         self.log.push(report);
         let Some(next) = self.pending.front() else {
-            return Err(format!("回放表已用尽：收到未记录的请求 {}", hex(report)));
+            return Err(SendError::Failed(format!(
+                "回放表已用尽：收到未记录的请求 {}",
+                hex(report)
+            )));
         };
         if next.request != report {
-            return Err(format!(
+            return Err(SendError::Failed(format!(
                 "请求与 fixture 不符（{}）：期望 {}，收到 {}",
                 next.note,
                 hex(&next.request),
                 hex(report)
-            ));
+            )));
         }
         let next = self.pending.pop_front().expect("已检查非空");
         self.current = next.responses;

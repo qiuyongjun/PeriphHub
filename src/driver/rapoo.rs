@@ -367,7 +367,7 @@ impl Rapoo {
             // 否则按 at_ms 还原时延会把两次尝试合并成一次慢应答。
             // 写入帧也记（诊断会话本身不会写，出现即异常证据）。
             crate::driver::trace::push("out", frame);
-            self.io.send(frame)?;
+            self.io.send(frame).map_err(|e| e.message().to_string())?;
             let prev = self.last.get();
             // 上一次成功应答也是同地址同长度的读：此时"内容没变"是正常
             // 结果，不是过期回放。
@@ -1058,6 +1058,7 @@ mod tests {
 
     // ---- 合批与写入校验的假设备 -------------------------------------------
 
+    use super::super::transport::SendError;
     use std::sync::{Arc, Mutex};
 
     struct FakeState {
@@ -1115,7 +1116,7 @@ mod tests {
     }
 
     impl HidTransport for FakeIo {
-        fn send(&mut self, report: &[u8]) -> Result<(), String> {
+        fn send(&mut self, report: &[u8]) -> Result<(), SendError> {
             let mut s = self.0.lock().unwrap();
             let addr = u32::from_le_bytes([report[4], report[5], report[6], report[7]]);
             let len = report[3] as usize;
@@ -1181,7 +1182,7 @@ mod tests {
     struct ScriptIo(Vec<Option<Vec<u8>>>);
 
     impl HidTransport for ScriptIo {
-        fn send(&mut self, _report: &[u8]) -> Result<(), String> {
+        fn send(&mut self, _report: &[u8]) -> Result<(), SendError> {
             Ok(())
         }
 

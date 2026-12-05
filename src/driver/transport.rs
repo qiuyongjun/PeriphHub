@@ -73,12 +73,36 @@ const CANCEL_WAIT_MS: u32 = 250;
 /// 改为 overlapped `WriteFile` 后由这里统一封顶。
 const SEND_TIMEOUT: Duration = Duration::from_millis(500);
 
+/// 发送阶段的结构化错误。
+///
+/// 超时和其余失败的可恢复性不同：超时说明命令可能根本没送到设备，而普通
+/// 失败要么是设备不支持要么是明确的写入错误。调用方据此决定写入结果该按
+/// “未确认”还是“已拒绝”上报，不必再去猜错误文案。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum SendError {
+    Timeout(String),
+    Failed(String),
+}
+
+impl SendError {
+    /// 原始错误文案，保持与旧版本逐字一致。
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            SendError::Timeout(m) | SendError::Failed(m) => m,
+        }
+    }
+
+    pub(crate) fn timed_out(&self) -> bool {
+        matches!(self, SendError::Timeout(_))
+    }
+}
+
 /// 驱动只需要这三件事。
 ///
 /// `timeout` 是上限而不是保证：没有数据时实现可以提前返回 `Ok(None)`，
 /// 轮询节奏由调用方掌握。
 pub(crate) trait HidTransport: Send {
-    fn send(&mut self, report: &[u8]) -> Result<(), String>;
+    fn send(&mut self, report: &[u8]) -> Result<(), SendError>;
     fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String>;
     fn alive(&self) -> bool;
 }
@@ -208,7 +232,7 @@ impl OverlappedHid {
     }
 
     /// 旧的同步发送路径，只在 overlapped 写入不被支持时使用。
-    fn blocking_send(&self, report: &[u8]) -> Result<(), String> {
+    fn blocking_send(&self, report: &[u8]) -> Result<(), SendError> {
         let ok = unsafe {
             HidD_SetOutputReport(
                 self.handle,
@@ -217,7 +241,7 @@ impl OverlappedHid {
             )
         };
         if ok == 0 {
-            return Err("发送命令失败".into());
+            return Err(SendError::Failed("发送命令失败".into()));
         }
         Ok(())
     }
@@ -427,14 +451,14 @@ impl OverlappedHid {
     }
 
     /// One overlapped write, bounded by `timeout`（包含取消等待）。
-    fn write_frame(&mut self, report: &[u8], timeout: Duration) -> Result<(), String> {
+    fn write_frame(&mut self, report: &[u8], timeout: Duration) -> Result<(), SendError> {
         self.reap_abandoned();
         self.reap_abandoned_writes();
         let (wait_ms, grace_ms) = split_timeout(timeout);
         unsafe {
             let event = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
             if event.is_null() {
-                return Err("创建写入事件失败".into());
+                return Err(SendError::Failed("创建写入事件失败".into()));
             }
             let mut pending = Box::new(PendingWrite {
                 ov: Overlapped {
@@ -464,29 +488,31 @@ impl OverlappedHid {
                     // 只读诊断不切换同步发送：HidD_SetOutputReport 没有超时，
                     // 设备异常时会把整个查询挂住。
                     if self.strict {
-                        return Err("发送方式不支持（只读诊断不回退到同步发送）".into());
+                        return Err(SendError::Failed(
+                            "发送方式不支持（只读诊断不回退到同步发送）".into(),
+                        ));
                     }
                     self.fallback_send = true;
-                    return Err("发送方式不支持".into());
+                    return Err(SendError::Failed("发送方式不支持".into()));
                 }
-                return Err("发送命令失败".into());
+                return Err(SendError::Failed("发送命令失败".into()));
             }
             if WaitForSingleObject(event, wait_ms) == 0 {
                 if GetOverlappedResult(self.handle, &mut pending.ov, &mut written, 0) == 0 {
-                    return Err("发送命令失败".into());
+                    return Err(SendError::Failed("发送命令失败".into()));
                 }
                 return Ok(());
             }
             CancelIo(self.handle);
             if WaitForSingleObject(event, grace_ms) != 0 {
                 self.abandoned_writes.push(pending);
-                return Err("发送命令超时".into());
+                return Err(SendError::Timeout("发送命令超时".into()));
             }
             if GetOverlappedResult(self.handle, &mut pending.ov, &mut written, 0) == 0 {
                 return Err(if GetLastError() == ERROR_OPERATION_ABORTED {
-                    "发送命令超时".into()
+                    SendError::Timeout("发送命令超时".into())
                 } else {
-                    "发送命令失败".into()
+                    SendError::Failed("发送命令失败".into())
                 });
             }
             Ok(())
@@ -589,7 +615,7 @@ fn normalize_reply(frame: Vec<u8>, report_id: u8, report_len: usize) -> Option<V
 }
 
 impl HidTransport for OverlappedHid {
-    fn send(&mut self, report: &[u8]) -> Result<(), String> {
+    fn send(&mut self, report: &[u8]) -> Result<(), SendError> {
         if self.fallback_send {
             return self.blocking_send(report);
         }
@@ -742,7 +768,7 @@ impl BlockingHid {
 unsafe impl Send for BlockingHid {}
 
 impl HidTransport for BlockingHid {
-    fn send(&mut self, report: &[u8]) -> Result<(), String> {
+    fn send(&mut self, report: &[u8]) -> Result<(), SendError> {
         self.inner.send(report)
     }
 
