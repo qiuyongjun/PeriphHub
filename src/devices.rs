@@ -3735,6 +3735,165 @@ mod tests {
         assert!(confirm < second_apply, "未确认后必须先回读再写");
     }
 
+    /// 纠正回读可以被测试卡住的驱动：用来证明“纠正屏障期间排队的写入”
+    /// 不会在回读完成前落盘。
+    struct BarrierProbe {
+        log: Arc<std::sync::Mutex<Vec<&'static str>>>,
+        applies: u8,
+        confirm_entered: mpsc::Sender<()>,
+        release: Arc<std::sync::Mutex<mpsc::Receiver<()>>>,
+    }
+
+    impl Driver for BarrierProbe {
+        fn snapshot(&mut self) -> Result<Snapshot, String> {
+            self.log.lock().unwrap().push("read");
+            Ok(Snapshot::default())
+        }
+
+        fn battery(&mut self) -> Result<Option<u8>, String> {
+            Ok(None)
+        }
+
+        fn apply(&mut self, _cmd: Cmd, _snap: &mut Snapshot) -> Result<WriteOutcome, WriteError> {
+            self.log.lock().unwrap().push("apply");
+            self.applies += 1;
+            if self.applies == 1 {
+                Err(WriteError::Unconfirmed("提交应答超时".into()))
+            } else {
+                Ok(WriteOutcome::Confirmed)
+            }
+        }
+
+        fn confirm(&mut self, _snap: &mut Snapshot) -> Result<ConfirmResult, String> {
+            self.log.lock().unwrap().push("confirm");
+            // 通知测试“屏障已经挡住队列”，并停在这里让第二条写入排队。
+            let _ = self.confirm_entered.send(());
+            let _ = self
+                .release
+                .lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5));
+            Ok(ConfirmResult::ReadOnly)
+        }
+
+        fn link_alive(&self) -> bool {
+            true
+        }
+    }
+
+    /// 第二条写入必须能在纠正回读完成前就排进队列，并一直等到回读结束。
+    /// 旧测试等回读快照到达后才发第二条命令，即使屏障失效也看不出来。
+    #[test]
+    fn queued_write_waits_for_the_correction_reread() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let probe_log = log.clone();
+        let release = Arc::new(std::sync::Mutex::new(release_rx));
+        let handle = std::thread::spawn(move || {
+            run_worker(
+                move || {
+                    Ok(Box::new(BarrierProbe {
+                        log: probe_log.clone(),
+                        applies: 0,
+                        confirm_entered: entered_tx.clone(),
+                        release: release.clone(),
+                    }) as Box<dyn Driver>)
+                },
+                cmd_rx,
+                msg_tx,
+                egui::Context::default(),
+                Arc::new(AtomicU8::new(ReadMode::Full as u8)),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            );
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let mut initial = false;
+        while Instant::now() < deadline && !initial {
+            if let Ok(DeviceMsg::Snapshot { .. }) = msg_rx.recv_timeout(Duration::from_millis(100))
+            {
+                initial = true;
+            }
+        }
+        assert!(initial, "采集线程应上报首帧快照");
+
+        cmd_tx
+            .send(QueuedCmd {
+                seq: 1,
+                cmd: Cmd::Polling(500),
+            })
+            .unwrap();
+        let mut unconfirmed = false;
+        while Instant::now() < deadline && !unconfirmed {
+            if let Ok(DeviceMsg::Results(results)) = msg_rx.recv_timeout(Duration::from_millis(100))
+            {
+                unconfirmed = results.iter().any(|(seq, outcome)| {
+                    *seq == 1 && matches!(outcome, CmdOutcome::Unconfirmed(_))
+                });
+            }
+        }
+        assert!(unconfirmed, "首条写入应结算为未确认");
+
+        // 未确认之后立刻排队第二条：此时纠正回读还没完成（甚至还没开始）。
+        cmd_tx
+            .send(QueuedCmd {
+                seq: 2,
+                cmd: Cmd::Polling(250),
+            })
+            .unwrap();
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("纠正回读应开始");
+
+        // 回读被卡住时写入不能落盘：屏障必须先于下一条读改写完成。
+        assert_eq!(
+            log.lock()
+                .unwrap()
+                .iter()
+                .filter(|entry| **entry == "apply")
+                .count(),
+            1,
+            "已排队的写入越过了纠正屏障"
+        );
+
+        release_tx.send(()).unwrap();
+        let mut confirmed = false;
+        while Instant::now() < deadline && !confirmed {
+            if let Ok(DeviceMsg::Results(results)) = msg_rx.recv_timeout(Duration::from_millis(100))
+            {
+                confirmed = results
+                    .iter()
+                    .any(|(seq, outcome)| *seq == 2 && matches!(outcome, CmdOutcome::Confirmed));
+            }
+        }
+        assert!(confirmed, "回读结束后第二条写入应完成");
+
+        drop(cmd_tx);
+        handle.join().expect("采集线程应正常退出");
+        let log = log.lock().unwrap();
+        let first_apply = log
+            .iter()
+            .position(|entry| *entry == "apply")
+            .expect("第一条写入");
+        let confirm = log
+            .iter()
+            .position(|entry| *entry == "confirm")
+            .expect("纠正回读");
+        let second_apply = log
+            .iter()
+            .enumerate()
+            .filter(|(_, entry)| **entry == "apply")
+            .nth(1)
+            .map(|(i, _)| i)
+            .expect("第二条写入");
+        assert!(first_apply < confirm, "第一条写入必须先结算");
+        assert!(confirm < second_apply, "排队写入必须先等纠正回读");
+    }
+
     /// 读配置永远超时、但句柄还活着的设备：配置读不回来时写入会被一直
     /// 挡在队列里，这正是“正在写入设备”可能永远不结束的场景。
     struct DeafProbe;
