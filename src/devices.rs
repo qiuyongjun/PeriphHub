@@ -334,7 +334,7 @@ type WorkerParts = (
 ///
 /// `Disconnected` 只表示队列已取空且发送端不在了；已经取出的命令仍要执行
 /// 完再退出，否则"调完参数立刻退出"会丢掉最后一批修改。退出在 `Disconnected`
-/// 之后的排空阶段完成（见 `run_worker` 的 `shutting_down` 分支）。
+/// 之后的排空阶段完成（见 `run_worker` 的 `Draining` 分支）。
 fn drain_queue(rx: &Receiver<QueuedCmd>, first: Option<QueuedCmd>) -> Vec<QueuedCmd> {
     let mut cmds = Vec::new();
     if let Some(c) = first {
@@ -800,12 +800,22 @@ struct CommandTracker {
     max_seen: u64,
 }
 
-/// 通道关闭后的退出排空状态。
-struct Lifecycle {
-    shutting_down: bool,
-    shutdown_deadline: Instant,
-    /// 排空期间一直举着 busy，shutdown 才会按“正在写”给足宽限期。
-    exit_busy: Option<BusyGuard>,
+/// 采集线程的生命周期：运行中，或通道关闭后的退出排空。
+enum Lifecycle {
+    Running,
+    Draining {
+        deadline: Instant,
+        /// 排空期间一直举着 busy（仅作存活载体，不参与读取），shutdown 才会
+        /// 按“正在写”给足宽限期。
+        #[allow(dead_code)]
+        exit_busy: Option<BusyGuard>,
+    },
+}
+
+impl Lifecycle {
+    fn is_draining(&self) -> bool {
+        matches!(self, Lifecycle::Draining { .. })
+    }
 }
 
 /// 采集循环在当前时刻该做什么。只决定何时唤醒，不改变各分支的执行逻辑。
@@ -885,11 +895,7 @@ fn run_worker<F>(
             unresolved: BTreeSet::new(),
             max_seen: 0,
         },
-        lifecycle: Lifecycle {
-            shutting_down: false,
-            shutdown_deadline: Instant::now(),
-            exit_busy: None,
-        },
+        lifecycle: Lifecycle::Running,
     };
     worker.run();
 }
@@ -903,17 +909,17 @@ where
         if self.io.abort.load(Ordering::Relaxed) {
             return NextAction::Stop;
         }
-        if self.lifecycle.shutting_down {
+        if let Lifecycle::Draining { deadline, .. } = self.lifecycle {
             let blocked = self.conn.snap.is_none() || self.read.stale || self.write.baseline_dirty;
             let done = self.write.pending.is_empty() && self.write.phase.is_idle();
             if self.conn.dev.is_none()
                 || done
-                || now >= self.lifecycle.shutdown_deadline
+                || now >= deadline
                 || (blocked && self.write.phase.is_idle())
             {
                 return NextAction::FinishShutdown;
             }
-            let mut wait = self.lifecycle.shutdown_deadline - now;
+            let mut wait = deadline - now;
             if let Some(at) = self.write.phase.retry_at() {
                 wait = wait.min(at.saturating_duration_since(now));
             }
@@ -990,7 +996,7 @@ where
             let mode = ReadMode::from_u8(self.io.read_mode.load(Ordering::Relaxed));
             let now = Instant::now();
 
-            let first = if self.lifecycle.shutting_down {
+            let first = if self.lifecycle.is_draining() {
                 match self.next_action(now, mode) {
                     NextAction::FinishShutdown => {
                         // 通道已关，不会有新命令：pending 里可能还有被通信保护期挡住的
@@ -1070,9 +1076,10 @@ where
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
                         // 队列已取空且界面不会再发命令：进入退出排空，把保护期里
                         // 的修改写完，再提交延迟落盘的档位。
-                        self.lifecycle.shutting_down = true;
-                        self.lifecycle.shutdown_deadline = Instant::now() + SHUTDOWN_DRAIN;
-                        self.lifecycle.exit_busy = Some(BusyGuard::new(&self.io.busy));
+                        self.lifecycle = Lifecycle::Draining {
+                            deadline: Instant::now() + SHUTDOWN_DRAIN,
+                            exit_busy: Some(BusyGuard::new(&self.io.busy)),
+                        };
                         None
                     }
                 }
@@ -1116,7 +1123,7 @@ where
                 );
             }
 
-            if !self.lifecycle.shutting_down
+            if !self.lifecycle.is_draining()
                 && self.conn.dev.is_none()
                 && self.conn.last_open.elapsed() >= RETRY_EVERY
             {
@@ -1657,7 +1664,7 @@ where
             if !did_io
                 && self.write.phase.is_idle()
                 && now >= self.read.guard
-                && !self.lifecycle.shutting_down
+                && !self.lifecycle.is_draining()
             {
                 // snap 为空、手动刷新和故障恢复都不能绕过退避期限。
                 let due = self.read.schedule.due(
@@ -1768,7 +1775,7 @@ where
             if !did_io
                 && self.write.phase.is_idle()
                 && now >= self.read.guard
-                && !self.lifecycle.shutting_down
+                && !self.lifecycle.is_draining()
                 && Instant::now() >= self.read.next_battery
             {
                 let _busy = BusyGuard::new(&self.io.busy);
@@ -4067,11 +4074,7 @@ mod tests {
                 unresolved: BTreeSet::new(),
                 max_seen: 0,
             },
-            lifecycle: Lifecycle {
-                shutting_down: false,
-                shutdown_deadline: Instant::now(),
-                exit_busy: None,
-            },
+            lifecycle: Lifecycle::Running,
         }
     }
 
@@ -4192,8 +4195,12 @@ mod tests {
     fn selector_finishes_shutdown_when_drained() {
         let mut worker = selector_worker();
         let now = Instant::now();
-        worker.lifecycle.shutting_down = true;
-        worker.lifecycle.shutdown_deadline = now + SHUTDOWN_DRAIN;
+        assert!(!worker.lifecycle.is_draining());
+        worker.lifecycle = Lifecycle::Draining {
+            deadline: now + SHUTDOWN_DRAIN,
+            exit_busy: None,
+        };
+        assert!(worker.lifecycle.is_draining());
         // 没有设备：没有必要再排空。
         assert_eq!(
             worker.next_action(now, ReadMode::Full),
