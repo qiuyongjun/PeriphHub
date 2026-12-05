@@ -904,6 +904,29 @@ impl<F> Worker<F>
 where
     F: FnMut() -> Result<Box<dyn Driver>, String>,
 {
+    /// 上报写入阶段。文案字段固定只有这两项，集中在这里避免各处拼装。
+    fn emit_write(&self, pending_confirm: bool, unconfirmed: bool) {
+        emit(
+            &self.io.tx,
+            &self.io.ctx,
+            DeviceMsg::Write {
+                pending_confirm,
+                unconfirmed,
+            },
+        );
+    }
+
+    /// 上报快照。结算序号必须在调用时按当前 `unresolved` 计算，调用点不能
+    /// 提前算好再传入，否则两处口径会分叉。
+    fn emit_snapshot(&self, snap: Snapshot) {
+        let settled = settled_through(&self.cmds.unresolved, self.cmds.max_seen);
+        emit(
+            &self.io.tx,
+            &self.io.ctx,
+            DeviceMsg::Snapshot { snap, settled },
+        );
+    }
+
     /// 只读当前状态，选出下一步动作；不产生任何副作用。
     fn next_action(&self, now: Instant, mode: ReadMode, has_snap: bool) -> NextAction {
         if self.io.abort.load(Ordering::Relaxed) {
@@ -1080,24 +1103,8 @@ where
                     &mut self.cmds.unresolved,
                     results,
                 );
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Write {
-                        pending_confirm: false,
-                        unconfirmed: false,
-                    },
-                );
-                let snapshot = target.clone();
-                let settled = settled_through(&self.cmds.unresolved, self.cmds.max_seen);
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Snapshot {
-                        snap: snapshot,
-                        settled,
-                    },
-                );
+                self.emit_write(false, false);
+                self.emit_snapshot(target.clone());
                 if recovered {
                     crate::log::line(
                         "INFO",
@@ -1132,24 +1139,8 @@ where
                 self.write.baseline_dirty = false;
                 self.read.force_read = false;
                 self.read.schedule.defer(Instant::now());
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Write {
-                        pending_confirm: false,
-                        unconfirmed: self.write.unconfirmed,
-                    },
-                );
-                let snapshot = target.clone();
-                let settled = settled_through(&self.cmds.unresolved, self.cmds.max_seen);
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Snapshot {
-                        snap: snapshot,
-                        settled,
-                    },
-                );
+                self.emit_write(false, self.write.unconfirmed);
+                self.emit_snapshot(target.clone());
                 None
             }
             Ok(ConfirmResult::Mismatch(m)) => {
@@ -1168,24 +1159,8 @@ where
                     &mut self.cmds.unresolved,
                     results,
                 );
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Write {
-                        pending_confirm: false,
-                        unconfirmed: false,
-                    },
-                );
-                let snapshot = target.clone();
-                let settled = settled_through(&self.cmds.unresolved, self.cmds.max_seen);
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Snapshot {
-                        snap: snapshot,
-                        settled,
-                    },
-                );
+                self.emit_write(false, false);
+                self.emit_snapshot(target.clone());
                 None
             }
             Err(e) => {
@@ -1213,14 +1188,7 @@ where
                     self.write.baseline_dirty = true;
                     self.read.force_read = true;
                     self.read.schedule.expedite(Instant::now());
-                    emit(
-                        &self.io.tx,
-                        &self.io.ctx,
-                        DeviceMsg::Write {
-                            pending_confirm: false,
-                            unconfirmed: true,
-                        },
-                    );
+                    self.emit_write(false, true);
                     crate::log::line("WARN", &format!("写入已提交但确认读取失败：{e}"));
                     None
                 } else {
@@ -1264,14 +1232,7 @@ where
                 // “未确认”可以收了（和 Confirmed 同一处理）。
                 if self.write.unconfirmed {
                     self.write.unconfirmed = false;
-                    emit(
-                        &self.io.tx,
-                        &self.io.ctx,
-                        DeviceMsg::Write {
-                            pending_confirm: false,
-                            unconfirmed: false,
-                        },
-                    );
+                    self.emit_write(false, false);
                 }
                 self.read.schedule.defer(Instant::now());
                 let results = batch
@@ -1290,14 +1251,7 @@ where
                 // 驱动已经回读确认，之前“未确认”的提示可以清了。
                 if self.write.unconfirmed {
                     self.write.unconfirmed = false;
-                    emit(
-                        &self.io.tx,
-                        &self.io.ctx,
-                        DeviceMsg::Write {
-                            pending_confirm: false,
-                            unconfirmed: false,
-                        },
-                    );
+                    self.emit_write(false, false);
                 }
                 self.read.schedule.defer(Instant::now());
                 let results = batch
@@ -1310,16 +1264,7 @@ where
                     &mut self.cmds.unresolved,
                     results,
                 );
-                let snapshot = target.clone();
-                let settled = settled_through(&self.cmds.unresolved, self.cmds.max_seen);
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Snapshot {
-                        snap: snapshot,
-                        settled,
-                    },
-                );
+                self.emit_snapshot(target.clone());
             }
             Ok(WriteOutcome::Committed) => {
                 // 提交之后、确认之前，基准值不能再拿来做下一次读改写。
@@ -1343,14 +1288,7 @@ where
                     &mut self.cmds.unresolved,
                     results,
                 );
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Write {
-                        pending_confirm: true,
-                        unconfirmed: self.write.unconfirmed,
-                    },
-                );
+                self.emit_write(true, self.write.unconfirmed);
             }
             Err(WriteError::Rejected(m)) => {
                 // 参数被拒绝、尚未写入：失败是明确的，立刻安排一次
@@ -1391,14 +1329,7 @@ where
                     attempts: 1,
                 };
                 self.read.force_read = true;
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Write {
-                        pending_confirm: false,
-                        unconfirmed: true,
-                    },
-                );
+                self.emit_write(false, true);
                 crate::log::line("WARN", &format!("写入结果未确认：{m}"));
             }
         }
@@ -1429,14 +1360,7 @@ where
                 // “写入结果未确认”，但不会把它伪装成写入成功。
                 if self.read.manual_refresh && self.write.unconfirmed {
                     self.write.unconfirmed = false;
-                    emit(
-                        &self.io.tx,
-                        &self.io.ctx,
-                        DeviceMsg::Write {
-                            pending_confirm: false,
-                            unconfirmed: false,
-                        },
-                    );
+                    self.emit_write(false, false);
                 }
                 self.read.manual_refresh = false;
                 let was_stale = self.read.stale;
@@ -1458,12 +1382,7 @@ where
                         DeviceMsg::Link(self.conn.link.clone()),
                     );
                 }
-                let settled = settled_through(&self.cmds.unresolved, self.cmds.max_seen);
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Snapshot { snap: s, settled },
-                );
+                self.emit_snapshot(s);
                 None
             }
             Err(e) => {
@@ -1680,14 +1599,7 @@ where
                         // 唤醒后这条标志会一直显示到下一次成功写入。
                         if self.write.unconfirmed {
                             self.write.unconfirmed = false;
-                            emit(
-                                &self.io.tx,
-                                &self.io.ctx,
-                                DeviceMsg::Write {
-                                    pending_confirm: false,
-                                    unconfirmed: false,
-                                },
-                            );
+                            self.emit_write(false, false);
                         }
                         emit(
                             &self.io.tx,
@@ -1772,14 +1684,7 @@ where
                         self.write.unconfirmed = true;
                         self.write.baseline_dirty = false;
                         self.read.force_read = true;
-                        emit(
-                            &self.io.tx,
-                            &self.io.ctx,
-                            DeviceMsg::Write {
-                                pending_confirm: false,
-                                unconfirmed: true,
-                            },
-                        );
+                        self.emit_write(false, true);
                         continue;
                     };
                     if let Some(reason) =
@@ -1903,14 +1808,7 @@ where
                     &self.io.ctx,
                     DeviceMsg::Sync(SyncState::default()),
                 );
-                emit(
-                    &self.io.tx,
-                    &self.io.ctx,
-                    DeviceMsg::Write {
-                        pending_confirm: false,
-                        unconfirmed: self.write.unconfirmed,
-                    },
-                );
+                self.emit_write(false, self.write.unconfirmed);
                 if !self.cmds.unresolved.is_empty() {
                     let items = self
                         .cmds
