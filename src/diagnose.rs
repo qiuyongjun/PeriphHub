@@ -13,13 +13,16 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::driver::{
-    profile, DeviceType, Hidpp, HidppLayout, Limits, Protocol, Rapoo, RapooLayout, Snapshot,
+    fallback, profile, trace, DeviceType, Hidpp, HidppLayout, Limits, Protocol, Rapoo, RapooLayout,
+    Snapshot,
 };
 use crate::hid::{self, ConnectionType, HidDevice};
 
 /// 报告结构版本。新增字段不要求旧消费方升级；改变已有字段语义时递增。
 /// v2：`dpi` 增加 `current`；运行态 DPI 无法匹配档位时 `active` 为 `null`。
-pub const SCHEMA_VERSION: u32 = 2;
+/// v3：`writable` 改为"能否写入"（未验证型号可读但为 `false`）；新增
+/// `fallback` 段记录厂商级只读接管，`trace` 段记录只读查询时的协议帧。
+pub const SCHEMA_VERSION: u32 = 3;
 
 #[derive(Debug, Serialize)]
 pub struct Report {
@@ -62,11 +65,43 @@ pub struct DeviceReport {
     pub collections: Vec<CollectionReport>,
     /// 命中的注册项；未登记型号为 `null`。
     pub profile: Option<ProfileReport>,
-    /// 是否有厂商配置通道。不代表写入能力已经验证。
+    /// 未登记型号被厂商级回退接管时的说明；其余情况不输出这个字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub fallback: Option<FallbackReport>,
+    /// 面板能否向这台设备写入。未验证型号能被读取，但这里恒为 `false`。
     pub writable: bool,
     /// 只读模式下的逐项读取结果；元数据模式不输出这个字段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reads: Option<Vec<ReadEntry>>,
+    /// 只读查询期间设备实际收发的协议帧；没有上报文时不输出。
+    ///
+    /// 用户报告"数值不对/读不到"时，这段是唯一能复现现场的原始证据：按
+    /// `tests/fixtures/README.md` 的顺序配对就能变成回放用例。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub trace: Option<TraceReport>,
+}
+
+/// 一次只读会话里抓到的协议帧。
+#[derive(Debug, Serialize)]
+pub struct TraceReport {
+    /// 因容量上限被丢掉的最早帧数；非 0 时前面的帧已经缺失。
+    pub dropped: usize,
+    /// 按时间顺序排列，`dir` 为 `out`（发给设备）或 `in`（设备应答）。
+    pub frames: Vec<TraceEntry>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct TraceEntry {
+    pub dir: &'static str,
+    /// 距会话开始的毫秒数；`in - out` 就是这次交换的应答时延。
+    pub at_ms: u64,
+    /// 十六进制、空格分隔；控制端点路径的合法应答已去掉报告 ID 前缀，
+    /// 被传输层丢弃的异常帧按原样保留。
+    pub data: String,
+    /// 接收帧的处理结果（`accepted` / `stale` / `late` / `short` / `busy` /
+    /// `error` / `other-device` / `malformed`）；请求帧不输出这个字段。
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub outcome: Option<&'static str>,
 }
 
 /// 单个 HID 集合的脱敏元数据；不含路径、实例或序列号。
@@ -88,6 +123,15 @@ pub struct ProfileReport {
     pub source: &'static str,
     /// `rapoo` / `hidpp`；只读设备为 `null`。
     pub protocol: Option<&'static str>,
+}
+
+/// 厂商级回退：未登记型号按通用协议只读接管时的来源说明。
+#[derive(Debug, Serialize)]
+pub struct FallbackReport {
+    /// `rapoo` / `hidpp`。
+    pub protocol: &'static str,
+    pub evidence: &'static str,
+    pub source: &'static str,
 }
 
 #[derive(Debug, Serialize)]
@@ -154,15 +198,16 @@ pub fn metadata_report() -> Result<Report, String> {
         devices: devices
             .iter()
             .enumerate()
-            .map(|(i, dev)| device_report(i as u32 + 1, dev, None))
+            .map(|(i, dev)| device_report(i as u32 + 1, dev, Observation::default()))
             .collect(),
     })
 }
 
 /// 显式只读查询：重新枚举并选中会话编号对应的设备。
 ///
-/// 未知型号保持纯元数据（不发厂商命令）。查询期间持有与 GUI 共用的
-/// 单实例互斥体：GUI 正在运行、或另一个诊断进程正在查询时拒绝执行，
+/// 已登记型号按布局读取；未登记的罗技设备若命中 HID++ 回退，只读电量与
+/// 当前 DPI；其余未知型号保持纯元数据，不发厂商命令。查询期间持有与 GUI
+/// 共用的单实例互斥体：GUI 正在运行、或另一个诊断进程正在查询时拒绝执行，
 /// 避免两个进程把请求交错到同一台设备上。
 pub fn inspect_report(session: u32) -> Result<Report, String> {
     // 整个查询期间都持锁；只在入口检查的话，查询途中启动 GUI 或再开
@@ -178,13 +223,12 @@ pub fn inspect_report(session: u32) -> Result<Report, String> {
             devices.len()
         )
     })?;
-    let reads = read_device(dev);
     Ok(Report {
         schema_version: SCHEMA_VERSION,
         app_version: env!("CARGO_PKG_VERSION"),
         os: os_info(),
         mode: "read_only",
-        devices: vec![device_report(session, dev, Some(reads))],
+        devices: vec![device_report(session, dev, read_device_traced(dev))],
     })
 }
 
@@ -248,8 +292,39 @@ fn acquire_device_access() -> Result<DeviceAccess, String> {
     }
 }
 
-fn device_report(session: u32, dev: &HidDevice, reads: Option<Vec<ReadEntry>>) -> DeviceReport {
+/// 只读会话的观察结果。元数据模式两者都为空，报告里就不输出这两段。
+#[derive(Default)]
+struct Observation {
+    reads: Option<Vec<ReadEntry>>,
+    frames: Vec<trace::Frame>,
+    dropped: usize,
+}
+
+impl Observation {
+    fn trace_report(&self) -> Option<TraceReport> {
+        if self.frames.is_empty() && self.dropped == 0 {
+            return None;
+        }
+        Some(TraceReport {
+            dropped: self.dropped,
+            frames: self
+                .frames
+                .iter()
+                .map(|f| TraceEntry {
+                    dir: f.dir,
+                    at_ms: f.at_ms,
+                    data: f.hex.clone(),
+                    outcome: f.outcome,
+                })
+                .collect(),
+        })
+    }
+}
+
+fn device_report(session: u32, dev: &HidDevice, observed: Observation) -> DeviceReport {
     let matched = profile(dev.vid, dev.pid);
+    // 先算轨迹再移动 `reads`：`trace_report` 借的是同一结构体。
+    let trace = observed.trace_report();
     DeviceReport {
         session,
         vid: format!("{:04X}", dev.vid),
@@ -279,13 +354,27 @@ fn device_report(session: u32, dev: &HidDevice, reads: Option<Vec<ReadEntry>>) -
             wired: p.wired,
             evidence: p.evidence.label(),
             source: p.source,
-            protocol: p.driver.map(|spec| match spec.protocol {
-                Protocol::Rapoo(_) => "rapoo",
-                Protocol::Hidpp(_) => "hidpp",
-            }),
+            protocol: p.driver.map(|spec| protocol_code(spec.protocol)),
         }),
-        writable: dev.driver.is_some(),
-        reads,
+        fallback: dev.driver.and_then(|spec| {
+            // 只在"有驱动但没有注册项"时输出：已登记型号有 profile 段，
+            // 两者同时出现会让报告的来源看起来有两套。
+            matched.is_none().then(|| FallbackReport {
+                protocol: protocol_code(spec.protocol),
+                evidence: dev.evidence.map(|e| e.label()).unwrap_or("imported"),
+                source: fallback(dev.vid).map(|f| f.source).unwrap_or(""),
+            })
+        }),
+        writable: dev.writable,
+        trace,
+        reads: observed.reads,
+    }
+}
+
+fn protocol_code(protocol: Protocol) -> &'static str {
+    match protocol {
+        Protocol::Rapoo(_) => "rapoo",
+        Protocol::Hidpp(_) => "hidpp",
     }
 }
 
@@ -307,9 +396,23 @@ fn connection_code(connection: ConnectionType) -> &'static str {
     }
 }
 
+/// 跑一次只读查询，并把协议层收到的帧一起带回来。
+///
+/// 轨迹在线程内收集，因此必须和读取在同一条线程：诊断是同步执行的，天然满足。
+fn read_device_traced(dev: &HidDevice) -> Observation {
+    trace::begin();
+    let reads = read_device(dev);
+    let (frames, dropped) = trace::take();
+    Observation {
+        reads: Some(reads),
+        frames,
+        dropped,
+    }
+}
+
 fn read_device(dev: &HidDevice) -> Vec<ReadEntry> {
     let Some(spec) = dev.driver else {
-        // 未知型号与只读键盘都没有厂商配置通道：零厂商请求。
+        // 没有驱动（完全未登记且无回退、或只读键盘）：零厂商请求。
         return vec![ReadEntry::skipped(
             "vendor_query",
             "没有可用的厂商配置通道，未发送厂商命令",
@@ -509,17 +612,67 @@ mod tests {
             kind: DeviceType::Receiver,
             connection: ConnectionType::Wireless24G,
             driver: crate::driver::profile(0x046D, 0xC53F).and_then(|p| p.driver),
+            evidence: Some(crate::driver::Verification::PersistVerified),
+            writable: true,
             limits: Limits::default(),
             reason: None,
         }
     }
 
+    /// `trace` 段只在真的抓到帧时输出：元数据报告（`list`）不该凭空多一段
+    /// 空数组，用户贴报告时也不用猜这段是什么意思。
+    #[test]
+    fn report_includes_trace_only_when_frames_exist() {
+        let dev = fake_device();
+        let mut observed = Observation::default();
+        observed.frames.push(trace::Frame {
+            dir: "out",
+            at_ms: 0,
+            hex: "11 FF 00 00".into(),
+            outcome: None,
+        });
+        observed.frames.push(trace::Frame {
+            dir: "in",
+            at_ms: 3,
+            hex: "11 FF 00 00".into(),
+            outcome: Some("error"),
+        });
+        let json = serde_json::to_string(&device_report(1, &dev, observed)).expect("序列化");
+        assert!(json.contains("\"trace\""), "{json}");
+        assert!(json.contains("\"dir\":\"out\""), "{json}");
+        assert!(json.contains("\"outcome\":\"error\""), "{json}");
+        assert!(json.contains("\"dropped\":0"), "{json}");
+
+        let json =
+            serde_json::to_string(&device_report(1, &dev, Observation::default())).expect("序列化");
+        assert!(!json.contains("\"trace\""), "没有帧就不该输出 trace 段");
+    }
+
     /// 报告只带会话编号和脱敏元数据：HID 路径、实例与物理身份一个都不能
     /// 出现，测试也不依赖真实机器的路径或序列号。
+    /// 未验证型号的报告必须自洽：没有注册项、标了回退来源、写入为 false。
+    /// 用户提交报告时，这三项决定了维护者能判断"读得到"和"能写"是两回事。
+    #[test]
+    fn unverified_devices_report_read_only_with_fallback_source() {
+        let mut dev = fake_device();
+        dev.pid = 0x0007; // 未登记的罗技型号
+        dev.driver = Some(crate::driver::fallback(0x046D).expect("罗技通用回退").spec);
+        dev.evidence = Some(crate::driver::Verification::Imported);
+        dev.writable = false;
+
+        let report = device_report(1, &dev, Observation::default());
+        assert!(report.profile.is_none(), "未登记型号不该有注册项");
+        assert!(!report.writable, "未验证型号不能报告为可写");
+        let fb = report.fallback.expect("必须标出回退来源");
+        assert_eq!(fb.protocol, "hidpp");
+        assert_eq!(fb.evidence, "imported");
+        assert!(!fb.source.is_empty());
+    }
+
     #[test]
     fn report_omits_device_paths_and_instance_ids() {
         let dev = fake_device();
-        let report = device_report(1, &dev, None);
+        let report = device_report(1, &dev, Observation::default());
         let json = serde_json::to_string(&report).expect("序列化设备报告");
         assert!(!json.contains("HID#"), "不能包含设备实例路径：{json}");
         assert!(!json.contains("hid#"), "不能包含 HID 接口路径：{json}");
@@ -554,14 +707,14 @@ mod tests {
     #[test]
     fn report_keeps_every_hid_collection() {
         let dev = fake_device();
-        let report = device_report(1, &dev, None);
+        let report = device_report(1, &dev, Observation::default());
         assert_eq!(report.collections.len(), 2);
         assert_eq!(report.collections[0].usage_page, "0001");
         assert_eq!(report.collections[1].usage_page, "FF00");
         assert_eq!(report.collections[1].input_report_len, 20);
     }
 
-    /// 没有厂商通道的设备（未知型号 / 只读键盘）不发任何厂商命令。
+    /// 没有驱动的设备（无回退的未知型号 / 只读键盘）不发任何厂商命令。
     #[test]
     fn devices_without_vendor_channel_send_no_queries() {
         let mut dev = fake_device();

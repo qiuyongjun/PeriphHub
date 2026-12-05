@@ -566,13 +566,26 @@ fn normalize_reply(frame: Vec<u8>, report_id: u8, report_len: usize) -> Option<V
         // 只有报告 ID 匹配才是本通道的应答；同集合其它输入报告不能剥掉
         // 首字节后当成协议应答。
         if frame[0] != report_id {
+            crate::driver::trace::push_in(&frame, "other-device");
             return None;
         }
         frame[1..].to_vec()
     } else {
         frame
     };
-    (frame.len() == report_len).then_some(frame)
+    if frame.len() != report_len {
+        // 被过滤掉的帧同样要留证据：短帧和长度异常是“设备没反应”的常见原因。
+        crate::driver::trace::push_in(
+            &frame,
+            if frame.len() < report_len {
+                "short"
+            } else {
+                "malformed"
+            },
+        );
+        return None;
+    }
+    Some(frame)
 }
 
 impl HidTransport for OverlappedHid {
@@ -875,6 +888,23 @@ mod tests {
         raw[1] = 1;
         raw[2] = 0x7D;
         assert_eq!(normalize_reply(raw, REPORT_ID, REPORT_LEN), None);
+    }
+
+    /// 被过滤的短帧和异报告 ID 帧也要进诊断轨迹，标明处理结果。
+    #[test]
+    fn rejected_frames_are_traced() {
+        crate::driver::trace::begin();
+        assert_eq!(
+            normalize_reply(vec![0u8; REPORT_LEN - 1], REPORT_ID, REPORT_LEN),
+            None
+        );
+        let mut other = vec![0u8; REPORT_LEN + 1];
+        other[0] = 0xBB;
+        assert_eq!(normalize_reply(other, REPORT_ID, REPORT_LEN), None);
+
+        let (frames, _) = crate::driver::trace::take();
+        let outcomes: Vec<_> = frames.iter().map(|f| f.outcome).collect();
+        assert_eq!(outcomes, [Some("short"), Some("other-device")]);
     }
 
     /// 控制端点返回时报告 ID 有时还在首字节、有时已被 HID 栈剥掉；

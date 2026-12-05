@@ -1,13 +1,22 @@
 use std::sync::Arc;
 
 use crate::devices::{Cmd, DeviceId, DeviceInfo, Snapshot};
-use crate::driver::{Caps, DeviceType, VT1_PRO_LIMITS};
+use crate::driver::{Caps, DeviceType, Limits};
 use crate::hid::ConnectionType;
 
 pub struct DemoDevice {
     pub info: DeviceInfo,
     pub snap: Snapshot,
     pub battery: Option<u8>,
+}
+
+/// 演示数据借用 VT1 Pro 的取值范围：演示模式只关心界面形态，这份范围与实际
+/// 型号一致就够了，不必再维护第二份常量。
+fn vt1_limits() -> Limits {
+    crate::driver::profile(0x24AE, 0x1214)
+        .and_then(|p| p.driver)
+        .expect("VT1 Pro 注册项必须带驱动")
+        .limits
 }
 
 fn info(n: u8, brand: &str, model: &str, connection: ConnectionType) -> DeviceInfo {
@@ -18,7 +27,8 @@ fn info(n: u8, brand: &str, model: &str, connection: ConnectionType) -> DeviceIn
         kind: DeviceType::Mouse,
         connection,
         has_config: true,
-        limits: VT1_PRO_LIMITS,
+        writable: true,
+        limits: vt1_limits(),
         reason: None,
     }
 }
@@ -47,8 +57,8 @@ fn snapshot(
         stage_active: active,
         dpi_current: dpi.get(active as usize).copied(),
         dpi: dpi.to_vec(),
-        dpi_min: VT1_PRO_LIMITS.dpi.0,
-        dpi_max: VT1_PRO_LIMITS.dpi.1,
+        dpi_min: vt1_limits().dpi.0,
+        dpi_max: vt1_limits().dpi.1,
         debounce_press: debounce.0,
         debounce_release: debounce.1,
         sleep_min,

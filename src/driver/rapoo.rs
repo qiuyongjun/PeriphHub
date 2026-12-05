@@ -5,7 +5,8 @@
 //! Frame format, timing and 4-byte-aligned read-modify-write are protocol-level
 //! behavior. EEPROM addresses, flag bits, stage limits, battery reply flags and
 //! capabilities are model data and live in [`RapooLayout`]; only layouts
-//! verified on real hardware belong in `PROFILES`. See `docs/protocol.md`.
+//! verified on real hardware may be referenced from `registry/devices.toml`.
+//! See `docs/protocol.md`.
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
@@ -267,6 +268,8 @@ pub struct Rapoo {
     limits: Limits,
     /// 只读诊断会话：变更路径在驱动边界一律拒绝。
     read_only: bool,
+    /// 未验证型号：能读不能写，能力位在快照里降级。
+    writable: bool,
 }
 
 impl Rapoo {
@@ -280,6 +283,24 @@ impl Rapoo {
             layout,
             limits,
             false,
+            true,
+        )
+    }
+
+    /// 未验证型号的入口：读取走普通传输（保留同步回退），但能力位降级为
+    /// 只读、写入入口直接拒绝。
+    pub fn with_policy(
+        path: &[u16],
+        layout: &'static RapooLayout,
+        limits: Limits,
+        writable: bool,
+    ) -> Result<Rapoo, String> {
+        Self::with_io(
+            BlockingHid::open(path, RID, REPORT_LEN)?,
+            layout,
+            limits,
+            false,
+            writable,
         )
     }
 
@@ -296,6 +317,7 @@ impl Rapoo {
             layout,
             limits,
             true,
+            false,
         )
     }
 
@@ -304,6 +326,7 @@ impl Rapoo {
         layout: &'static RapooLayout,
         limits: Limits,
         read_only: bool,
+        writable: bool,
     ) -> Result<Rapoo, String> {
         // 布局是按型号验证的。VID/PID 不在白名单里就拒绝打开，避免把
         // VT1 Pro 的地址写到另一款鼠标的 EEPROM 上。这只能挡住"未验证的
@@ -326,6 +349,7 @@ impl Rapoo {
             pending: Vec::new(),
             limits,
             read_only,
+            writable,
         })
     }
 
@@ -339,6 +363,10 @@ impl Rapoo {
         let attempts = if reply.retriable() { 2 } else { 1 };
         let budget = 450;
         for _ in 0..attempts {
+            // 每次真实发送都记一帧：读超时重发在报告里必须是两条请求，
+            // 否则按 at_ms 还原时延会把两次尝试合并成一次慢应答。
+            // 写入帧也记（诊断会话本身不会写，出现即异常证据）。
+            crate::driver::trace::push("out", frame);
             self.io.send(frame)?;
             let prev = self.last.get();
             // 上一次成功应答也是同地址同长度的读：此时"内容没变"是正常
@@ -366,8 +394,12 @@ impl Rapoo {
                     }
                     Err(e) => return Err(e),
                 };
-                let Ok(resp) = <[u8; 32]>::try_from(resp) else {
-                    continue;
+                let resp = match <[u8; 32]>::try_from(resp) {
+                    Ok(resp) => resp,
+                    Err(short) => {
+                        crate::driver::trace::push_in(&short, "short");
+                        continue;
+                    }
                 };
                 match resp[0] {
                     1 => {
@@ -377,7 +409,12 @@ impl Rapoo {
                         let fresh = is_fresh(read, &resp, &prev, repeated_read);
                         // 非读请求还要看应答形状：被吞的提交可能收到
                         // 上一条读/写应答，不能算成功。
-                        if fresh && reply.accepts(&resp, self.layout) {
+                        let accepted = fresh && reply.accepts(&resp, self.layout);
+                        crate::driver::trace::push_in(
+                            &resp,
+                            if accepted { "accepted" } else { "stale" },
+                        );
+                        if accepted {
                             self.last.set(resp);
                             // 写应答也会进 last，它不能作为读的基线。
                             self.last_read.set(read.then_some((addr, len)));
@@ -385,8 +422,11 @@ impl Rapoo {
                             return Ok(resp);
                         }
                     }
-                    2 => {}
-                    other => return Err(format!("设备返回状态 0x{other:02x}")),
+                    2 => crate::driver::trace::push_in(&resp, "busy"),
+                    other => {
+                        crate::driver::trace::push_in(&resp, "error");
+                        return Err(format!("设备返回状态 0x{other:02x}"));
+                    }
                 }
                 // 有些传输实现会立即回放缓冲区；留 1ms 防止保护期内的空转。
                 sleep(Duration::from_millis(1));
@@ -401,8 +441,10 @@ impl Rapoo {
     ///
     /// 协议不回显地址，没法做精确关联；这是目前能做的最大缓解。
     fn discard_late_reply(&mut self) {
-        // 等到一帧迟到应答或宽限期结束；结果本身直接丢弃，不更新 last。
-        let _ = self.io.recv(LATE_REPLY_GRACE);
+        // 等到一帧迟到应答或宽限期结束；结果本身直接丢弃，但诊断轨迹要留下。
+        if let Ok(Some(resp)) = self.io.recv(LATE_REPLY_GRACE) {
+            crate::driver::trace::push_in(&resp, "late");
+        }
     }
 
     fn read(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
@@ -532,7 +574,11 @@ impl Rapoo {
         Ok((
             Snapshot {
                 model: String::new(),
-                caps: self.layout.caps,
+                caps: if self.writable {
+                    self.layout.caps
+                } else {
+                    self.layout.caps.read_only()
+                },
                 polling_hz: hz_from_interval_ms(p[0]),
                 lod: lm[0],
                 motion: lm[1] != 0,
@@ -597,6 +643,11 @@ impl Driver for Rapoo {
     ) -> Result<WriteOutcome, WriteError> {
         if self.read_only {
             return Err(WriteError::Rejected("只读诊断会话不能写入设备".into()));
+        }
+        if !self.writable {
+            return Err(WriteError::Rejected(
+                "该型号尚未完成真机验证，当前只允许读取".into(),
+            ));
         }
         let mut blocks: BTreeMap<u32, ([u8; 4], bool)> = BTreeMap::new();
         let mut dpi_loaded = false;
@@ -1007,7 +1058,6 @@ mod tests {
 
     // ---- 合批与写入校验的假设备 -------------------------------------------
 
-    use crate::driver::VT1_PRO_LIMITS;
     use std::sync::{Arc, Mutex};
 
     struct FakeState {
@@ -1127,6 +1177,27 @@ mod tests {
         }
     }
 
+    /// 按脚本逐帧返回应答的传输：用来验证短帧、忙状态和错误帧的轨迹标注。
+    struct ScriptIo(Vec<Option<Vec<u8>>>);
+
+    impl HidTransport for ScriptIo {
+        fn send(&mut self, _report: &[u8]) -> Result<(), String> {
+            Ok(())
+        }
+
+        fn recv(&mut self, _timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+            Ok(if self.0.is_empty() {
+                None
+            } else {
+                self.0.remove(0)
+            })
+        }
+
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
     fn rapood_with_io(io: Box<dyn HidTransport>) -> Rapoo {
         Rapoo {
             io,
@@ -1136,8 +1207,12 @@ mod tests {
             bad_battery: Cell::new(None),
             guard_until: None,
             pending: Vec::new(),
-            limits: VT1_PRO_LIMITS,
+            limits: crate::driver::profile(0x24AE, 0x1214)
+                .and_then(|p| p.driver)
+                .expect("VT1 Pro 注册项")
+                .limits,
             read_only: false,
+            writable: true,
         }
     }
 
@@ -1242,6 +1317,30 @@ mod tests {
         let s = state.lock().unwrap();
         assert_eq!(s.writes, 0, "只读会话不能写寄存器");
         assert_eq!(s.commits, 0, "只读会话不能提交");
+    }
+
+    /// 未验证型号：写入在驱动边界拒绝，一个寄存器都不改。
+    #[test]
+    fn unverified_session_rejects_writes() {
+        let (io, state) = FakeIo::new();
+        let mut dev = test_rapoo(io);
+        dev.writable = false;
+        let mut snap = seven_stages();
+        let before = {
+            let s = state.lock().unwrap();
+            (s.writes, s.commits)
+        };
+
+        assert!(matches!(
+            dev.apply(Cmd::Lod(3), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        let s = state.lock().unwrap();
+        assert_eq!(
+            (s.writes, s.commits),
+            before,
+            "未验证型号不能写寄存器或提交"
+        );
     }
 
     /// 只读会话的变更路径必须在驱动边界拒绝，不能靠调用方自觉只调读取方法。
@@ -1353,5 +1452,60 @@ mod tests {
         let outcome = dev.apply(Cmd::Lod(3), &mut snap).unwrap();
         assert_eq!(outcome, WriteOutcome::Committed);
         assert_eq!(state.lock().unwrap().reads, 2, "读超时后应重发一次");
+    }
+
+    /// 重发不能只留一条请求：维护者按 `at_ms` 还原时，会把两次尝试的等待
+    /// 合成一次慢应答，误判设备响应时间。
+    #[test]
+    fn trace_keeps_every_retry_attempt() {
+        crate::driver::trace::begin();
+        let (io, state) = FakeIo::new();
+        state.lock().unwrap().drop_read_once = true;
+        let mut dev = test_rapoo(io);
+
+        dev.read_only_snapshot().expect("只读快照");
+        let (frames, dropped) = crate::driver::trace::take();
+
+        assert_eq!(dropped, 0);
+        let dirs: Vec<&str> = frames.iter().take(3).map(|f| f.dir).collect();
+        assert_eq!(dirs, ["out", "out", "in"], "超时重发应留下两条请求帧");
+    }
+
+    /// 短帧、忙状态和错误帧都要进轨迹并标注处理结果，不能只在接受时记录。
+    #[test]
+    fn trace_marks_short_busy_and_error_replies() {
+        crate::driver::trace::begin();
+        let mut busy = vec![0u8; REPORT_LEN];
+        busy[0] = 2;
+        let mut ok = vec![0u8; REPORT_LEN];
+        ok[0] = 1;
+        ok[4] = 0xAA;
+        let mut dev = rapood_with_io(Box::new(ScriptIo(vec![
+            Some(vec![1u8]),
+            Some(busy),
+            Some(ok),
+        ])));
+
+        assert_eq!(dev.read(VT1_PRO.poll_addr, 1).unwrap(), vec![0xAA]);
+        let (frames, _) = crate::driver::trace::take();
+        let outcomes: Vec<_> = frames
+            .iter()
+            .filter(|f| f.dir == "in")
+            .map(|f| f.outcome.expect("接收帧必须有处理结果"))
+            .collect();
+        assert_eq!(outcomes, ["short", "busy", "accepted"]);
+
+        // 设备返回非预期状态时同样要留证据，而不是只留超时。
+        crate::driver::trace::begin();
+        let mut error = vec![0u8; REPORT_LEN];
+        error[0] = 0x7F;
+        let mut dev = rapood_with_io(Box::new(ScriptIo(vec![Some(error)])));
+        assert!(dev.read(VT1_PRO.poll_addr, 1).is_err());
+        let (frames, _) = crate::driver::trace::take();
+        let outcome = frames
+            .iter()
+            .find(|f| f.dir == "in")
+            .and_then(|f| f.outcome);
+        assert_eq!(outcome, Some("error"));
     }
 }

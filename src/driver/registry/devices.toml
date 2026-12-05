@@ -1,0 +1,163 @@
+# PeriphHub 设备注册表
+#
+# 新增同协议型号：只改这个文件，不用写 Rust。协议布局（寄存器地址、报文格式）
+# 仍在代码里；这里只声明「哪个 VID/PID 用哪套布局、允许什么范围、证据在哪」。
+#
+# 规则（违反任何一条，程序启动时会报错并指到具体条目）：
+#   * device 的顺序就是首页「支持范围」文案的顺序，不要重排已有条目；
+#   * VID:PID 不能重复；同一型号的接收器与插线是两个 USB 身份，要各占一条；
+#   * 写了 protocol 就必须写 limits；没写 protocol 就是只读设备，必须写 reason；
+#   * 键盘必须只读（没有 protocol）—— 配置域目前只覆盖鼠标；
+#   * persist_verified 必须引用已验证的 layout（hidpp 不能用 none）：没有布局
+#     只能改运行态，无法兑现“持久化已验证”；
+#   * 是否允许写入由 evidence 决定，不单独配置：
+#       identified      只读
+#       imported        只读（协议来自上游资料，本机没验证过）
+#       persist_verified 可写（真机验证过写入与持久化）
+#
+# 字段含义与验收流程见 docs/devices.md；可用布局见 docs/protocol.md、
+# docs/logitech-g304.md。
+
+schema = 1
+
+# ---------------------------------------------------------------------------
+# 雷柏 VT1 Pro（接收器 / 有线）
+# ---------------------------------------------------------------------------
+
+[[device]]
+vid = 0x24AE
+pid = 0x1214
+brand = "Rapoo"
+model = "VT1 Pro"
+kind = "mouse"
+wired = false
+protocol = "rapoo"
+layout = "vt1-pro"
+evidence = "persist_verified"
+source = "docs/protocol.md（真机抓包与读写验证，2026-11-09）"
+
+[device.limits]
+dpi = [100, 26000]
+polling_hz = [125, 250, 500, 1000]
+debounce = [1, 32]
+sleep = [5, 120]
+lod = [1, 11]
+# 编码 1..11 对应 1.0–2.0 mm；推荐 1..3（1.0–1.2 mm）是常用的抬鼠高度。
+lod_scale = { base_tenths = 9, step_tenths = 1 }
+lod_recommended = [1, 3]
+
+# 同一个鼠标插线后的身份：PID 换成 0x4414，命令通道与帧格式和接收器一致
+# （读 0x0880/0x0884/0x08C0/DPI 表、写块 + 0xA3 提交都在有线模式实测通过）。
+# 不认这个 PID，插着线时设备会整个从列表里消失。
+[[device]]
+vid = 0x24AE
+pid = 0x4414
+brand = "Rapoo"
+model = "VT1 Pro"
+kind = "mouse"
+wired = true
+protocol = "rapoo"
+layout = "vt1-pro"
+evidence = "persist_verified"
+source = "docs/protocol.md §1.1（有线模式真机实测，2026-11-09）"
+
+[device.limits]
+dpi = [100, 26000]
+polling_hz = [125, 250, 500, 1000]
+debounce = [1, 32]
+sleep = [5, 120]
+lod = [1, 11]
+lod_scale = { base_tenths = 9, step_tenths = 1 }
+lod_recommended = [1, 3]
+
+# ---------------------------------------------------------------------------
+# 罗技 Lightspeed 接收器（G304）
+# ---------------------------------------------------------------------------
+
+[[device]]
+vid = 0x046D
+pid = 0xC53F
+brand = "Logitech"
+# 刚插上时只知道是接收器；配对后设备会报出自己的名字，图标随之换成真实形态。
+model = "Lightspeed 接收器"
+kind = "receiver"
+wired = false
+protocol = "hidpp"
+layout = "g304"
+evidence = "persist_verified"
+source = "docs/logitech-g304.md（真机实测，2026-10-31）；格式对照 libratbag driver-hidpp20.c"
+
+[device.limits]
+dpi = [200, 12000]
+polling_hz = [125, 250, 500, 1000]
+debounce = [1, 32]
+sleep = [5, 120]
+lod = [1, 11]
+
+# ---------------------------------------------------------------------------
+# 只读键盘：能识别、不配置
+# ---------------------------------------------------------------------------
+
+[[device]]
+vid = 0x3554
+pid = 0xFA09
+brand = "AULA"
+model = "F87"
+kind = "keyboard"
+wired = false
+evidence = "identified"
+# 文案写「这台设备」而不是分析某个具体型号：认不出就照实说。
+reason = "已识别到这台键盘，但它的配置协议尚未适配；灯效、按键等参数暂时无法读写，仅显示连接状态。"
+source = "docs/aula-f87.md（2.4G 接收器枚举与只读探测）"
+
+[[device]]
+vid = 0x25A7
+pid = 0xFA70
+brand = "RK"
+model = "RK98"
+kind = "keyboard"
+wired = false
+evidence = "identified"
+reason = "已识别到这台键盘，但它所在的接收器通道是单向的：读不到设备参数，也无法下发配置，仅显示连接状态。"
+source = "docs/rk98.md（2.4G 接收器枚举与只读探测）"
+
+# 键盘插线后的身份：接收器是 3554:FA09，线连走键盘自己的控制器（258A:010C）。
+# 厂商集合是 0xFF00 的 feature 报表，与接收器那套 20 字节帧不同，所以仍然只读；
+# 登记它至少能让有线状态下的键盘出现在列表里。
+[[device]]
+vid = 0x258A
+pid = 0x010C
+brand = "BY Tech"
+# 型号故意写通用名：控制器的每条接口都自报 product="Gaming Keyboard"，
+# 而 F87 和 RK98 插线后都变成它。写具体型号只能是猜。
+model = "通用有线键盘"
+kind = "keyboard"
+wired = true
+evidence = "identified"
+reason = "设备以通用控制器模式接入，未上报具体型号，也没有发现可写的配置通道；仅显示连接状态。"
+source = "examples/probe.rs 枚举与只读探测（F87 / RK98 插线后）"
+
+# ---------------------------------------------------------------------------
+# 厂商级回退：未登记型号按通用协议只读接入
+#
+# 不进「支持范围」文案，也不参与型号匹配；只有未在 device 里登记的设备才会
+# 用到。具体条件见 src/hid.rs 的 vendor_fallback：必须暴露出该协议的厂商
+# 集合，并且形态是鼠标或接收器。
+# ---------------------------------------------------------------------------
+
+[[fallback]]
+vid = 0x046D
+protocol = "hidpp"
+layout = "none"
+evidence = "imported"
+reason = "该型号尚未经过真机验证：只读取电量与当前参数，不写入设备设置。"
+source = "HID++ 2.0 特性发现（0x1000 / 0x2201）；协议对照 libratbag driver-hidpp20.c（MIT）"
+
+# 写入关闭。HID++ 未验证布局在驱动内会改用通用 DPI 范围做只读展示；
+# 这里的数值作为回退协议的初始化参数保留。
+[fallback.limits]
+dpi = [100, 30000]
+polling_hz = [125, 250, 500, 1000]
+debounce = [1, 32]
+sleep = [5, 120]
+lod = [1, 11]

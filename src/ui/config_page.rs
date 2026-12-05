@@ -43,7 +43,7 @@ pub fn view(
     let ed = state.editor;
     // 同步异常时仍允许编辑：命令由采集线程排队、合并，等基准配置读回来
     // 再执行；页面顶部的“同步异常”会说明当前显示的是上次成功的值。
-    let writable = info.has_config && !matches!(state.link, Link::Offline(_)) && snap.is_some();
+    let writable = info.writable && !matches!(state.link, Link::Offline(_)) && snap.is_some();
 
     split_row(
         ui,
@@ -64,6 +64,8 @@ pub fn view(
                     // 只读设备也要有和正文一致的口径，不能一边说“无法读写”
                     // 一边在页首承诺“更改即时写入”。
                     "该设备不开放配置，仅显示连接状态"
+                } else if !info.writable {
+                    "未验证型号：只显示设备当前值，写入已关闭"
                 } else if matches!(state.link, Link::Offline(_)) {
                     "设备已断开，暂不可修改"
                 } else if state.pending_confirm {
@@ -100,6 +102,20 @@ pub fn view(
             p.dim,
         );
         return action;
+    }
+
+    // 有驱动但不可写：设备是"读得到、改不了"，和纯只读设备的说法不同，
+    // 否则用户会以为自己的鼠标不支持电量以外的任何东西。
+    if !info.writable {
+        notice(
+            ui,
+            p,
+            "未验证型号",
+            info.reason
+                .unwrap_or("该型号尚未经过真机验证：只读取电量与当前参数，不写入设备设置。"),
+            p.warn,
+        );
+        ui.add_space(14.0);
     }
 
     if state.sync.stale {

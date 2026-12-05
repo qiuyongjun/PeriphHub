@@ -106,9 +106,13 @@ pub struct DeviceInfo {
     pub kind: DeviceType,
     pub connection: ConnectionType,
     pub has_config: bool,
+    /// 是否可以写入。`has_config` 只说明有驱动（能读配置）；未验证型号
+    /// 有驱动但不可写，配置页按这个字段禁用控件并说明原因。
+    pub writable: bool,
     /// 该型号的取值范围，配置页的步进/下拉都从这里取。
     pub limits: Limits,
-    /// Why a device without a driver can only be listed, shown in its page.
+    /// 只读原因：没有驱动时说明为什么只能列出来，有驱动但未验证时说明
+    /// 写入边界。配置页原样展示。
     pub reason: Option<&'static str>,
 }
 
@@ -2121,6 +2125,7 @@ impl DeviceManager {
                     kind: dev.kind,
                     connection: dev.connection,
                     has_config: has_worker,
+                    writable: dev.writable,
                     limits: dev.limits,
                     reason: dev.reason,
                 },
@@ -2281,11 +2286,15 @@ impl DeviceManager {
                 Cmd::Activate(i) => {
                     if i < s.stage_count {
                         s.stage_active = i;
+                        s.dpi_current = s.dpi.get(i as usize).copied();
                     }
                 }
                 Cmd::Dpi(stage, v) => {
                     if let Some(d) = s.dpi.get_mut(stage as usize) {
                         *d = v;
+                        if stage == s.stage_active {
+                            s.dpi_current = Some(v);
+                        }
                     }
                 }
                 Cmd::Refresh => {}
@@ -2663,6 +2672,8 @@ mod tests {
             connection,
             // 只读设备：reconcile 不会给它起采集线程，测试里没有副作用。
             driver: None,
+            evidence: None,
+            writable: false,
             limits: Limits::default(),
             reason: None,
         }
@@ -2677,6 +2688,7 @@ mod tests {
                 kind: DeviceType::Keyboard,
                 connection,
                 has_config: false,
+                writable: false,
                 limits: Limits::default(),
                 reason: None,
             },
@@ -2818,6 +2830,48 @@ mod tests {
         assert_eq!(
             manager.entries[0].info.connection,
             ConnectionType::Wireless24G
+        );
+    }
+
+    /// 切档和改当前档时，本地的运行态值必须立刻跟上：`current_dpi()`
+    /// 优先读 `dpi_current`，只改 `dpi`/`stage_active` 会让摘要继续显示旧值。
+    #[test]
+    fn optimistic_dpi_updates_the_live_value() {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        entry.info.has_config = true;
+        entry.state.snap = Some(Arc::new(Snapshot {
+            dpi: vec![400, 800, 1600],
+            stage_count: 3,
+            stage_active: 0,
+            dpi_current: Some(400),
+            ..Snapshot::default()
+        }));
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        entry.tx = Some(cmd_tx);
+        manager.entries.push(entry);
+        let id = DeviceId(Arc::from("c:abc"));
+
+        manager.send(&id, Cmd::Activate(2));
+        assert_eq!(
+            manager.entries[0]
+                .state
+                .snap
+                .as_ref()
+                .unwrap()
+                .current_dpi(),
+            Some(1600)
+        );
+
+        manager.send(&id, Cmd::Dpi(2, 1800));
+        assert_eq!(
+            manager.entries[0]
+                .state
+                .snap
+                .as_ref()
+                .unwrap()
+                .current_dpi(),
+            Some(1800)
         );
     }
 

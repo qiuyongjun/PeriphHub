@@ -40,6 +40,9 @@ pub struct HomeAction {
 /// 扫描完成/失败后短时间展示结果反馈；与浮窗共用同一节奏。
 const SCAN_NOTICE_SECS: u64 = 2;
 
+/// 未验证型号的标记文案：卡片和配置页用同一个词，避免同一种状态两种说法。
+const UNVERIFIED_BADGE: &str = "未验证";
+
 /// 工作台概览与自适应设备网格，保留现有状态排序和页面入口。
 pub fn view(ui: &mut Ui, p: &Palette, manager: &DeviceManager) -> HomeAction {
     ui.spacing_mut().item_spacing.y = 0.0;
@@ -331,6 +334,22 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
                 // The link chip is laid out after this block, so its width has
                 // to be reserved up front: otherwise a long product name eats
                 // the row and the chip slides out of the card.
+                // 未验证型号多一枚"未验证"标记；宽度一并预留，否则它会
+                // 被连接方式 chip 挤出卡片。
+                let unverified = entry.info.has_config && !entry.info.writable;
+                let badge_w = if unverified {
+                    ui.painter()
+                        .layout_no_wrap(
+                            UNVERIFIED_BADGE.to_owned(),
+                            egui::FontId::proportional(text::MICRO),
+                            p.warn,
+                        )
+                        .size()
+                        .x
+                        + 8.0
+                } else {
+                    0.0
+                };
                 let chip_w = ui
                     .painter()
                     .layout_no_wrap(
@@ -340,7 +359,8 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
                     )
                     .size()
                     .x
-                    + 18.0;
+                    + 18.0
+                    + badge_w;
                 let title_w = (ui.available_width() - chip_w - 10.0).max(60.0);
                 ui.allocate_ui_with_layout(
                     // Height must match the tile: with 0 egui centers an empty
@@ -380,6 +400,14 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let chip_color = if offline { p.dim } else { tint };
                     connection_chip_colored(ui, p, entry.info.connection, chip_color);
+                    if unverified {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(UNVERIFIED_BADGE)
+                                .size(text::MICRO)
+                                .color(p.warn),
+                        );
+                    }
                 });
             });
             ui.add_space(11.0);
@@ -421,6 +449,8 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
                 |ui| {
                     let label = if !entry.info.has_config {
                         "查看详情"
+                    } else if !entry.info.writable {
+                        "查看参数"
                     } else if offline {
                         "查看离线原因"
                     } else if connecting {
@@ -673,7 +703,7 @@ fn sync_text(
 fn supported_summary() -> String {
     let names = |writable: bool| -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for d in driver::PROFILES
+        for d in driver::profiles()
             .iter()
             .filter(|d| d.driver.is_some() == writable)
         {
@@ -690,7 +720,9 @@ fn supported_summary() -> String {
     if !read_only.is_empty() {
         text.push_str(&format!("，{} 仅识别", read_only.join("、")));
     }
-    text.push_str("；其余外部 HID 设备仅显示身份与连接状态");
+    // 未登记型号也可能被通用通道只读接管（罗技 HID++），所以不能说"只显示
+    // 身份"；这里只承诺"不会写入"，能力细节留给各自的设备卡片。
+    text.push_str("；其余外部 HID 设备只读，不会写入设置");
     text
 }
 
@@ -712,8 +744,8 @@ mod tests {
     fn summary_lists_every_supported_device_once() {
         let text = supported_summary();
         assert!(text.starts_with("可配置 "));
-        assert!(text.ends_with("；其余外部 HID 设备仅显示身份与连接状态"));
-        for d in driver::PROFILES {
+        assert!(text.ends_with("；其余外部 HID 设备只读，不会写入设置"));
+        for d in driver::profiles() {
             assert!(text.contains(&display_name(d)), "缺少 {}", d.model);
         }
         // "RK98" 里已含品牌缩写，不能再叠出 "RK RK98"。

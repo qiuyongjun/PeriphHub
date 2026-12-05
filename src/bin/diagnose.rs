@@ -166,6 +166,8 @@ fn human_list(report: &Report) -> String {
     for dev in &report.devices {
         let access = if dev.writable {
             "可配置"
+        } else if dev.fallback.is_some() {
+            "只读/未验证"
         } else {
             "只读/未适配"
         };
@@ -207,6 +209,20 @@ fn human_inspect(report: &Report) -> String {
             "  注册项：{} {} · 证据 {}\n",
             profile.brand, profile.model, profile.evidence
         ));
+    }
+    if let Some(fallback) = &dev.fallback {
+        out.push_str(&format!(
+            "  回退通道：{} · 证据 {}\n",
+            fallback.protocol, fallback.evidence
+        ));
+    }
+    if let Some(trace) = &dev.trace {
+        let dropped = if trace.dropped > 0 {
+            format!("（容量上限，已丢弃最早的 {} 帧）", trace.dropped)
+        } else {
+            String::new()
+        };
+        out.push_str(&format!("  原始报文：{} 帧{dropped}\n", trace.frames.len()));
     }
     for read in dev.reads.as_deref().unwrap_or_default() {
         let detail = match (&read.value, &read.error) {

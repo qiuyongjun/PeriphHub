@@ -1134,7 +1134,9 @@ impl Panel {
                                 },
                                 false,
                             )
-                            .on_hover_text("只读：只枚举设备身份，不发送厂商命令")
+                            .on_hover_text(
+                                "只读：只枚举设备身份，不发送厂商命令。\n需要逐帧原始报文时，退出程序后运行 PeriphHubDiagnose inspect。",
+                            )
                             .clicked()
                             {
                                 self.start_diag_export(ctx);

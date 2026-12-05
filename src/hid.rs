@@ -24,7 +24,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
 };
 
-use crate::driver::{self, DeviceType, DriverSpec, Limits};
+use crate::driver::{self, DeviceType, DriverSpec, Limits, Verification};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ConnectionType {
@@ -85,16 +85,24 @@ pub struct HidDevice {
     /// 设备形态，界面用来选图标。
     pub kind: DeviceType,
     pub connection: ConnectionType,
-    /// Protocol driver this receiver speaks, `None` when it has no writable
-    /// vendor channel (the device is then listed read-only).
+    /// 该设备使用的协议驱动。`None` 表示没有可用的厂商通道（只能列身份）；
+    /// `Some` 只说明能读，能否写入看 [`Self::writable`]。
     pub driver: Option<DriverSpec>,
+    /// 该设备的验证等级；`None` 表示完全未登记（连通用回退都不适用）。
+    /// 配置页据此标注"未验证，仅读取"。
+    pub evidence: Option<Verification>,
+    /// 面板是否可以写这台设备。有驱动不等于能写：未验证型号走通用通道，
+    /// 读得到电量，但一个字段也不写。
+    pub writable: bool,
     /// 该型号允许的取值范围；只读设备使用默认值，仅用于未用到的 UI 路径。
     pub limits: Limits,
+    /// 只读原因：没有驱动时说明为什么只能看，有驱动但未验证时说明只读边界。
     pub reason: Option<&'static str>,
 }
 
 impl HidDevice {
-    /// Whether the panel can read and write this device at all.
+    /// 是否存在协议驱动（可能只读）。是否可写看 [`Self::writable`]；
+    /// 界面用这个值决定是否启动采集线程、进入设置页。
     pub fn has_config(&self) -> bool {
         self.driver.is_some()
     }
@@ -171,7 +179,7 @@ const HID_USAGE_MOUSE: u16 = 0x02;
 const HID_USAGE_KEYBOARD: u16 = 0x06;
 
 /// 未登记型号的形态推断：产品串优先，其次看 HID 用途页。只影响图标和
-/// 文案，不会因此启用任何驱动；已知型号仍以 `PROFILES` 的声明为准。
+/// 文案，不会因此启用任何驱动；已知型号仍以注册表（`devices.toml`）为准。
 fn infer_kind(product: &str, usages: &[(u16, u16)]) -> DeviceType {
     if is_receiver_product(product) {
         return DeviceType::Receiver;
@@ -201,6 +209,9 @@ const UNSUPPORTED_REASON: &str =
 /// 已知型号但没找到可用厂商集合时的原因。
 const NO_CHANNEL_REASON: &str =
     "已识别到设备，但没有找到可用的厂商配置接口；仅显示身份与连接状态。";
+
+/// 有驱动但不允许写入时的兜底原因（未验证型号）。
+const UNVERIFIED_REASON: &str = "该型号尚未完成真机验证：只显示读取到的参数，不写入设备设置。";
 
 /// Windows 的虚拟/内置 HID 树（ROOT/VHF/ACPI/SWD）不是外设；列出来只会给
 /// 工作台添噪音。只过滤这几类系统总线，真实 USB/蓝牙设备仍保留。
@@ -593,6 +604,30 @@ fn fold_composite(devices: &mut Vec<HidDevice>) {
     });
 }
 
+/// 未登记型号的通用回退：只有同时满足三条才接入，避免把同厂商的键盘、
+/// 摄像头也拉进鼠标配置域。
+///
+/// 1. 该厂商有回退条目；
+/// 2. 设备真的暴露出该协议的厂商集合（HID++ 是 `0xFF00/0x0002`）；
+/// 3. 形态是鼠标或接收器——回退只承诺"读电量与当前参数"，而这套模型
+///    只描述鼠标。
+fn vendor_fallback(
+    vid: u16,
+    usages: &[(u16, u16)],
+    product: &str,
+) -> Option<&'static driver::VendorFallback> {
+    let entry = driver::fallback(vid)?;
+    let (page, usage) = entry.spec.protocol.channel();
+    if !usages.contains(&(page, usage)) {
+        return None;
+    }
+    let mouse = usages.contains(&(HID_USAGE_PAGE_GENERIC_DESKTOP, HID_USAGE_MOUSE));
+    if !mouse && !is_receiver_product(product) {
+        return None;
+    }
+    Some(entry)
+}
+
 fn enumerate_once() -> Result<Vec<HidDevice>, String> {
     use std::collections::BTreeMap;
 
@@ -610,10 +645,20 @@ fn enumerate_once() -> Result<Vec<HidDevice>, String> {
         }
         let vid = group[0].vid;
         let pid = group[0].pid;
+        let usages: Vec<(u16, u16)> = group.iter().map(|i| (i.usage_page, i.usage)).collect();
         // A receiver speaks one protocol; find the collection that protocol
         // lives on rather than assuming the layout.
         let profile = driver::profile(vid, pid);
-        let spec = profile.and_then(|p| p.driver);
+        // 未登记型号才走回退：已登记条目（哪怕只读）仍以表为准，不让通用
+        // 通道覆盖型号声明。
+        let fallback = if profile.is_none() {
+            vendor_fallback(vid, &usages, &group[0].product)
+        } else {
+            None
+        };
+        let spec = profile
+            .and_then(|p| p.driver)
+            .or_else(|| fallback.map(|f| f.spec));
         let channel = spec.and_then(|s| {
             let (page, usage) = s.protocol.channel();
             group
@@ -626,14 +671,13 @@ fn enumerate_once() -> Result<Vec<HidDevice>, String> {
         let (brand, model) = identity(vid, pid, &info.product, &info.manufacturer);
         // 已知型号的形态取表里的声明；未登记型号按产品串/用途页推断，
         // 只影响图标，不会因此启用驱动。
-        let usages: Vec<(u16, u16)> = group.iter().map(|i| (i.usage_page, i.usage)).collect();
         // 识别范围只保留键鼠：耳机、手柄、摄像头等也会以 HID 枚举出来，
         // 但它们不在这个应用的能力范围内。已登记型号（含接收器）不受此限。
         let keyboard_or_mouse = usages.iter().any(|(page, usage)| {
             *page == HID_USAGE_PAGE_GENERIC_DESKTOP
                 && (*usage == HID_USAGE_MOUSE || *usage == HID_USAGE_KEYBOARD)
         });
-        if profile.is_none() && !keyboard_or_mouse {
+        if profile.is_none() && fallback.is_none() && !keyboard_or_mouse {
             continue;
         }
         let kind = profile
@@ -650,8 +694,17 @@ fn enumerate_once() -> Result<Vec<HidDevice>, String> {
             .collect();
         normalize_collections(&mut collections);
         let has_config = channel.is_some();
+        let writable = spec.is_some_and(|s| s.writable);
+        let evidence = profile
+            .map(|p| p.evidence)
+            .or_else(|| fallback.map(|f| f.evidence));
         let reason = if has_config {
-            None
+            // 有驱动但不可写（未验证型号）：把边界说清楚，配置页据此提示。
+            if writable {
+                None
+            } else {
+                Some(fallback.map_or(UNVERIFIED_REASON, |f| f.reason))
+            }
         } else if let Some(p) = profile {
             p.reason.or(Some(NO_CHANNEL_REASON))
         } else {
@@ -674,6 +727,8 @@ fn enumerate_once() -> Result<Vec<HidDevice>, String> {
             kind,
             connection,
             driver: channel.map(|(s, _)| s),
+            evidence,
+            writable,
             limits: spec.map(|s| s.limits).unwrap_or_default(),
             reason,
         });
@@ -1016,6 +1071,30 @@ mod tests {
         assert_eq!(driver::Kind::Hidpp.channel(), (0xFF00, 0x0002));
     }
 
+    /// 通用回退只接管鼠标和接收器：键盘即使有 HID++ 通道也不进鼠标配置域，
+    /// 否则会给用户一个能改 DPI 的键盘页面。
+    #[test]
+    fn vendor_fallback_only_takes_mice_and_receivers() {
+        let hidpp = (0xFF00u16, 0x0002u16);
+        assert!(vendor_fallback(0x046D, &[(0x01, 0x02), hidpp], "Gaming Mouse").is_some());
+        assert!(
+            vendor_fallback(0x046D, &[hidpp], "USB Receiver").is_some(),
+            "接收器可能只有厂商集合，产品串自报 receiver 就够了"
+        );
+        assert!(
+            vendor_fallback(0x046D, &[(0x01, 0x06), hidpp], "Keyboard").is_none(),
+            "键盘不能落进鼠标配置域"
+        );
+        assert!(
+            vendor_fallback(0x046D, &[(0x01, 0x02)], "Mouse").is_none(),
+            "没有 HID++ 厂商集合就不能接管"
+        );
+        assert!(
+            vendor_fallback(0x3554, &[(0x01, 0x02), hidpp], "Mouse").is_none(),
+            "没有回退条目的厂商不接管"
+        );
+    }
+
     /// ContainerID 是 REG_SZ GUID；解析后要稳定、大小写归一，空值不产生键。
     #[test]
     fn parses_container_id_from_reg_sz_guid() {
@@ -1102,6 +1181,8 @@ mod tests {
             kind: DeviceType::Mouse,
             connection: ConnectionType::Wireless24G,
             driver,
+            evidence: Some(Verification::PersistVerified),
+            writable: true,
             limits: Limits::default(),
             reason: None,
         }

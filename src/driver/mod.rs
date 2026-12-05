@@ -16,13 +16,16 @@ pub mod rapoo;
 mod registry;
 #[cfg(test)]
 pub(crate) mod replay;
+pub(crate) mod trace;
 mod transport;
 
 use std::time::Instant;
 
 pub use hidpp::{Hidpp, HidppLayout};
 pub use rapoo::{Rapoo, RapooLayout};
-pub use registry::{profile, DeviceProfile, PROFILES, VT1_PRO_LIMITS};
+pub use registry::{
+    fallback, fallbacks, profile, profiles, DeviceProfile, VendorFallback, Verification,
+};
 
 /// 写入在协议层的阶段结果。调用方据此决定是否还要做只读确认。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -192,6 +195,33 @@ impl Caps {
         }
     }
 
+    /// 把整组能力降级成只读：读取位保持原样，写入位全部清掉。
+    ///
+    /// 未验证型号（`Verification::Imported`）走这条路：协议能读出什么就显示
+    /// 什么，但一个字段也不许写。界面按 `Caps` 隐藏控件，驱动再用同一份结果
+    /// 挡写入，两边不会各说一套。
+    pub const fn read_only(self) -> Caps {
+        const fn ro(a: Access) -> Access {
+            Access {
+                read: a.read,
+                write: false,
+            }
+        }
+        Caps {
+            dpi: ro(self.dpi),
+            dpi_stages: ro(self.dpi_stages),
+            polling: ro(self.polling),
+            lod: ro(self.lod),
+            motion_sync: ro(self.motion_sync),
+            line_corr: ro(self.line_corr),
+            wave_corr: ro(self.wave_corr),
+            debounce_press: ro(self.debounce_press),
+            debounce_release: ro(self.debounce_release),
+            sleep: ro(self.sleep),
+            battery: ro(self.battery),
+        }
+    }
+
     /// 是否有任何一项传感器/按键设置可写：配置页据此决定是否渲染
     /// "传感器与按键"卡片。
     pub const fn has_sensor_settings(self) -> bool {
@@ -286,8 +316,11 @@ impl Cmd {
 
 /// 打开一个协议适配器。`spec` 里同时带着该型号的协议、布局和取值范围，
 /// 驱动不再把型号差异写死在代码里。
+///
+/// `writable` 为假时打开的是"能读不能写"的会话：走正常传输（不像诊断会话
+/// 那样强制 strict），但能力位与写入入口都被封成只读。未验证型号用它。
 pub fn open(spec: DriverSpec, path: &[u16]) -> Result<Box<dyn Driver>, String> {
-    spec.protocol.open(path, spec.limits)
+    spec.protocol.open(path, spec.limits, spec.writable)
 }
 
 pub trait Driver: Send {
@@ -400,10 +433,19 @@ impl Protocol {
         self.kind().channel()
     }
 
-    pub fn open(self, path: &[u16], limits: Limits) -> Result<Box<dyn Driver>, String> {
+    pub fn open(
+        self,
+        path: &[u16],
+        limits: Limits,
+        writable: bool,
+    ) -> Result<Box<dyn Driver>, String> {
         match self {
-            Protocol::Rapoo(layout) => Ok(Box::new(Rapoo::open(path, layout, limits)?)),
-            Protocol::Hidpp(layout) => Ok(Box::new(Hidpp::open(path, layout, limits)?)),
+            Protocol::Rapoo(layout) => Ok(Box::new(Rapoo::with_policy(
+                path, layout, limits, writable,
+            )?)),
+            Protocol::Hidpp(layout) => Ok(Box::new(Hidpp::with_policy(
+                path, layout, limits, writable,
+            )?)),
         }
     }
 }
@@ -417,6 +459,12 @@ impl Protocol {
 pub struct DriverSpec {
     pub protocol: Protocol,
     pub limits: Limits,
+    /// 该条目是否达到"可以写入设备"的验证等级。
+    ///
+    /// 只有真机验证过写入与持久化的型号才为 `true`。`false` 时驱动会走
+    /// [`Caps::read_only`] 的能力位，并在写入入口直接拒绝——未验证型号只
+    /// 展示读到的值，不碰用户设备上的设置。
+    pub writable: bool,
 }
 
 /// 原始 LOD 编码 → 物理毫米的显示换算。
@@ -562,7 +610,11 @@ mod tests {
     /// UI 只格式化，不再自己写 0.9 + code / 10。
     #[test]
     fn lod_scale_maps_the_model_codes() {
-        let scale = VT1_PRO_LIMITS.lod_scale;
+        let scale = profile(0x24AE, 0x1214)
+            .and_then(|p| p.driver)
+            .expect("VT1 Pro 注册项")
+            .limits
+            .lod_scale;
         assert_eq!(scale.tenths(0), 9);
         assert_eq!(scale.tenths(1), 10);
         assert_eq!(scale.tenths(11), 20);
