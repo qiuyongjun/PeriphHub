@@ -695,10 +695,85 @@ fn resolve(
     emit(tx, ctx, DeviceMsg::Results(results));
 }
 
+/// 采集线程与界面之间的通道、设备读写计数和替换标志。
+struct WorkerIo {
+    rx: Receiver<QueuedCmd>,
+    tx: Sender<DeviceMsg>,
+    ctx: egui::Context,
+    read_mode: Arc<AtomicU8>,
+    busy: Arc<AtomicUsize>,
+    abort: Arc<AtomicBool>,
+}
+
+/// 当前链路与最近一次打开设备的结果。
+struct ConnectionState {
+    dev: Option<Box<dyn Driver>>,
+    snap: Option<Snapshot>,
+    link: Link,
+    last_open: Instant,
+    last_open_error: Option<String>,
+}
+
+/// 全量读、电量轮询与通信保护期的调度状态。
+struct ReadState {
+    schedule: SyncSchedule,
+    next_battery: Instant,
+    guard: Instant,
+    last_battery_error: Option<String>,
+    sync_error: Option<String>,
+    stale: bool,
+    force_read: bool,
+    manual_refresh: bool,
+}
+
+/// 待写命令、写后确认与读改写基准。
+struct WritePipeline {
+    pending: Vec<QueuedCmd>,
+    /// 队列里最早那条命令进队的时刻。写入被挡住（配置过期/基准不可信/还没
+    /// 快照）时用它判断该不该放弃等待，见 `WRITE_STALL`。
+    pending_since: Option<Instant>,
+    awaiting: Vec<QueuedCmd>,
+    confirm_at: Option<Instant>,
+    confirm_started: Instant,
+    confirm_retries: u8,
+    correction: bool,
+    /// 读改写基准是否可信。写后未确认、确认读取又失败时必须先重新读回
+    /// 实际配置，之后才允许执行后续写入。
+    baseline_dirty: bool,
+    /// 写入结果是否尚未确认（界面据此显示“写入未确认”）。
+    unconfirmed: bool,
+}
+
+/// 已发出但还没拿到最终结果的命令序号。
+struct CommandTracker {
+    unresolved: BTreeSet<u64>,
+    max_seen: u64,
+}
+
+/// 通道关闭后的退出排空状态。
+struct Lifecycle {
+    shutting_down: bool,
+    shutdown_deadline: Instant,
+    /// 排空期间一直举着 busy，shutdown 才会按“正在写”给足宽限期。
+    exit_busy: Option<BusyGuard>,
+}
+
+/// 一台设备的采集线程。字段按职责分组，为后续把隐式状态收敛成显式状态机
+/// 做准备；当前行为与分组前完全一致。
+struct Worker<F> {
+    open: F,
+    io: WorkerIo,
+    conn: ConnectionState,
+    read: ReadState,
+    write: WritePipeline,
+    cmds: CommandTracker,
+    lifecycle: Lifecycle,
+}
+
 /// 采集线程主体。驱动由 `open` 提供，测试可以注入假实现验证超时、写入失败
 /// 和退出落盘，不必接真机。
 fn run_worker<F>(
-    mut open: F,
+    open: F,
     rx: Receiver<QueuedCmd>,
     tx: Sender<DeviceMsg>,
     ctx: egui::Context,
@@ -708,797 +783,972 @@ fn run_worker<F>(
 ) where
     F: FnMut() -> Result<Box<dyn Driver>, String>,
 {
-    let mut dev: Option<Box<dyn Driver>> = None;
-    let mut snap: Option<Snapshot> = None;
-    let mut link = Link::Connecting;
-    let mut last_open = ago(RETRY_EVERY);
-    let mut last_open_error: Option<String> = None;
-    let mut last_batt_error: Option<String> = None;
-    let mut sync_error: Option<String> = None;
-    let mut stale = false;
-    let mut force_read = false;
-    let mut manual_refresh = false;
+    let mut worker = Worker {
+        open,
+        io: WorkerIo {
+            rx,
+            tx,
+            ctx,
+            read_mode,
+            busy,
+            abort,
+        },
+        conn: ConnectionState {
+            dev: None,
+            snap: None,
+            link: Link::Connecting,
+            last_open: ago(RETRY_EVERY),
+            last_open_error: None,
+        },
+        read: ReadState {
+            schedule: SyncSchedule::new(Instant::now()),
+            next_battery: Instant::now(),
+            guard: Instant::now(),
+            last_battery_error: None,
+            sync_error: None,
+            stale: false,
+            force_read: false,
+            manual_refresh: false,
+        },
+        write: WritePipeline {
+            pending: Vec::new(),
+            pending_since: None,
+            awaiting: Vec::new(),
+            confirm_at: None,
+            confirm_started: Instant::now(),
+            confirm_retries: 0,
+            correction: false,
+            baseline_dirty: false,
+            unconfirmed: false,
+        },
+        cmds: CommandTracker {
+            unresolved: BTreeSet::new(),
+            max_seen: 0,
+        },
+        lifecycle: Lifecycle {
+            shutting_down: false,
+            shutdown_deadline: Instant::now(),
+            exit_busy: None,
+        },
+    };
+    worker.run();
+}
 
-    let mut schedule = SyncSchedule::new(Instant::now());
-    let mut next_batt = Instant::now();
-    let mut guard = Instant::now();
-
-    let mut pending: Vec<QueuedCmd> = Vec::new();
-    // 队列里最早那条命令进队的时刻。写入被挡住（配置过期/基准不可信/还没
-    // 快照）时用它判断该不该放弃等待，见 `WRITE_STALL`。
-    let mut pending_since: Option<Instant> = None;
-    let mut awaiting: Vec<QueuedCmd> = Vec::new();
-    let mut confirm_at: Option<Instant> = None;
-    let mut confirm_started = Instant::now();
-    let mut confirm_retries: u8 = 0;
-    let mut correction = false;
-    // 读改写基准是否可信。写后未确认、确认读取又失败时必须先重新读回
-    // 实际配置，之后才允许执行后续写入。
-    let mut baseline_dirty = false;
-    let mut write_unconfirmed = false;
-
-    let mut unresolved: BTreeSet<u64> = BTreeSet::new();
-    let mut max_seen: u64 = 0;
-
-    let mut shutting_down = false;
-    let mut shutdown_deadline = Instant::now();
-    // 排空期间一直举着 busy，shutdown 才会按“正在写”给足宽限期。
-    let mut _exit_busy: Option<BusyGuard> = None;
-
-    loop {
-        // 条目已被替换：不再排空写入，尽快让出设备。正常退出不会走这条，
-        // 它会带预算排空待写命令。
-        if abort.load(Ordering::Relaxed) {
-            break;
-        }
-        let mode = ReadMode::from_u8(read_mode.load(Ordering::Relaxed));
-        let now = Instant::now();
-
-        let first = if shutting_down {
-            // 通道已关，不会有新命令：pending 里可能还有被通信保护期挡住的
-            // 修改，直接退出会静默丢掉。这里继续遵守保护期写完并确认，再
-            // flush；预算耗尽或基准不可信时结算成“未写入”，不无限拖住退出。
-            let blocked = snap.is_none() || stale || baseline_dirty;
-            let done = pending.is_empty() && confirm_at.is_none();
-            if dev.is_none()
-                || done
-                || now >= shutdown_deadline
-                || (blocked && confirm_at.is_none())
-            {
-                let reason = if stale {
-                    "设备配置同步异常，命令未写入"
-                } else if snap.is_none() {
-                    "还没读到设备配置，命令未写入"
-                } else {
-                    "上一批写入尚未结算，命令未写入"
-                };
-                let batch = std::mem::take(&mut pending);
-                if !batch.is_empty() {
-                    crate::log::line(
-                        "WARN",
-                        &format!("退出前放弃写入：{reason}（{} 条命令）", batch.len()),
-                    );
-                }
-                let results = batch
-                    .iter()
-                    .map(|q| (q.seq, CmdOutcome::Unavailable(reason.to_string())))
-                    .collect();
-                resolve(&tx, &ctx, &mut unresolved, results);
-                let batch = std::mem::take(&mut awaiting);
-                let results = batch
-                    .iter()
-                    .map(|q| {
-                        (
-                            q.seq,
-                            CmdOutcome::Unconfirmed("退出前未能确认写入结果".into()),
-                        )
-                    })
-                    .collect();
-                resolve(&tx, &ctx, &mut unresolved, results);
-                if let Some(d) = dev.as_mut() {
-                    if let Err(e) = d.flush() {
-                        crate::log::line("WARN", &format!("退出前保存设备配置失败：{e}"));
-                    }
-                }
+impl<F> Worker<F>
+where
+    F: FnMut() -> Result<Box<dyn Driver>, String>,
+{
+    fn run(&mut self) {
+        loop {
+            // 条目已被替换：不再排空写入，尽快让出设备。正常退出不会走这条，
+            // 它会带预算排空待写命令。
+            if self.io.abort.load(Ordering::Relaxed) {
                 break;
             }
-            let mut wait = shutdown_deadline - now;
-            if let Some(at) = confirm_at {
-                wait = wait.min(at.saturating_duration_since(now));
-            }
-            wait = wait.min(guard.saturating_duration_since(now));
-            std::thread::sleep(wait.max(Duration::from_millis(1)));
-            None
-        } else {
-            // recv_timeout 跟着最近的任务期限缩短；浮窗的 900ms 空闲等待不能
-            // 拖慢写后确认。
-            let mut wait = Duration::from_millis(mode.wait_ms());
-            let mut ready = false;
-            if dev.is_none() {
-                let at = last_open + RETRY_EVERY;
-                if now >= at {
-                    ready = true;
-                } else {
-                    wait = wait.min(at - now);
-                }
-            } else {
-                let guard_ok = now >= guard;
-                if let Some(at) = confirm_at {
-                    if at <= now && guard_ok {
-                        ready = true;
-                    } else if at > now {
-                        wait = wait.min(at - now);
+            let mode = ReadMode::from_u8(self.io.read_mode.load(Ordering::Relaxed));
+            let now = Instant::now();
+
+            let first = if self.lifecycle.shutting_down {
+                // 通道已关，不会有新命令：pending 里可能还有被通信保护期挡住的
+                // 修改，直接退出会静默丢掉。这里继续遵守保护期写完并确认，再
+                // flush；预算耗尽或基准不可信时结算成“未写入”，不无限拖住退出。
+                let blocked =
+                    self.conn.snap.is_none() || self.read.stale || self.write.baseline_dirty;
+                let done = self.write.pending.is_empty() && self.write.confirm_at.is_none();
+                if self.conn.dev.is_none()
+                    || done
+                    || now >= self.lifecycle.shutdown_deadline
+                    || (blocked && self.write.confirm_at.is_none())
+                {
+                    let reason = if self.read.stale {
+                        "设备配置同步异常，命令未写入"
+                    } else if self.conn.snap.is_none() {
+                        "还没读到设备配置，命令未写入"
                     } else {
-                        wait = wait.min(guard - now);
-                    }
-                } else {
-                    if !pending.is_empty()
-                        && snap.is_some()
-                        && !stale
-                        && !baseline_dirty
-                        && guard_ok
-                    {
-                        ready = true;
-                    }
-                    // 配置过期后仍要继续尝试恢复，哪怕浮窗模式没有周期全量读。
-                    if schedule.due(now, mode, force_read || stale, snap.is_none()) {
-                        if guard_ok {
-                            ready = true;
-                        } else {
-                            wait = wait.min(guard - now);
-                        }
-                    } else if let Some(at) = schedule.next_due(mode) {
-                        wait = wait.min(at.saturating_duration_since(now));
-                    }
-                }
-                // 确认/写入期间不再插入电量查询，否则会变成 1ms 空转。
-                if confirm_at.is_none() {
-                    if now >= next_batt {
-                        if guard_ok {
-                            ready = true;
-                        } else {
-                            wait = wait.min(guard - now);
-                        }
-                    } else {
-                        wait = wait.min(next_batt - now);
-                    }
-                }
-            }
-            if ready {
-                wait = Duration::from_millis(1);
-            }
-
-            match rx.recv_timeout(wait) {
-                Ok(c) => Some(c),
-                Err(mpsc::RecvTimeoutError::Timeout) => None,
-                Err(mpsc::RecvTimeoutError::Disconnected) => {
-                    // 队列已取空且界面不会再发命令：进入退出排空，把保护期里
-                    // 的修改写完，再提交延迟落盘的档位。
-                    shutting_down = true;
-                    shutdown_deadline = Instant::now() + SHUTDOWN_DRAIN;
-                    _exit_busy = Some(BusyGuard::new(&busy));
-                    None
-                }
-            }
-        };
-
-        // recv 刚被唤醒时也可能已经进入替换流程（通道关闭 + abort 置位）。
-        if abort.load(Ordering::Relaxed) {
-            break;
-        }
-        let incoming = drain_queue(&rx, first);
-        for q in &incoming {
-            max_seen = max_seen.max(q.seq);
-            unresolved.insert(q.seq);
-        }
-        let mut writes = Vec::with_capacity(incoming.len());
-        for q in incoming {
-            if matches!(q.cmd, Cmd::Refresh) {
-                manual_refresh = true;
-                force_read = true;
-                resolve(
-                    &tx,
-                    &ctx,
-                    &mut unresolved,
-                    vec![(q.seq, CmdOutcome::Confirmed)],
-                );
-            } else {
-                writes.push(q);
-            }
-        }
-        if !writes.is_empty() {
-            pending.extend(writes);
-            if pending_since.is_none() {
-                pending_since = Some(Instant::now());
-            }
-            let superseded = coalesce_tagged(&mut pending);
-            resolve(&tx, &ctx, &mut unresolved, superseded);
-        }
-
-        if !shutting_down && dev.is_none() && last_open.elapsed() >= RETRY_EVERY {
-            last_open = Instant::now();
-            match open() {
-                Ok(d) => {
-                    dev = Some(d);
-                    snap = None;
-                    link = Link::Connecting;
-                    schedule = SyncSchedule::new(Instant::now());
-                    next_batt = Instant::now();
-                    guard = Instant::now();
-                    last_open_error = None;
-                    last_batt_error = None;
-                    sync_error = None;
-                    stale = false;
-                    force_read = false;
-                    manual_refresh = false;
-                    baseline_dirty = false;
-                    correction = false;
-                    // 断线时特意保留的“写入未确认”只属于上一条链路：新链路
-                    // 会重新读实际配置，旧警告再挂着就是误报。这里和
-                    // `start_worker` 保持一致（它也是重连即清零），否则休眠
-                    // 唤醒后这条标志会一直显示到下一次成功写入。
-                    if write_unconfirmed {
-                        write_unconfirmed = false;
-                        emit(
-                            &tx,
-                            &ctx,
-                            DeviceMsg::Write {
-                                pending_confirm: false,
-                                unconfirmed: false,
-                            },
+                        "上一批写入尚未结算，命令未写入"
+                    };
+                    let batch = std::mem::take(&mut self.write.pending);
+                    if !batch.is_empty() {
+                        crate::log::line(
+                            "WARN",
+                            &format!("退出前放弃写入：{reason}（{} 条命令）", batch.len()),
                         );
                     }
-                    emit(&tx, &ctx, DeviceMsg::Link(link.clone()));
-                    emit(&tx, &ctx, DeviceMsg::Sync(SyncState::default()));
-                }
-                Err(e) => {
-                    if last_open_error.as_deref() != Some(e.as_str()) {
-                        last_open_error = Some(e.clone());
-                        crate::log::line("WARN", &format!("打开设备失败：{e}"));
-                        link = Link::Offline(e);
-                        emit(&tx, &ctx, DeviceMsg::Link(link.clone()));
-                    }
-                }
-            }
-        }
-
-        let Some(d) = dev.as_mut() else {
-            // 离线时命令不能无限挂着：每条都要有明确结果。
-            let reason = match &link {
-                Link::Offline(e) => e.clone(),
-                _ => "设备尚未连接".to_string(),
-            };
-            pending.clear();
-            pending_since = None;
-            awaiting.clear();
-            confirm_at = None;
-            if !unresolved.is_empty() {
-                let items = unresolved
-                    .iter()
-                    .map(|seq| (*seq, CmdOutcome::Unavailable(reason.clone())))
-                    .collect();
-                unresolved.clear();
-                resolve(&tx, &ctx, &mut unresolved, items);
-            }
-            continue;
-        };
-
-        let mut did_io = false;
-        let mut drop_reason: Option<String> = None;
-        let now = Instant::now();
-
-        // 1) 写后确认优先：它决定后续写入能不能开始。
-        if let Some(at) = confirm_at {
-            if now >= at && now >= guard {
-                confirm_at = None;
-                did_io = true;
-                // 正常路径下 `dev = None` 会同时清掉 `confirm_at` 和 `snap`，
-                // 所以这里拿不到基准说明状态机被破坏了。也不能 panic：那会把
-                // 整条采集线程连同队列里还没执行的命令一起丢掉。
-                let Some(target) = snap.as_mut() else {
-                    let batch = std::mem::take(&mut awaiting);
+                    let results = batch
+                        .iter()
+                        .map(|q| (q.seq, CmdOutcome::Unavailable(reason.to_string())))
+                        .collect();
+                    resolve(
+                        &self.io.tx,
+                        &self.io.ctx,
+                        &mut self.cmds.unresolved,
+                        results,
+                    );
+                    let batch = std::mem::take(&mut self.write.awaiting);
                     let results = batch
                         .iter()
                         .map(|q| {
                             (
                                 q.seq,
-                                CmdOutcome::Unconfirmed("确认时已没有配置基准".into()),
+                                CmdOutcome::Unconfirmed("退出前未能确认写入结果".into()),
                             )
                         })
                         .collect();
-                    resolve(&tx, &ctx, &mut unresolved, results);
-                    write_unconfirmed = true;
-                    baseline_dirty = false;
-                    correction = false;
-                    confirm_retries = 0;
-                    force_read = true;
-                    emit(
-                        &tx,
-                        &ctx,
-                        DeviceMsg::Write {
-                            pending_confirm: false,
-                            unconfirmed: true,
-                        },
+                    resolve(
+                        &self.io.tx,
+                        &self.io.ctx,
+                        &mut self.cmds.unresolved,
+                        results,
                     );
-                    continue;
-                };
-                let _busy = BusyGuard::new(&busy);
-                let result = d.confirm(target);
-                drop(_busy);
-                if let Some(t) = d.next_io_at() {
-                    guard = guard.max(t);
+                    if let Some(d) = self.conn.dev.as_mut() {
+                        if let Err(e) = d.flush() {
+                            crate::log::line("WARN", &format!("退出前保存设备配置失败：{e}"));
+                        }
+                    }
+                    break;
                 }
-                // 提交结果本来就未确认时，即使回读到了目标值，也只能说明
-                // 当前配置是什么，不能据此宣称已经持久化。
-                let result = match result {
-                    Ok(ConfirmResult::Verified) if correction => Ok(ConfirmResult::ReadOnly),
-                    other => other,
-                };
-                match result {
-                    Ok(ConfirmResult::Verified) => {
-                        let batch = std::mem::take(&mut awaiting);
-                        let recovered = write_unconfirmed;
-                        write_unconfirmed = false;
-                        baseline_dirty = false;
-                        correction = false;
-                        // 这次读取已经刷新了 `snap`，第 3 步不必再读一遍。
-                        force_read = false;
-                        schedule.defer(Instant::now());
-                        let results = batch
-                            .iter()
-                            .map(|q| (q.seq, CmdOutcome::Confirmed))
-                            .collect();
-                        resolve(&tx, &ctx, &mut unresolved, results);
-                        emit(
-                            &tx,
-                            &ctx,
-                            DeviceMsg::Write {
-                                pending_confirm: false,
-                                unconfirmed: false,
-                            },
-                        );
-                        let snapshot = target.clone();
-                        let settled = settled_through(&unresolved, max_seen);
-                        emit(
-                            &tx,
-                            &ctx,
-                            DeviceMsg::Snapshot {
-                                snap: snapshot,
-                                settled,
-                            },
-                        );
-                        if recovered {
-                            crate::log::line(
-                                "INFO",
-                                &format!("设备写入确认恢复（{} 条命令）", batch.len()),
+                let mut wait = self.lifecycle.shutdown_deadline - now;
+                if let Some(at) = self.write.confirm_at {
+                    wait = wait.min(at.saturating_duration_since(now));
+                }
+                wait = wait.min(self.read.guard.saturating_duration_since(now));
+                std::thread::sleep(wait.max(Duration::from_millis(1)));
+                None
+            } else {
+                // recv_timeout 跟着最近的任务期限缩短；浮窗的 900ms 空闲等待不能
+                // 拖慢写后确认。
+                let mut wait = Duration::from_millis(mode.wait_ms());
+                let mut ready = false;
+                if self.conn.dev.is_none() {
+                    let at = self.conn.last_open + RETRY_EVERY;
+                    if now >= at {
+                        ready = true;
+                    } else {
+                        wait = wait.min(at - now);
+                    }
+                } else {
+                    let guard_ok = now >= self.read.guard;
+                    if let Some(at) = self.write.confirm_at {
+                        if at <= now && guard_ok {
+                            ready = true;
+                        } else if at > now {
+                            wait = wait.min(at - now);
+                        } else {
+                            wait = wait.min(self.read.guard - now);
+                        }
+                    } else {
+                        if !self.write.pending.is_empty()
+                            && self.conn.snap.is_some()
+                            && !self.read.stale
+                            && !self.write.baseline_dirty
+                            && guard_ok
+                        {
+                            ready = true;
+                        }
+                        // 配置过期后仍要继续尝试恢复，哪怕浮窗模式没有周期全量读。
+                        if self.read.schedule.due(
+                            now,
+                            mode,
+                            self.read.force_read || self.read.stale,
+                            self.conn.snap.is_none(),
+                        ) {
+                            if guard_ok {
+                                ready = true;
+                            } else {
+                                wait = wait.min(self.read.guard - now);
+                            }
+                        } else if let Some(at) = self.read.schedule.next_due(mode) {
+                            wait = wait.min(at.saturating_duration_since(now));
+                        }
+                    }
+                    // 确认/写入期间不再插入电量查询，否则会变成 1ms 空转。
+                    if self.write.confirm_at.is_none() {
+                        if now >= self.read.next_battery {
+                            if guard_ok {
+                                ready = true;
+                            } else {
+                                wait = wait.min(self.read.guard - now);
+                            }
+                        } else {
+                            wait = wait.min(self.read.next_battery - now);
+                        }
+                    }
+                }
+                if ready {
+                    wait = Duration::from_millis(1);
+                }
+
+                match self.io.rx.recv_timeout(wait) {
+                    Ok(c) => Some(c),
+                    Err(mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        // 队列已取空且界面不会再发命令：进入退出排空，把保护期里
+                        // 的修改写完，再提交延迟落盘的档位。
+                        self.lifecycle.shutting_down = true;
+                        self.lifecycle.shutdown_deadline = Instant::now() + SHUTDOWN_DRAIN;
+                        self.lifecycle.exit_busy = Some(BusyGuard::new(&self.io.busy));
+                        None
+                    }
+                }
+            };
+
+            // recv 刚被唤醒时也可能已经进入替换流程（通道关闭 + abort 置位）。
+            if self.io.abort.load(Ordering::Relaxed) {
+                break;
+            }
+            let incoming = drain_queue(&self.io.rx, first);
+            for q in &incoming {
+                self.cmds.max_seen = self.cmds.max_seen.max(q.seq);
+                self.cmds.unresolved.insert(q.seq);
+            }
+            let mut writes = Vec::with_capacity(incoming.len());
+            for q in incoming {
+                if matches!(q.cmd, Cmd::Refresh) {
+                    self.read.manual_refresh = true;
+                    self.read.force_read = true;
+                    resolve(
+                        &self.io.tx,
+                        &self.io.ctx,
+                        &mut self.cmds.unresolved,
+                        vec![(q.seq, CmdOutcome::Confirmed)],
+                    );
+                } else {
+                    writes.push(q);
+                }
+            }
+            if !writes.is_empty() {
+                self.write.pending.extend(writes);
+                if self.write.pending_since.is_none() {
+                    self.write.pending_since = Some(Instant::now());
+                }
+                let superseded = coalesce_tagged(&mut self.write.pending);
+                resolve(
+                    &self.io.tx,
+                    &self.io.ctx,
+                    &mut self.cmds.unresolved,
+                    superseded,
+                );
+            }
+
+            if !self.lifecycle.shutting_down
+                && self.conn.dev.is_none()
+                && self.conn.last_open.elapsed() >= RETRY_EVERY
+            {
+                self.conn.last_open = Instant::now();
+                match (self.open)() {
+                    Ok(d) => {
+                        self.conn.dev = Some(d);
+                        self.conn.snap = None;
+                        self.conn.link = Link::Connecting;
+                        self.read.schedule = SyncSchedule::new(Instant::now());
+                        self.read.next_battery = Instant::now();
+                        self.read.guard = Instant::now();
+                        self.conn.last_open_error = None;
+                        self.read.last_battery_error = None;
+                        self.read.sync_error = None;
+                        self.read.stale = false;
+                        self.read.force_read = false;
+                        self.read.manual_refresh = false;
+                        self.write.baseline_dirty = false;
+                        self.write.correction = false;
+                        // 断线时特意保留的“写入未确认”只属于上一条链路：新链路
+                        // 会重新读实际配置，旧警告再挂着就是误报。这里和
+                        // `start_worker` 保持一致（它也是重连即清零），否则休眠
+                        // 唤醒后这条标志会一直显示到下一次成功写入。
+                        if self.write.unconfirmed {
+                            self.write.unconfirmed = false;
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Write {
+                                    pending_confirm: false,
+                                    unconfirmed: false,
+                                },
                             );
                         }
-                    }
-                    Ok(ConfirmResult::ReadOnly) => {
-                        // 驱动没有待确认的提交目标：这次只刷新了设备实际值，
-                        // 不能宣称持久化。若确实还有一批命令在等确认，必须
-                        // 给它们一个明确结果，否则这些 seq 会永久留在
-                        // `unresolved` 里，`settled_through` 从此停在它们之前，
-                        // 之后所有快照都会被判成过期、配置页冻结在乐观值。
-                        let batch = std::mem::take(&mut awaiting);
-                        let reason = "设备未返回本次写入的确认目标";
-                        let results = batch
-                            .iter()
-                            .map(|q| (q.seq, CmdOutcome::Unconfirmed(reason.into())))
-                            .collect();
-                        resolve(&tx, &ctx, &mut unresolved, results);
-                        if !batch.is_empty() {
-                            write_unconfirmed = true;
-                        }
-                        // 没有待确认目标时保持原值：correction 路径本来就为
-                        // true，而一次普通只读刷新不该凭空标成「写入未确认」。
-                        baseline_dirty = false;
-                        correction = false;
-                        force_read = false;
-                        schedule.defer(Instant::now());
                         emit(
-                            &tx,
-                            &ctx,
-                            DeviceMsg::Write {
-                                pending_confirm: false,
-                                unconfirmed: write_unconfirmed,
-                            },
+                            &self.io.tx,
+                            &self.io.ctx,
+                            DeviceMsg::Link(self.conn.link.clone()),
                         );
-                        let snapshot = target.clone();
-                        let settled = settled_through(&unresolved, max_seen);
                         emit(
-                            &tx,
-                            &ctx,
-                            DeviceMsg::Snapshot {
-                                snap: snapshot,
-                                settled,
-                            },
-                        );
-                    }
-                    Ok(ConfirmResult::Mismatch(m)) => {
-                        let batch = std::mem::take(&mut awaiting);
-                        write_unconfirmed = false;
-                        baseline_dirty = false;
-                        correction = false;
-                        force_read = false;
-                        schedule.defer(Instant::now());
-                        let results = batch
-                            .iter()
-                            .map(|q| (q.seq, CmdOutcome::Failed(m.clone())))
-                            .collect();
-                        resolve(&tx, &ctx, &mut unresolved, results);
-                        emit(
-                            &tx,
-                            &ctx,
-                            DeviceMsg::Write {
-                                pending_confirm: false,
-                                unconfirmed: false,
-                            },
-                        );
-                        let snapshot = target.clone();
-                        let settled = settled_through(&unresolved, max_seen);
-                        emit(
-                            &tx,
-                            &ctx,
-                            DeviceMsg::Snapshot {
-                                snap: snapshot,
-                                settled,
-                            },
+                            &self.io.tx,
+                            &self.io.ctx,
+                            DeviceMsg::Sync(SyncState::default()),
                         );
                     }
                     Err(e) => {
-                        if !d.link_alive() {
-                            drop_reason = Some(e);
-                        } else if now.saturating_duration_since(confirm_started) >= RECOVERY_BUDGET
-                            || confirm_retries as usize >= CONFIRM_RETRY.len()
-                        {
-                            // 只能继续读，不能重放写入。
-                            if !correction {
-                                let batch = std::mem::take(&mut awaiting);
-                                let results = batch
-                                    .iter()
-                                    .map(|q| (q.seq, CmdOutcome::Unconfirmed(e.clone())))
-                                    .collect();
-                                resolve(&tx, &ctx, &mut unresolved, results);
-                            }
-                            write_unconfirmed = true;
-                            // 只能先读回实际配置，之后才允许新的读改写。
-                            baseline_dirty = true;
-                            correction = false;
-                            force_read = true;
-                            schedule.expedite(Instant::now());
+                        if self.conn.last_open_error.as_deref() != Some(e.as_str()) {
+                            self.conn.last_open_error = Some(e.clone());
+                            crate::log::line("WARN", &format!("打开设备失败：{e}"));
+                            self.conn.link = Link::Offline(e);
                             emit(
-                                &tx,
-                                &ctx,
-                                DeviceMsg::Write {
-                                    pending_confirm: false,
-                                    unconfirmed: true,
-                                },
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Link(self.conn.link.clone()),
                             );
-                            crate::log::line("WARN", &format!("写入已提交但确认读取失败：{e}"));
-                        } else {
-                            confirm_at =
-                                Some(Instant::now() + CONFIRM_RETRY[confirm_retries as usize]);
-                            confirm_retries = confirm_retries.saturating_add(1);
                         }
                     }
                 }
             }
-        }
 
-        // 2) 写入：基准配置没有恢复时暂停，命令继续留在队列里合并。
-        if !did_io && confirm_at.is_none() && !baseline_dirty && now >= guard && !stale {
-            if let Some(target) = snap.as_mut().filter(|_| !pending.is_empty()) {
-                did_io = true;
-                let batch = std::mem::take(&mut pending);
-                pending_since = None;
-                let cmds: Vec<Cmd> = batch.iter().map(|q| q.cmd).collect();
-                let _busy = BusyGuard::new(&busy);
-                let outcome = d.apply_batch(&cmds, target);
-                drop(_busy);
-                if let Some(t) = d.next_io_at() {
-                    guard = guard.max(t);
+            let Some(d) = self.conn.dev.as_mut() else {
+                // 离线时命令不能无限挂着：每条都要有明确结果。
+                let reason = match &self.conn.link {
+                    Link::Offline(e) => e.clone(),
+                    _ => "设备尚未连接".to_string(),
+                };
+                self.write.pending.clear();
+                self.write.pending_since = None;
+                self.write.awaiting.clear();
+                self.write.confirm_at = None;
+                if !self.cmds.unresolved.is_empty() {
+                    let items = self
+                        .cmds
+                        .unresolved
+                        .iter()
+                        .map(|seq| (*seq, CmdOutcome::Unavailable(reason.clone())))
+                        .collect();
+                    self.cmds.unresolved.clear();
+                    resolve(&self.io.tx, &self.io.ctx, &mut self.cmds.unresolved, items);
                 }
-                match outcome {
-                    Ok(WriteOutcome::Unchanged) => {
-                        baseline_dirty = false;
-                        // 设备本来就是这个值：写入目标已经成立，之前那条
-                        // “未确认”可以收了（和 Confirmed 同一处理）。
-                        if write_unconfirmed {
-                            write_unconfirmed = false;
-                            emit(
-                                &tx,
-                                &ctx,
-                                DeviceMsg::Write {
-                                    pending_confirm: false,
-                                    unconfirmed: false,
-                                },
-                            );
-                        }
-                        schedule.defer(Instant::now());
+                continue;
+            };
+
+            let mut did_io = false;
+            let mut drop_reason: Option<String> = None;
+            let now = Instant::now();
+
+            // 1) 写后确认优先：它决定后续写入能不能开始。
+            if let Some(at) = self.write.confirm_at {
+                if now >= at && now >= self.read.guard {
+                    self.write.confirm_at = None;
+                    did_io = true;
+                    // 正常路径下 `dev = None` 会同时清掉 `confirm_at` 和 `snap`，
+                    // 所以这里拿不到基准说明状态机被破坏了。也不能 panic：那会把
+                    // 整条采集线程连同队列里还没执行的命令一起丢掉。
+                    let Some(target) = self.conn.snap.as_mut() else {
+                        let batch = std::mem::take(&mut self.write.awaiting);
                         let results = batch
                             .iter()
-                            .map(|q| (q.seq, CmdOutcome::Unchanged))
+                            .map(|q| {
+                                (
+                                    q.seq,
+                                    CmdOutcome::Unconfirmed("确认时已没有配置基准".into()),
+                                )
+                            })
                             .collect();
-                        resolve(&tx, &ctx, &mut unresolved, results);
-                    }
-                    Ok(WriteOutcome::Confirmed) => {
-                        baseline_dirty = false;
-                        // 驱动已经回读确认，之前“未确认”的提示可以清了。
-                        if write_unconfirmed {
-                            write_unconfirmed = false;
-                            emit(
-                                &tx,
-                                &ctx,
-                                DeviceMsg::Write {
-                                    pending_confirm: false,
-                                    unconfirmed: false,
-                                },
-                            );
-                        }
-                        schedule.defer(Instant::now());
-                        let results = batch
-                            .iter()
-                            .map(|q| (q.seq, CmdOutcome::Confirmed))
-                            .collect();
-                        resolve(&tx, &ctx, &mut unresolved, results);
-                        let snapshot = target.clone();
-                        let settled = settled_through(&unresolved, max_seen);
-                        emit(
-                            &tx,
-                            &ctx,
-                            DeviceMsg::Snapshot {
-                                snap: snapshot,
-                                settled,
-                            },
+                        resolve(
+                            &self.io.tx,
+                            &self.io.ctx,
+                            &mut self.cmds.unresolved,
+                            results,
                         );
-                    }
-                    Ok(WriteOutcome::Committed) => {
-                        // 提交之后、确认之前，基准值不能再拿来做下一次读改写。
-                        baseline_dirty = true;
-                        let at = d.next_io_at().unwrap_or_else(Instant::now);
-                        confirm_at = Some(at);
-                        confirm_started = Instant::now();
-                        confirm_retries = 0;
-                        correction = false;
-                        awaiting = batch;
-                        let results = awaiting
-                            .iter()
-                            .map(|q| (q.seq, CmdOutcome::AwaitingConfirm))
-                            .collect();
-                        resolve(&tx, &ctx, &mut unresolved, results);
+                        self.write.unconfirmed = true;
+                        self.write.baseline_dirty = false;
+                        self.write.correction = false;
+                        self.write.confirm_retries = 0;
+                        self.read.force_read = true;
                         emit(
-                            &tx,
-                            &ctx,
-                            DeviceMsg::Write {
-                                pending_confirm: true,
-                                unconfirmed: write_unconfirmed,
-                            },
-                        );
-                    }
-                    Err(WriteError::Rejected(m)) => {
-                        // 参数被拒绝、尚未写入：失败是明确的，立刻安排一次
-                        // 只读把界面上的乐观值纠正回来。
-                        let results = batch
-                            .iter()
-                            .map(|q| (q.seq, CmdOutcome::Failed(m.clone())))
-                            .collect();
-                        resolve(&tx, &ctx, &mut unresolved, results);
-                        baseline_dirty = false;
-                        force_read = true;
-                        schedule.expedite(Instant::now());
-                        crate::log::line("WARN", &format!("设备拒绝写入：{m}"));
-                    }
-                    Err(WriteError::Unconfirmed(m)) => {
-                        // 是否落盘未知：不重放，只读实际配置。命令结果明确
-                        // 标记为“未确认”，不能宣称持久化成功。
-                        let results = batch
-                            .iter()
-                            .map(|q| (q.seq, CmdOutcome::Unconfirmed(m.clone())))
-                            .collect();
-                        resolve(&tx, &ctx, &mut unresolved, results);
-                        write_unconfirmed = true;
-                        baseline_dirty = true;
-                        correction = true;
-                        confirm_at = Some(Instant::now() + CONFIRM_RETRY[0]);
-                        confirm_started = Instant::now();
-                        confirm_retries = 1;
-                        force_read = true;
-                        emit(
-                            &tx,
-                            &ctx,
+                            &self.io.tx,
+                            &self.io.ctx,
                             DeviceMsg::Write {
                                 pending_confirm: false,
                                 unconfirmed: true,
                             },
                         );
-                        crate::log::line("WARN", &format!("写入结果未确认：{m}"));
+                        continue;
+                    };
+                    let _busy = BusyGuard::new(&self.io.busy);
+                    let result = d.confirm(target);
+                    drop(_busy);
+                    if let Some(t) = d.next_io_at() {
+                        self.read.guard = self.read.guard.max(t);
                     }
-                }
-            }
-        }
-
-        // 2b) 被挡住的写入不能无限期挂着。
-        //
-        // 配置过期、基准不可信或还没读到快照时，第 2 步会一直跳过写入，命令
-        // 留在队列里等恢复。设备彻底不响应时这个“等待”没有尽头：界面会显示
-        // “正在写入设备”而实际上一个字节都没写。给队列一个期限，超时就结算
-        // 成“未写入”，让用户知道要等设备恢复后重来。
-        if !pending.is_empty() {
-            let limit = WRITE_STALL.max(slow_every(mode));
-            if pending_since.is_some_and(|at| now.saturating_duration_since(at) >= limit) {
-                let reason = if stale {
-                    "设备配置同步异常，命令未写入"
-                } else if snap.is_none() {
-                    "还没读到设备配置，命令未写入"
-                } else {
-                    "上一批写入尚未结算，命令未写入"
-                };
-                let batch = std::mem::take(&mut pending);
-                pending_since = None;
-                let results = batch
-                    .iter()
-                    .map(|q| (q.seq, CmdOutcome::Unavailable(reason.to_string())))
-                    .collect();
-                resolve(&tx, &ctx, &mut unresolved, results);
-                crate::log::line(
-                    "WARN",
-                    &format!("{reason}（{} 条命令，已放弃等待）", batch.len()),
-                );
-            }
-        }
-
-        // 3) 全量读：退避与通信保护间隔都不能绕过。退出排空只写不读。
-        if !did_io && confirm_at.is_none() && now >= guard && !shutting_down {
-            // snap 为空、手动刷新和故障恢复都不能绕过退避期限。
-            let due = schedule.due(now, mode, force_read || stale, snap.is_none());
-            if due {
-                did_io = true;
-                let _busy = BusyGuard::new(&busy);
-                let result = d.snapshot();
-                drop(_busy);
-                if let Some(t) = d.next_io_at() {
-                    guard = guard.max(t);
-                }
-                match result {
-                    Ok(s) => {
-                        snap = Some(s.clone());
-                        schedule.ok(Instant::now());
-                        force_read = false;
-                        baseline_dirty = false;
-                        correction = false;
-                        // 手动刷新是显式操作：成功读到实际值后清掉旧的
-                        // “写入结果未确认”，但不会把它伪装成写入成功。
-                        if manual_refresh && write_unconfirmed {
-                            write_unconfirmed = false;
+                    // 提交结果本来就未确认时，即使回读到了目标值，也只能说明
+                    // 当前配置是什么，不能据此宣称已经持久化。
+                    let result = match result {
+                        Ok(ConfirmResult::Verified) if self.write.correction => {
+                            Ok(ConfirmResult::ReadOnly)
+                        }
+                        other => other,
+                    };
+                    match result {
+                        Ok(ConfirmResult::Verified) => {
+                            let batch = std::mem::take(&mut self.write.awaiting);
+                            let recovered = self.write.unconfirmed;
+                            self.write.unconfirmed = false;
+                            self.write.baseline_dirty = false;
+                            self.write.correction = false;
+                            // 这次读取已经刷新了 `snap`，第 3 步不必再读一遍。
+                            self.read.force_read = false;
+                            self.read.schedule.defer(Instant::now());
+                            let results = batch
+                                .iter()
+                                .map(|q| (q.seq, CmdOutcome::Confirmed))
+                                .collect();
+                            resolve(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                &mut self.cmds.unresolved,
+                                results,
+                            );
                             emit(
-                                &tx,
-                                &ctx,
+                                &self.io.tx,
+                                &self.io.ctx,
                                 DeviceMsg::Write {
                                     pending_confirm: false,
                                     unconfirmed: false,
                                 },
                             );
+                            let snapshot = target.clone();
+                            let settled =
+                                settled_through(&self.cmds.unresolved, self.cmds.max_seen);
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Snapshot {
+                                    snap: snapshot,
+                                    settled,
+                                },
+                            );
+                            if recovered {
+                                crate::log::line(
+                                    "INFO",
+                                    &format!("设备写入确认恢复（{} 条命令）", batch.len()),
+                                );
+                            }
                         }
-                        manual_refresh = false;
-                        let was_stale = stale;
-                        stale = false;
-                        let had_error = sync_error.take().is_some();
-                        if had_error || was_stale {
-                            crate::log::line("INFO", "设备配置同步已恢复");
-                            emit(&tx, &ctx, DeviceMsg::Sync(SyncState::default()));
+                        Ok(ConfirmResult::ReadOnly) => {
+                            // 驱动没有待确认的提交目标：这次只刷新了设备实际值，
+                            // 不能宣称持久化。若确实还有一批命令在等确认，必须
+                            // 给它们一个明确结果，否则这些 seq 会永久留在
+                            // `unresolved` 里，`settled_through` 从此停在它们之前，
+                            // 之后所有快照都会被判成过期、配置页冻结在乐观值。
+                            let batch = std::mem::take(&mut self.write.awaiting);
+                            let reason = "设备未返回本次写入的确认目标";
+                            let results = batch
+                                .iter()
+                                .map(|q| (q.seq, CmdOutcome::Unconfirmed(reason.into())))
+                                .collect();
+                            resolve(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                &mut self.cmds.unresolved,
+                                results,
+                            );
+                            if !batch.is_empty() {
+                                self.write.unconfirmed = true;
+                            }
+                            // 没有待确认目标时保持原值：correction 路径本来就为
+                            // true，而一次普通只读刷新不该凭空标成「写入未确认」。
+                            self.write.baseline_dirty = false;
+                            self.write.correction = false;
+                            self.read.force_read = false;
+                            self.read.schedule.defer(Instant::now());
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Write {
+                                    pending_confirm: false,
+                                    unconfirmed: self.write.unconfirmed,
+                                },
+                            );
+                            let snapshot = target.clone();
+                            let settled =
+                                settled_through(&self.cmds.unresolved, self.cmds.max_seen);
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Snapshot {
+                                    snap: snapshot,
+                                    settled,
+                                },
+                            );
                         }
-                        if link != Link::Online {
-                            link = Link::Online;
-                            emit(&tx, &ctx, DeviceMsg::Link(link.clone()));
+                        Ok(ConfirmResult::Mismatch(m)) => {
+                            let batch = std::mem::take(&mut self.write.awaiting);
+                            self.write.unconfirmed = false;
+                            self.write.baseline_dirty = false;
+                            self.write.correction = false;
+                            self.read.force_read = false;
+                            self.read.schedule.defer(Instant::now());
+                            let results = batch
+                                .iter()
+                                .map(|q| (q.seq, CmdOutcome::Failed(m.clone())))
+                                .collect();
+                            resolve(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                &mut self.cmds.unresolved,
+                                results,
+                            );
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Write {
+                                    pending_confirm: false,
+                                    unconfirmed: false,
+                                },
+                            );
+                            let snapshot = target.clone();
+                            let settled =
+                                settled_through(&self.cmds.unresolved, self.cmds.max_seen);
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Snapshot {
+                                    snap: snapshot,
+                                    settled,
+                                },
+                            );
                         }
-                        let settled = settled_through(&unresolved, max_seen);
-                        emit(&tx, &ctx, DeviceMsg::Snapshot { snap: s, settled });
+                        Err(e) => {
+                            if !d.link_alive() {
+                                drop_reason = Some(e);
+                            } else if now.saturating_duration_since(self.write.confirm_started)
+                                >= RECOVERY_BUDGET
+                                || self.write.confirm_retries as usize >= CONFIRM_RETRY.len()
+                            {
+                                // 只能继续读，不能重放写入。
+                                if !self.write.correction {
+                                    let batch = std::mem::take(&mut self.write.awaiting);
+                                    let results = batch
+                                        .iter()
+                                        .map(|q| (q.seq, CmdOutcome::Unconfirmed(e.clone())))
+                                        .collect();
+                                    resolve(
+                                        &self.io.tx,
+                                        &self.io.ctx,
+                                        &mut self.cmds.unresolved,
+                                        results,
+                                    );
+                                }
+                                self.write.unconfirmed = true;
+                                // 只能先读回实际配置，之后才允许新的读改写。
+                                self.write.baseline_dirty = true;
+                                self.write.correction = false;
+                                self.read.force_read = true;
+                                self.read.schedule.expedite(Instant::now());
+                                emit(
+                                    &self.io.tx,
+                                    &self.io.ctx,
+                                    DeviceMsg::Write {
+                                        pending_confirm: false,
+                                        unconfirmed: true,
+                                    },
+                                );
+                                crate::log::line("WARN", &format!("写入已提交但确认读取失败：{e}"));
+                            } else {
+                                self.write.confirm_at = Some(
+                                    Instant::now()
+                                        + CONFIRM_RETRY[self.write.confirm_retries as usize],
+                                );
+                                self.write.confirm_retries =
+                                    self.write.confirm_retries.saturating_add(1);
+                            }
+                        }
                     }
+                }
+            }
+
+            // 2) 写入：基准配置没有恢复时暂停，命令继续留在队列里合并。
+            if !did_io
+                && self.write.confirm_at.is_none()
+                && !self.write.baseline_dirty
+                && now >= self.read.guard
+                && !self.read.stale
+            {
+                if let Some(target) = self
+                    .conn
+                    .snap
+                    .as_mut()
+                    .filter(|_| !self.write.pending.is_empty())
+                {
+                    did_io = true;
+                    let batch = std::mem::take(&mut self.write.pending);
+                    self.write.pending_since = None;
+                    let cmds: Vec<Cmd> = batch.iter().map(|q| q.cmd).collect();
+                    let _busy = BusyGuard::new(&self.io.busy);
+                    let outcome = d.apply_batch(&cmds, target);
+                    drop(_busy);
+                    if let Some(t) = d.next_io_at() {
+                        self.read.guard = self.read.guard.max(t);
+                    }
+                    match outcome {
+                        Ok(WriteOutcome::Unchanged) => {
+                            self.write.baseline_dirty = false;
+                            // 设备本来就是这个值：写入目标已经成立，之前那条
+                            // “未确认”可以收了（和 Confirmed 同一处理）。
+                            if self.write.unconfirmed {
+                                self.write.unconfirmed = false;
+                                emit(
+                                    &self.io.tx,
+                                    &self.io.ctx,
+                                    DeviceMsg::Write {
+                                        pending_confirm: false,
+                                        unconfirmed: false,
+                                    },
+                                );
+                            }
+                            self.read.schedule.defer(Instant::now());
+                            let results = batch
+                                .iter()
+                                .map(|q| (q.seq, CmdOutcome::Unchanged))
+                                .collect();
+                            resolve(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                &mut self.cmds.unresolved,
+                                results,
+                            );
+                        }
+                        Ok(WriteOutcome::Confirmed) => {
+                            self.write.baseline_dirty = false;
+                            // 驱动已经回读确认，之前“未确认”的提示可以清了。
+                            if self.write.unconfirmed {
+                                self.write.unconfirmed = false;
+                                emit(
+                                    &self.io.tx,
+                                    &self.io.ctx,
+                                    DeviceMsg::Write {
+                                        pending_confirm: false,
+                                        unconfirmed: false,
+                                    },
+                                );
+                            }
+                            self.read.schedule.defer(Instant::now());
+                            let results = batch
+                                .iter()
+                                .map(|q| (q.seq, CmdOutcome::Confirmed))
+                                .collect();
+                            resolve(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                &mut self.cmds.unresolved,
+                                results,
+                            );
+                            let snapshot = target.clone();
+                            let settled =
+                                settled_through(&self.cmds.unresolved, self.cmds.max_seen);
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Snapshot {
+                                    snap: snapshot,
+                                    settled,
+                                },
+                            );
+                        }
+                        Ok(WriteOutcome::Committed) => {
+                            // 提交之后、确认之前，基准值不能再拿来做下一次读改写。
+                            self.write.baseline_dirty = true;
+                            let at = d.next_io_at().unwrap_or_else(Instant::now);
+                            self.write.confirm_at = Some(at);
+                            self.write.confirm_started = Instant::now();
+                            self.write.confirm_retries = 0;
+                            self.write.correction = false;
+                            self.write.awaiting = batch;
+                            let results = self
+                                .write
+                                .awaiting
+                                .iter()
+                                .map(|q| (q.seq, CmdOutcome::AwaitingConfirm))
+                                .collect();
+                            resolve(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                &mut self.cmds.unresolved,
+                                results,
+                            );
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Write {
+                                    pending_confirm: true,
+                                    unconfirmed: self.write.unconfirmed,
+                                },
+                            );
+                        }
+                        Err(WriteError::Rejected(m)) => {
+                            // 参数被拒绝、尚未写入：失败是明确的，立刻安排一次
+                            // 只读把界面上的乐观值纠正回来。
+                            let results = batch
+                                .iter()
+                                .map(|q| (q.seq, CmdOutcome::Failed(m.clone())))
+                                .collect();
+                            resolve(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                &mut self.cmds.unresolved,
+                                results,
+                            );
+                            self.write.baseline_dirty = false;
+                            self.read.force_read = true;
+                            self.read.schedule.expedite(Instant::now());
+                            crate::log::line("WARN", &format!("设备拒绝写入：{m}"));
+                        }
+                        Err(WriteError::Unconfirmed(m)) => {
+                            // 是否落盘未知：不重放，只读实际配置。命令结果明确
+                            // 标记为“未确认”，不能宣称持久化成功。
+                            let results = batch
+                                .iter()
+                                .map(|q| (q.seq, CmdOutcome::Unconfirmed(m.clone())))
+                                .collect();
+                            resolve(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                &mut self.cmds.unresolved,
+                                results,
+                            );
+                            self.write.unconfirmed = true;
+                            self.write.baseline_dirty = true;
+                            self.write.correction = true;
+                            self.write.confirm_at = Some(Instant::now() + CONFIRM_RETRY[0]);
+                            self.write.confirm_started = Instant::now();
+                            self.write.confirm_retries = 1;
+                            self.read.force_read = true;
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Write {
+                                    pending_confirm: false,
+                                    unconfirmed: true,
+                                },
+                            );
+                            crate::log::line("WARN", &format!("写入结果未确认：{m}"));
+                        }
+                    }
+                }
+            }
+
+            // 2b) 被挡住的写入不能无限期挂着。
+            //
+            // 配置过期、基准不可信或还没读到快照时，第 2 步会一直跳过写入，命令
+            // 留在队列里等恢复。设备彻底不响应时这个“等待”没有尽头：界面会显示
+            // “正在写入设备”而实际上一个字节都没写。给队列一个期限，超时就结算
+            // 成“未写入”，让用户知道要等设备恢复后重来。
+            if !self.write.pending.is_empty() {
+                let limit = WRITE_STALL.max(slow_every(mode));
+                if self
+                    .write
+                    .pending_since
+                    .is_some_and(|at| now.saturating_duration_since(at) >= limit)
+                {
+                    let reason = if self.read.stale {
+                        "设备配置同步异常，命令未写入"
+                    } else if self.conn.snap.is_none() {
+                        "还没读到设备配置，命令未写入"
+                    } else {
+                        "上一批写入尚未结算，命令未写入"
+                    };
+                    let batch = std::mem::take(&mut self.write.pending);
+                    self.write.pending_since = None;
+                    let results = batch
+                        .iter()
+                        .map(|q| (q.seq, CmdOutcome::Unavailable(reason.to_string())))
+                        .collect();
+                    resolve(
+                        &self.io.tx,
+                        &self.io.ctx,
+                        &mut self.cmds.unresolved,
+                        results,
+                    );
+                    crate::log::line(
+                        "WARN",
+                        &format!("{reason}（{} 条命令，已放弃等待）", batch.len()),
+                    );
+                }
+            }
+
+            // 3) 全量读：退避与通信保护间隔都不能绕过。退出排空只写不读。
+            if !did_io
+                && self.write.confirm_at.is_none()
+                && now >= self.read.guard
+                && !self.lifecycle.shutting_down
+            {
+                // snap 为空、手动刷新和故障恢复都不能绕过退避期限。
+                let due = self.read.schedule.due(
+                    now,
+                    mode,
+                    self.read.force_read || self.read.stale,
+                    self.conn.snap.is_none(),
+                );
+                if due {
+                    did_io = true;
+                    let _busy = BusyGuard::new(&self.io.busy);
+                    let result = d.snapshot();
+                    drop(_busy);
+                    if let Some(t) = d.next_io_at() {
+                        self.read.guard = self.read.guard.max(t);
+                    }
+                    match result {
+                        Ok(s) => {
+                            self.conn.snap = Some(s.clone());
+                            self.read.schedule.ok(Instant::now());
+                            self.read.force_read = false;
+                            self.write.baseline_dirty = false;
+                            self.write.correction = false;
+                            // 手动刷新是显式操作：成功读到实际值后清掉旧的
+                            // “写入结果未确认”，但不会把它伪装成写入成功。
+                            if self.read.manual_refresh && self.write.unconfirmed {
+                                self.write.unconfirmed = false;
+                                emit(
+                                    &self.io.tx,
+                                    &self.io.ctx,
+                                    DeviceMsg::Write {
+                                        pending_confirm: false,
+                                        unconfirmed: false,
+                                    },
+                                );
+                            }
+                            self.read.manual_refresh = false;
+                            let was_stale = self.read.stale;
+                            self.read.stale = false;
+                            let had_error = self.read.sync_error.take().is_some();
+                            if had_error || was_stale {
+                                crate::log::line("INFO", "设备配置同步已恢复");
+                                emit(
+                                    &self.io.tx,
+                                    &self.io.ctx,
+                                    DeviceMsg::Sync(SyncState::default()),
+                                );
+                            }
+                            if self.conn.link != Link::Online {
+                                self.conn.link = Link::Online;
+                                emit(
+                                    &self.io.tx,
+                                    &self.io.ctx,
+                                    DeviceMsg::Link(self.conn.link.clone()),
+                                );
+                            }
+                            let settled =
+                                settled_through(&self.cmds.unresolved, self.cmds.max_seen);
+                            emit(
+                                &self.io.tx,
+                                &self.io.ctx,
+                                DeviceMsg::Snapshot { snap: s, settled },
+                            );
+                        }
+                        Err(e) => {
+                            if !d.link_alive() {
+                                drop_reason = Some(e);
+                            } else {
+                                let was_stale = self.read.stale;
+                                self.read.stale = self.read.schedule.failed(Instant::now(), mode);
+                                let new_error = is_new_error(&mut self.read.sync_error, &e);
+                                if new_error {
+                                    crate::log::line(
+                                        "WARN",
+                                        &format!("读取设备配置失败（保持在线并重试）：{e}"),
+                                    );
+                                }
+                                if new_error || was_stale != self.read.stale {
+                                    emit(
+                                        &self.io.tx,
+                                        &self.io.ctx,
+                                        DeviceMsg::Sync(SyncState {
+                                            error: self.read.sync_error.clone(),
+                                            stale: self.read.stale,
+                                        }),
+                                    );
+                                }
+                                let next_link = if self.conn.snap.is_some() {
+                                    Link::Online
+                                } else {
+                                    Link::Connecting
+                                };
+                                if self.conn.link != next_link {
+                                    self.conn.link = next_link;
+                                    emit(
+                                        &self.io.tx,
+                                        &self.io.ctx,
+                                        DeviceMsg::Link(self.conn.link.clone()),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // 4) 电量心跳。失败不影响连接状态，除非句柄失效。
+            if !did_io
+                && self.write.confirm_at.is_none()
+                && now >= self.read.guard
+                && !self.lifecycle.shutting_down
+                && Instant::now() >= self.read.next_battery
+            {
+                let _busy = BusyGuard::new(&self.io.busy);
+                let result = d.battery();
+                drop(_busy);
+                if let Some(t) = d.next_io_at() {
+                    self.read.guard = self.read.guard.max(t);
+                }
+                self.read.next_battery = Instant::now() + BATTERY_EVERY;
+                match result {
+                    Ok(Some(b)) => {
+                        self.read.last_battery_error = None;
+                        emit(&self.io.tx, &self.io.ctx, DeviceMsg::Battery(b));
+                    }
+                    Ok(None) => self.read.last_battery_error = None,
                     Err(e) => {
                         if !d.link_alive() {
                             drop_reason = Some(e);
-                        } else {
-                            let was_stale = stale;
-                            stale = schedule.failed(Instant::now(), mode);
-                            let new_error = is_new_error(&mut sync_error, &e);
-                            if new_error {
-                                crate::log::line(
-                                    "WARN",
-                                    &format!("读取设备配置失败（保持在线并重试）：{e}"),
-                                );
-                            }
-                            if new_error || was_stale != stale {
-                                emit(
-                                    &tx,
-                                    &ctx,
-                                    DeviceMsg::Sync(SyncState {
-                                        error: sync_error.clone(),
-                                        stale,
-                                    }),
-                                );
-                            }
-                            let next_link = if snap.is_some() {
-                                Link::Online
-                            } else {
-                                Link::Connecting
-                            };
-                            if link != next_link {
-                                link = next_link;
-                                emit(&tx, &ctx, DeviceMsg::Link(link.clone()));
-                            }
+                        } else if is_new_error(&mut self.read.last_battery_error, &e) {
+                            crate::log::line("WARN", &format!("读取电量失败：{e}"));
                         }
                     }
                 }
             }
-        }
 
-        // 4) 电量心跳。失败不影响连接状态，除非句柄失效。
-        if !did_io
-            && confirm_at.is_none()
-            && now >= guard
-            && !shutting_down
-            && Instant::now() >= next_batt
-        {
-            let _busy = BusyGuard::new(&busy);
-            let result = d.battery();
-            drop(_busy);
-            if let Some(t) = d.next_io_at() {
-                guard = guard.max(t);
-            }
-            next_batt = Instant::now() + BATTERY_EVERY;
-            match result {
-                Ok(Some(b)) => {
-                    last_batt_error = None;
-                    emit(&tx, &ctx, DeviceMsg::Battery(b));
+            if let Some(reason) = drop_reason {
+                self.conn.dev = None;
+                self.conn.snap = None;
+                self.conn.link = Link::Offline(reason.clone());
+                self.read.schedule = SyncSchedule::new(Instant::now());
+                self.read.next_battery = Instant::now();
+                self.read.force_read = false;
+                self.read.manual_refresh = false;
+                self.read.stale = false;
+                self.read.sync_error = None;
+                self.write.baseline_dirty = false;
+                self.write.correction = false;
+                self.write.pending.clear();
+                self.write.pending_since = None;
+                self.write.awaiting.clear();
+                self.write.confirm_at = None;
+                self.write.confirm_retries = 0;
+                self.conn.last_open = Instant::now();
+                crate::log::line("WARN", &format!("设备已断开：{reason}"));
+                emit(
+                    &self.io.tx,
+                    &self.io.ctx,
+                    DeviceMsg::Link(self.conn.link.clone()),
+                );
+                emit(
+                    &self.io.tx,
+                    &self.io.ctx,
+                    DeviceMsg::Sync(SyncState::default()),
+                );
+                emit(
+                    &self.io.tx,
+                    &self.io.ctx,
+                    DeviceMsg::Write {
+                        pending_confirm: false,
+                        unconfirmed: self.write.unconfirmed,
+                    },
+                );
+                if !self.cmds.unresolved.is_empty() {
+                    let items = self
+                        .cmds
+                        .unresolved
+                        .iter()
+                        .map(|seq| (*seq, CmdOutcome::Unavailable(reason.clone())))
+                        .collect();
+                    self.cmds.unresolved.clear();
+                    resolve(&self.io.tx, &self.io.ctx, &mut self.cmds.unresolved, items);
                 }
-                Ok(None) => last_batt_error = None,
-                Err(e) => {
-                    if !d.link_alive() {
-                        drop_reason = Some(e);
-                    } else if is_new_error(&mut last_batt_error, &e) {
-                        crate::log::line("WARN", &format!("读取电量失败：{e}"));
-                    }
-                }
-            }
-        }
-
-        if let Some(reason) = drop_reason {
-            dev = None;
-            snap = None;
-            link = Link::Offline(reason.clone());
-            schedule = SyncSchedule::new(Instant::now());
-            next_batt = Instant::now();
-            force_read = false;
-            manual_refresh = false;
-            stale = false;
-            sync_error = None;
-            baseline_dirty = false;
-            correction = false;
-            pending.clear();
-            pending_since = None;
-            awaiting.clear();
-            confirm_at = None;
-            confirm_retries = 0;
-            last_open = Instant::now();
-            crate::log::line("WARN", &format!("设备已断开：{reason}"));
-            emit(&tx, &ctx, DeviceMsg::Link(link.clone()));
-            emit(&tx, &ctx, DeviceMsg::Sync(SyncState::default()));
-            emit(
-                &tx,
-                &ctx,
-                DeviceMsg::Write {
-                    pending_confirm: false,
-                    unconfirmed: write_unconfirmed,
-                },
-            );
-            if !unresolved.is_empty() {
-                let items = unresolved
-                    .iter()
-                    .map(|seq| (*seq, CmdOutcome::Unavailable(reason.clone())))
-                    .collect();
-                unresolved.clear();
-                resolve(&tx, &ctx, &mut unresolved, items);
             }
         }
     }
