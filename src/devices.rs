@@ -710,7 +710,6 @@ struct ConnectionState {
     /// 当前是否有打开的驱动；驱动对象本身放在 `Worker::run` 的局部槽里，
     /// 避免设备借用横跨整轮循环。
     connected: bool,
-    snap: Option<Snapshot>,
     link: Link,
     last_open: Instant,
     last_open_error: Option<String>,
@@ -870,7 +869,6 @@ fn run_worker<F>(
         },
         conn: ConnectionState {
             connected: false,
-            snap: None,
             link: Link::Connecting,
             last_open: ago(RETRY_EVERY),
             last_open_error: None,
@@ -907,12 +905,12 @@ where
     F: FnMut() -> Result<Box<dyn Driver>, String>,
 {
     /// 只读当前状态，选出下一步动作；不产生任何副作用。
-    fn next_action(&self, now: Instant, mode: ReadMode) -> NextAction {
+    fn next_action(&self, now: Instant, mode: ReadMode, has_snap: bool) -> NextAction {
         if self.io.abort.load(Ordering::Relaxed) {
             return NextAction::Stop;
         }
         if let Lifecycle::Draining { deadline, .. } = self.lifecycle {
-            let blocked = self.conn.snap.is_none() || self.read.stale || self.write.baseline_dirty;
+            let blocked = !has_snap || self.read.stale || self.write.baseline_dirty;
             let done = self.write.pending.is_empty() && self.write.phase.is_idle();
             if !self.conn.connected
                 || done
@@ -952,7 +950,7 @@ where
         }
 
         if !self.write.pending.is_empty()
-            && self.conn.snap.is_some()
+            && has_snap
             && !self.read.stale
             && !self.write.baseline_dirty
             && guard_ok
@@ -965,7 +963,7 @@ where
             now,
             mode,
             self.read.force_read || self.read.stale,
-            self.conn.snap.is_none(),
+            !has_snap,
         ) {
             if guard_ok {
                 return NextAction::ReadSnapshot;
@@ -990,13 +988,13 @@ where
 
     /// 退出排空收尾：结算未写入命令、标记未确认批次并 flush。
     /// 调用方负责在返回后退出循环。
-    fn finish_shutdown(&mut self, dev: &mut Option<Box<dyn Driver>>) {
+    fn finish_shutdown(&mut self, dev: &mut Option<Box<dyn Driver>>, has_snap: bool) {
         // 通道已关，不会有新命令：pending 里可能还有被通信保护期挡住的
         // 修改，直接退出会静默丢掉。这里继续遵守保护期写完并确认，再
         // flush；预算耗尽或基准不可信时结算成“未写入”，不无限拖住退出。
         let reason = if self.read.stale {
             "设备配置同步异常，命令未写入"
-        } else if self.conn.snap.is_none() {
+        } else if !has_snap {
             "还没读到设备配置，命令未写入"
         } else {
             "上一批写入尚未结算，命令未写入"
@@ -1045,6 +1043,7 @@ where
         // 驱动槽放在局部的意图：设备借用只活一轮循环，后续按阶段拆处理器时
         // 不会与 `&mut self` 互相牵制。
         let mut dev: Option<Box<dyn Driver>> = None;
+        let mut snap: Option<Snapshot> = None;
         loop {
             // 条目已被替换：不再排空写入，尽快让出设备。正常退出不会走这条，
             // 它会带预算排空待写命令。
@@ -1073,9 +1072,9 @@ where
             let now = Instant::now();
 
             let first = if self.lifecycle.is_draining() {
-                match self.next_action(now, mode) {
+                match self.next_action(now, mode, snap.is_some()) {
                     NextAction::FinishShutdown => {
-                        self.finish_shutdown(&mut dev);
+                        self.finish_shutdown(&mut dev, snap.is_some());
                         break;
                     }
                     NextAction::Wait(wait) => {
@@ -1092,7 +1091,7 @@ where
             } else {
                 // recv_timeout 跟着最近的任务期限缩短；浮窗的 900ms 空闲等待不能
                 // 拖慢写后确认。
-                let wait = match self.next_action(now, mode) {
+                let wait = match self.next_action(now, mode, snap.is_some()) {
                     NextAction::Stop => break,
                     NextAction::Wait(wait) => wait.max(Duration::from_millis(1)),
                     // 其余动作表示现在就该执行：用 1ms 超时让循环走到公共执行逻辑。
@@ -1161,7 +1160,7 @@ where
                     Ok(d) => {
                         dev = Some(d);
                         self.conn.connected = true;
-                        self.conn.snap = None;
+                        snap = None;
                         self.conn.link = Link::Connecting;
                         self.read.schedule = SyncSchedule::new(Instant::now());
                         self.read.next_battery = Instant::now();
@@ -1252,7 +1251,7 @@ where
                     // 正常路径下 `dev = None` 会同时清掉 `phase` 和 `snap`，
                     // 所以这里拿不到基准说明状态机被破坏了。也不能 panic：那会把
                     // 整条采集线程连同队列里还没执行的命令一起丢掉。
-                    let Some(target) = self.conn.snap.as_mut() else {
+                    let Some(target) = snap.as_mut() else {
                         let batch = std::mem::take(&mut self.write.awaiting);
                         let results = batch
                             .iter()
@@ -1486,12 +1485,7 @@ where
                 && now >= self.read.guard
                 && !self.read.stale
             {
-                if let Some(target) = self
-                    .conn
-                    .snap
-                    .as_mut()
-                    .filter(|_| !self.write.pending.is_empty())
-                {
+                if let Some(target) = snap.as_mut().filter(|_| !self.write.pending.is_empty()) {
                     did_io = true;
                     let batch = std::mem::take(&mut self.write.pending);
                     self.write.pending_since = None;
@@ -1666,7 +1660,7 @@ where
                 {
                     let reason = if self.read.stale {
                         "设备配置同步异常，命令未写入"
-                    } else if self.conn.snap.is_none() {
+                    } else if snap.is_none() {
                         "还没读到设备配置，命令未写入"
                     } else {
                         "上一批写入尚未结算，命令未写入"
@@ -1701,7 +1695,7 @@ where
                     now,
                     mode,
                     self.read.force_read || self.read.stale,
-                    self.conn.snap.is_none(),
+                    snap.is_none(),
                 );
                 if due {
                     did_io = true;
@@ -1713,7 +1707,7 @@ where
                     }
                     match result {
                         Ok(s) => {
-                            self.conn.snap = Some(s.clone());
+                            snap = Some(s.clone());
                             self.read.schedule.ok(Instant::now());
                             self.read.force_read = false;
                             self.write.baseline_dirty = false;
@@ -1782,7 +1776,7 @@ where
                                         }),
                                     );
                                 }
-                                let next_link = if self.conn.snap.is_some() {
+                                let next_link = if snap.is_some() {
                                     Link::Online
                                 } else {
                                     Link::Connecting
@@ -1834,7 +1828,7 @@ where
             if let Some(reason) = drop_reason {
                 dev = None;
                 self.conn.connected = false;
-                self.conn.snap = None;
+                snap = None;
                 self.conn.link = Link::Offline(reason.clone());
                 self.read.schedule = SyncSchedule::new(Instant::now());
                 self.read.next_battery = Instant::now();
@@ -4078,7 +4072,6 @@ mod tests {
             },
             conn: ConnectionState {
                 connected: false,
-                snap: None,
                 link: Link::Connecting,
                 last_open: Instant::now(),
                 last_open_error: None,
@@ -4114,7 +4107,7 @@ mod tests {
         let worker = selector_worker();
         worker.io.abort.store(true, Ordering::SeqCst);
         assert_eq!(
-            worker.next_action(Instant::now(), ReadMode::Full),
+            worker.next_action(Instant::now(), ReadMode::Full, false),
             NextAction::Stop
         );
     }
@@ -4124,11 +4117,14 @@ mod tests {
         let mut worker = selector_worker();
         worker.conn.last_open = ago(RETRY_EVERY);
         let now = Instant::now();
-        assert_eq!(worker.next_action(now, ReadMode::Full), NextAction::Open);
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full, false),
+            NextAction::Open
+        );
 
         worker.conn.last_open = now;
         assert_eq!(
-            worker.next_action(now, ReadMode::Full),
+            worker.next_action(now, ReadMode::Full, false),
             NextAction::Wait(Duration::from_millis(ReadMode::Full.wait_ms()))
         );
     }
@@ -4146,7 +4142,10 @@ mod tests {
             attempts: 0,
         };
         worker.read.guard = past;
-        assert_eq!(worker.next_action(now, ReadMode::Full), NextAction::Confirm);
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full, false),
+            NextAction::Confirm
+        );
 
         worker.write.phase = WritePhase::AwaitingConfirm {
             retry_at: now + Duration::from_millis(50),
@@ -4154,7 +4153,7 @@ mod tests {
             attempts: 0,
         };
         assert_eq!(
-            worker.next_action(now, ReadMode::Full),
+            worker.next_action(now, ReadMode::Full, false),
             NextAction::Wait(Duration::from_millis(50))
         );
 
@@ -4165,7 +4164,7 @@ mod tests {
         };
         worker.read.guard = now + Duration::from_millis(30);
         assert_eq!(
-            worker.next_action(now, ReadMode::Full),
+            worker.next_action(now, ReadMode::Full, false),
             NextAction::Wait(Duration::from_millis(30))
         );
     }
@@ -4174,7 +4173,6 @@ mod tests {
     fn selector_applies_batch_only_with_clean_baseline() {
         let mut worker = selector_worker();
         worker.conn.connected = true;
-        worker.conn.snap = Some(Snapshot::default());
         worker.read.guard = ago(Duration::from_millis(1));
         worker.write.pending = vec![QueuedCmd {
             seq: 1,
@@ -4182,13 +4180,13 @@ mod tests {
         }];
         let now = Instant::now();
         assert_eq!(
-            worker.next_action(now, ReadMode::Full),
+            worker.next_action(now, ReadMode::Full, true),
             NextAction::ApplyBatch
         );
 
         worker.write.baseline_dirty = true;
         assert_ne!(
-            worker.next_action(now, ReadMode::Full),
+            worker.next_action(now, ReadMode::Full, true),
             NextAction::ApplyBatch
         );
     }
@@ -4200,7 +4198,7 @@ mod tests {
         worker.read.guard = ago(Duration::from_millis(1));
         // 还没有快照，周期读一定到期。
         assert_eq!(
-            worker.next_action(Instant::now(), ReadMode::Full),
+            worker.next_action(Instant::now(), ReadMode::Full, false),
             NextAction::ReadSnapshot
         );
     }
@@ -4209,7 +4207,6 @@ mod tests {
     fn selector_reads_battery_in_battery_only_mode() {
         let mut worker = selector_worker();
         worker.conn.connected = true;
-        worker.conn.snap = Some(Snapshot::default());
         let now = Instant::now();
         worker.read.guard = ago(Duration::from_millis(1));
         worker.read.next_battery = ago(Duration::from_millis(1));
@@ -4217,7 +4214,7 @@ mod tests {
         worker.read.schedule = SyncSchedule::new(now);
         worker.read.schedule.ok(now);
         assert_eq!(
-            worker.next_action(now, ReadMode::BatteryOnly),
+            worker.next_action(now, ReadMode::BatteryOnly, true),
             NextAction::ReadBattery
         );
     }
@@ -4234,19 +4231,18 @@ mod tests {
         assert!(worker.lifecycle.is_draining());
         // 没有设备：没有必要再排空。
         assert_eq!(
-            worker.next_action(now, ReadMode::Full),
+            worker.next_action(now, ReadMode::Full, false),
             NextAction::FinishShutdown
         );
 
         worker.conn.connected = true;
-        worker.conn.snap = Some(Snapshot::default());
         worker.write.pending = vec![QueuedCmd {
             seq: 1,
             cmd: Cmd::Polling(500),
         }];
         worker.read.guard = now + Duration::from_millis(20);
         assert_eq!(
-            worker.next_action(now, ReadMode::Full),
+            worker.next_action(now, ReadMode::Full, true),
             NextAction::Wait(Duration::from_millis(20))
         );
     }
@@ -4256,7 +4252,6 @@ mod tests {
     fn write_phase_matches_confirm_transitions() {
         let mut worker = selector_worker();
         worker.conn.connected = true;
-        worker.conn.snap = Some(Snapshot::default());
         let now = Instant::now();
         let past = ago(Duration::from_millis(1));
         worker.read.guard = past;
@@ -4267,7 +4262,10 @@ mod tests {
             started: past,
             attempts: 0,
         };
-        assert_eq!(worker.next_action(now, ReadMode::Full), NextAction::Confirm);
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full, true),
+            NextAction::Confirm
+        );
 
         // Unconfirmed 之后：纠正阶段同样只能确认，重试次数已计一次。
         worker.write.phase = WritePhase::Correcting {
@@ -4275,7 +4273,10 @@ mod tests {
             started: past,
             attempts: 1,
         };
-        assert_eq!(worker.next_action(now, ReadMode::Full), NextAction::Confirm);
+        assert_eq!(
+            worker.next_action(now, ReadMode::Full, true),
+            NextAction::Confirm
+        );
         assert!(worker.write.phase.is_correcting());
         assert!(!worker.write.phase.is_idle());
         assert_eq!(worker.write.phase.attempts(), 1);
@@ -4287,7 +4288,7 @@ mod tests {
             cmd: Cmd::Polling(500),
         }];
         assert_eq!(
-            worker.next_action(now, ReadMode::Full),
+            worker.next_action(now, ReadMode::Full, true),
             NextAction::ApplyBatch
         );
         assert_eq!(worker.write.phase.retry_at(), None);
