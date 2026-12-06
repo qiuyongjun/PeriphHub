@@ -74,7 +74,17 @@ fn run(args: &[String]) -> Result<(), CliError> {
         }
         Command::Inspect(session, opts) => {
             let report = diagnose::inspect_report(session).map_err(CliError::Failed)?;
-            emit(&report, &opts, human_inspect)
+            // 先完整输出报告，再按 failed 项返回非零；unknown 不算失败。
+            let failed = report.devices.iter().any(|dev| {
+                dev.reads
+                    .as_deref()
+                    .is_some_and(|reads| reads.iter().any(|read| read.status == "failed"))
+            });
+            emit(&report, &opts, human_inspect)?;
+            if failed {
+                return Err(CliError::Failed("只读查询存在失败项，详见上方报告".into()));
+            }
+            Ok(())
         }
     }
 }
