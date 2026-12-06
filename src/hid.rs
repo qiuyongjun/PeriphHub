@@ -694,7 +694,9 @@ fn enumerate_once() -> Result<Vec<HidDevice>, String> {
             .collect();
         normalize_collections(&mut collections);
         let has_config = channel.is_some();
-        let writable = spec.is_some_and(|s| s.writable);
+        // 可写状态取本次实际选中的配置通道。只枚举到普通键鼠集合时
+        // driver=None，注册表声明可写也不能报“可配置”。
+        let writable = channel.is_some_and(|(s, _)| s.writable);
         let evidence = profile
             .map(|p| p.evidence)
             .or_else(|| fallback.map(|f| f.evidence));
