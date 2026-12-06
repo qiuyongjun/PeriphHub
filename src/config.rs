@@ -68,10 +68,23 @@ fn path() -> Option<PathBuf> {
 }
 
 /// 尽力把原文件挪到 `.bak`。返回 true 表示原文件已经安全落盘。
+///
+/// 先把原文件改名成临时备份，成功后再替换旧 `.bak`：原文件被锁、改名
+/// 失败时，上一份恢复副本必须原样保留，不能被“先删旧再改新”顺手清掉。
 fn backup(path: &std::path::Path) -> bool {
     let bak = path.with_extension("json.bak");
-    let _ = std::fs::remove_file(&bak);
-    std::fs::rename(path, bak).is_ok()
+    let staged = path.with_extension("json.bak.tmp");
+    // 临时名只属于上一次没走完的替换；正式 `.bak` 此时仍在。
+    let _ = std::fs::remove_file(&staged);
+    if std::fs::rename(path, &staged).is_err() {
+        return false;
+    }
+    // 新备份已经生成。旧副本删不掉也不影响安全，临时文件同样能恢复。
+    if std::fs::remove_file(&bak).is_err() && bak.exists() {
+        return true;
+    }
+    let _ = std::fs::rename(&staged, &bak);
+    true
 }
 
 pub fn load() -> Config {
@@ -124,4 +137,95 @@ pub fn save(cfg: &Config) -> Result<(), String> {
     let tmp = path.with_extension("json.tmp");
     std::fs::write(&tmp, text).map_err(|e| format!("写入配置失败：{e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("保存配置失败：{e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::backup;
+    use std::path::Path;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use windows_sys::Win32::Foundation::{CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    };
+
+    static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+
+    fn temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "periphhub-config-test-{}-{}",
+            std::process::id(),
+            NEXT_DIR.fetch_add(1, Ordering::Relaxed)
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    struct LockedFile(HANDLE);
+
+    impl Drop for LockedFile {
+        fn drop(&mut self) {
+            unsafe { CloseHandle(self.0) };
+        }
+    }
+
+    /// 以不允许删除共享的方式打开：模拟被其它程序锁定的配置。
+    fn lock_for_backup(path: &Path) -> LockedFile {
+        use std::os::windows::ffi::OsStrExt;
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let handle = unsafe {
+            CreateFileW(
+                wide.as_ptr(),
+                GENERIC_READ,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        };
+        assert_ne!(handle, INVALID_HANDLE_VALUE, "打开测试文件失败");
+        LockedFile(handle)
+    }
+
+    /// 原文件被锁定、改名失败时，已有的 `.bak` 必须原样保留。
+    #[test]
+    fn failed_backup_keeps_the_previous_copy() {
+        let dir = temp_dir();
+        let path = dir.join("config.json");
+        let bak = path.with_extension("json.bak");
+        std::fs::write(&path, b"broken").unwrap();
+        std::fs::write(&bak, b"old-backup").unwrap();
+
+        let locked = lock_for_backup(&path);
+        assert!(!backup(&path), "原文件被锁定时备份必须失败");
+        assert_eq!(
+            std::fs::read(&bak).unwrap(),
+            b"old-backup",
+            "旧恢复副本不能被提前删除"
+        );
+        assert!(path.exists(), "原文件应留在原位");
+
+        drop(locked);
+        assert!(backup(&path), "解除锁定后应能备份");
+        assert_eq!(std::fs::read(&bak).unwrap(), b"broken");
+        assert!(!path.exists());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// 正常替换：新备份生成后旧副本才被换掉。
+    #[test]
+    fn backup_replaces_the_old_copy() {
+        let dir = temp_dir();
+        let path = dir.join("config.json");
+        let bak = path.with_extension("json.bak");
+        std::fs::write(&path, b"new-broken").unwrap();
+        std::fs::write(&bak, b"old-backup").unwrap();
+
+        assert!(backup(&path));
+        assert_eq!(std::fs::read(&bak).unwrap(), b"new-broken");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
