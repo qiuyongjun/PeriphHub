@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 use super::transport::{HidTransport, OverlappedHid, SendError};
 use super::{
     hz_from_interval_ms, interval_ms_from_hz, Access, Caps, Cmd, ConfirmResult, Driver, Limits,
-    Snapshot, WriteError, WriteOutcome,
+    ReadFailure, Snapshot, WriteError, WriteOutcome,
 };
 
 const REPORT_LEN: usize = 20;
@@ -232,8 +232,10 @@ impl Hidpp {
         path: &[u16],
         layout: Option<&'static HidppLayout>,
         limits: Limits,
-    ) -> Result<Hidpp, String> {
-        Self::open_with(path, layout, limits, true, false)
+    ) -> Result<Hidpp, ReadFailure> {
+        let io: Box<dyn HidTransport> =
+            Box::new(OverlappedHid::open_strict(path, REPORT_LEN).map_err(ReadFailure::Failed)?);
+        Self::with_transport(io, layout, limits, true, false)
     }
 
     fn open_with(
@@ -248,11 +250,11 @@ impl Hidpp {
         } else {
             Box::new(OverlappedHid::open(path, REPORT_LEN)?)
         };
-        Self::with_transport(io, layout, limits, read_only, writable)
+        Self::with_transport(io, layout, limits, read_only, writable).map_err(String::from)
     }
 
     /// 只读快照：不补写待落档位、不恢复 DPI（`prefer_pending = false`）。
-    pub fn read_only_snapshot(&mut self) -> Result<Snapshot, String> {
+    pub fn read_only_snapshot(&mut self) -> Result<Snapshot, ReadFailure> {
         read_snapshot(self, false)
     }
 
@@ -278,6 +280,61 @@ impl Hidpp {
         Ok(r.get(4).copied().map(|v| v.min(100)))
     }
 
+    /// 当前板载默认档索引；未读到扇区时为 `None`。只供诊断/自检读取基线。
+    pub fn onboard_default(&self) -> Option<u8> {
+        (!self.stages.is_empty()).then_some(self.default_index)
+    }
+
+    /// 自检恢复用：把板载默认档写回 `idx`，运行态 DPI 由调用方另行恢复。
+    ///
+    /// 返回值只反映“默认档是否已确认落盘”：扇区回读成功、仅提交后的
+    /// 实时 DPI 恢复失败时仍按成功返回，运行态由 `pending_restore` 补偿。
+    pub fn restore_onboard_default(&mut self, idx: u8) -> Result<(), String> {
+        let Some(layout) = self.layout else {
+            return Err("没有已验证的板载布局，无法恢复默认档".into());
+        };
+        if idx as usize >= layout.stages {
+            return Err(format!("默认档位 {idx} 超出布局范围"));
+        }
+        // 用待保存状态标记这次写默认档：扇区回读成功时 update_profile 会清掉
+        // 它；仍然留着就说明没有确认落盘，不能把失败报成成功。
+        self.pending_default = Some(idx);
+        let result = self.update_profile(layout, |data| {
+            if data[layout.default_index_at] == idx {
+                return false;
+            }
+            data[layout.default_index_at] = idx;
+            true
+        });
+        match result {
+            Ok(()) => {
+                self.pending_default = None;
+                self.clear_save_failure();
+                Ok(())
+            }
+            Err(e) if self.pending_default.is_none() => {
+                // 扇区已经落盘，只是实时 DPI 恢复失败：持久化基线已达成。
+                crate::log::line(
+                    "WARN",
+                    &format!("恢复默认档后运行态 DPI 未恢复：{}", e.message()),
+                );
+                Ok(())
+            }
+            Err(e) => Err(e.message().to_string()),
+        }
+    }
+
+    /// 把传感器放回提交前的实时值并回读确认；自检恢复也走这里。
+    pub fn restore_live_dpi(&mut self, live: u16) -> Result<(), String> {
+        let Some(fi) = self.f_dpi else {
+            return Ok(());
+        };
+        if self.read_dpi(fi)? == live {
+            return Ok(());
+        }
+        self.set_current_dpi(live)
+    }
+
     /// 用任意传输实现构造驱动：生产走 `open`，测试注入假实现。
     fn with_transport(
         io: Box<dyn HidTransport>,
@@ -285,7 +342,7 @@ impl Hidpp {
         limits: Limits,
         read_only: bool,
         writable: bool,
-    ) -> Result<Hidpp, String> {
+    ) -> Result<Hidpp, ReadFailure> {
         let mut dev = Hidpp {
             io,
             dev_idx: 0,
@@ -313,9 +370,9 @@ impl Hidpp {
             writable,
             sw_id: SW_ID,
         };
-        dev.dev_idx = dev
-            .find_device()
-            .ok_or_else(|| "接收器上没有设备应答（鼠标可能已关机或休眠）".to_string())?;
+        dev.dev_idx = dev.find_device().ok_or_else(|| {
+            ReadFailure::NoResponse("接收器上没有设备应答（鼠标可能已关机或休眠）".into())
+        })?;
         // 功能发现失败（超时/错误帧）不能当成“没有这个功能”：那是暂时性
         // 通信问题，交给上层重连；只有设备明确回索引 0 才算不支持。
         dev.f_name = dev.feature(F_DEVICE_NAME)?;
@@ -348,7 +405,10 @@ impl Hidpp {
             // 首次读扇区可能碰上设备刚休眠；不降级布局，下一次 snapshot
             // 会再试。错误至少留一条日志，别让它静默消失。
             if let Err(e) = dev.load_profile(l) {
-                crate::log::line("WARN", &format!("读取板载配置失败（将由轮询重试）：{e}"));
+                crate::log::line(
+                    "WARN",
+                    &format!("读取板载配置失败（将由轮询重试）：{}", e.message()),
+                );
             }
         } else {
             // 未验证型号没有可信的传感器范围；当前 DPI 不是持久配置。
@@ -418,9 +478,14 @@ impl Hidpp {
             // feature and function we asked for. 同一 feature 下不同功能的
             // 迟到应答（例如上一次读扇区）不能被当成当前请求的结果。
             //
+            // 错误帧的请求回显位置不同：`[3]` 是出错的 feature，`[4]` 是
+            // function/SWID（见 docs/logitech-g304.md 的真机记录）。不回显
+            // 匹配会让另一请求的迟到错误中止当前查询，甚至把已经发出的
+            // 写入误判成 Rejected。
+            //
             // SW_ID 是请求方自己的编号：接收器上可能同时有别家软件在说话，
-            // 用它再把别人的应答挡掉一层（错误帧不比对：它只用来报错，
-            // 宁可多接一条也不要漏掉真正的失败）。
+            // 用它再把别人的应答挡掉一层。`zeroed_reply_swid` 的型号（G304）
+            // 实测应答 swid 被清零，沿用 `match_swid=false` 的兼容策略。
             let short = buf.len() < REPORT_LEN;
             let same_device = buf.get(1) == frame.get(1);
             let is_error = buf.get(2) == Some(&0xFF);
@@ -430,16 +495,23 @@ impl Hidpp {
             let same_feature = buf.get(2) == Some(&want_feature);
             let same_func = buf.get(3).map(|b| b & 0xF0) == Some(frame[3] & 0xF0);
             let same_sw = !self.match_swid || buf.get(3).map(|b| b & 0x0F) == Some(frame[3] & 0x0F);
+            let error_echoes = complete_error
+                && buf.get(3) == Some(&want_feature)
+                && buf.get(4).map(|b| b & 0xF0) == Some(frame[3] & 0xF0)
+                && (!self.match_swid || buf.get(4).map(|b| b & 0x0F) == Some(frame[3] & 0x0F));
             let accept = same_device
-                && (complete_error || (!is_error && same_feature && same_func && same_sw));
+                && (error_echoes || (!is_error && same_feature && same_func && same_sw));
             // 在过滤前记录并标注结果：短帧、迟到帧和错误帧本身就是排查
             // “设备没反应/值不对”的证据，只留最终接受的应答会丢掉现场。
             let outcome = if !same_device {
                 "other-device"
-            } else if complete_error {
+            } else if accept && is_error {
                 "error"
-            } else if is_error || short {
+            } else if is_error && !complete_error {
                 // 被截断的错误帧按 short 记：它既不是完整错误，也不是应答。
+                "short"
+            } else if short {
+                // 长度不足的普通帧即使头部匹配也不能当成完整应答。
                 "short"
             } else if accept {
                 "accepted"
@@ -506,27 +578,29 @@ impl Hidpp {
     /// Feature index of `id`, or `None` when the device explicitly says it does
     /// not have it. 通信失败返回 `Err`：超时和错误帧是暂时性问题，不能让它
     /// 变成“本次会话永远没有 DPI/回报率/电量”。
-    fn feature(&mut self, id: u16) -> Result<Option<u8>, String> {
+    fn feature(&mut self, id: u16) -> Result<Option<u8>, ReadFailure> {
         let Some(r) = self.call(0x00, 0, &id.to_be_bytes())? else {
-            return Err(format!("查询功能 0x{id:04X} 超时"));
+            return Err(ReadFailure::NoResponse(format!("查询功能 0x{id:04X} 超时")));
         };
         match r.get(4).copied() {
             // 索引 0 = 设备明确表示没有这个功能。
             Some(0) => Ok(None),
             Some(idx) => Ok(Some(idx)),
             // 短帧是协议异常，不能当成“不支持”缓存一整个会话。
-            None => Err(format!("查询功能 0x{id:04X} 的应答过短")),
+            None => Err(ReadFailure::Failed(format!(
+                "查询功能 0x{id:04X} 的应答过短"
+            ))),
         }
     }
 
     /// 板载配置信息页里的扇区大小（G304 为 0x00FF）。读不到或不是 255 时
     /// 不能套用本驱动的扇区布局。超时向上传播，避免一次休眠把布局降级。
-    fn onboard_sector_size(&mut self) -> Result<Option<u16>, String> {
+    fn onboard_sector_size(&mut self) -> Result<Option<u16>, ReadFailure> {
         let Some(fi) = self.f_onboard else {
             return Ok(None);
         };
         let Some(r) = self.call(fi, 0, &[])? else {
-            return Err("读取板载配置信息超时".into());
+            return Err(ReadFailure::NoResponse("读取板载配置信息超时".into()));
         };
         if r.len() < 13 {
             return Ok(None);
@@ -542,7 +616,7 @@ impl Hidpp {
     /// 验证的唯一依据——验证不过就悄悄降级成“只能改当前 DPI”，一次通信
     /// 抖动换来整个会话不能写扇区。所以先立刻重试一次（偶发情况很便宜地
     /// 就能救回来），仍然短就按 `feature()` 的口径向上报错。
-    fn read_name(&mut self, feature: u8) -> Result<String, String> {
+    fn read_name(&mut self, feature: u8) -> Result<String, ReadFailure> {
         // 整个名字共用一个预算：长度字节由设备给出，不能让它把 open/复核
         // 拖上几十秒。
         let deadline = Instant::now() + Duration::from_millis(NAME_BUDGET_MS);
@@ -551,16 +625,16 @@ impl Hidpp {
             head = self.name_call(feature, 0, &[], deadline)?;
         }
         let Some(head) = head else {
-            return Err("读取设备名超时".into());
+            return Err(ReadFailure::NoResponse("读取设备名超时".into()));
         };
         // 长度 0 是设备明确说“没有名字”（和 `feature()` 里的索引 0 同理），
         // 属于有效答复；帧短到没有这个字节才是异常。
         let Some(&len) = head.get(4) else {
-            return Err("读取设备名的应答过短".into());
+            return Err(ReadFailure::Failed("读取设备名的应答过短".into()));
         };
         let len = len as usize;
         if len > NAME_MAX {
-            return Err(format!("设备名长度异常（{len} 字节）"));
+            return Err(ReadFailure::Failed(format!("设备名长度异常（{len} 字节）")));
         }
         let mut bytes = Vec::with_capacity(len);
         let mut off = 0usize;
@@ -570,12 +644,12 @@ impl Hidpp {
                 r = self.name_call(feature, 1, &[off as u8], deadline)?;
             }
             let Some(r) = r else {
-                return Err("读取设备名超时".into());
+                return Err(ReadFailure::NoResponse("读取设备名超时".into()));
             };
             // 截断的分片同样过不了 `supports_name`，结果一样是静默降级，
             // 只是更难查，所以不 break，直接报错。
             let Some(chunk) = r.get(4..7) else {
-                return Err("读取设备名的分片应答过短".into());
+                return Err(ReadFailure::Failed("读取设备名的分片应答过短".into()));
             };
             bytes.extend_from_slice(chunk);
             off += 3;
@@ -591,13 +665,13 @@ impl Hidpp {
         func: u8,
         params: &[u8],
         deadline: Instant,
-    ) -> Result<Option<Vec<u8>>, String> {
+    ) -> Result<Option<Vec<u8>>, ReadFailure> {
         let left = deadline.saturating_duration_since(Instant::now());
         if left.is_zero() {
-            return Err("读取设备名超时".into());
+            return Err(ReadFailure::NoResponse("读取设备名超时".into()));
         }
         let ms = (left.as_millis() as u32).clamp(1, TIMEOUT_MS);
-        self.call_within(feature, func, params, ms)
+        Ok(self.call_within(feature, func, params, ms)?)
     }
 
     /// 周期性核对接收器上报的设备名。
@@ -656,12 +730,12 @@ impl Hidpp {
         self.check_identity(pending);
     }
 
-    fn read_dpi(&mut self, feature: u8) -> Result<u16, String> {
+    fn read_dpi(&mut self, feature: u8) -> Result<u16, ReadFailure> {
         let r = self
             .call(feature, 2, &[0])?
-            .ok_or_else(|| "读取 DPI 超时".to_string())?;
+            .ok_or_else(|| ReadFailure::NoResponse("读取 DPI 超时".into()))?;
         if r.len() < 7 {
-            return Err("DPI 应答过短".into());
+            return Err(ReadFailure::Failed("DPI 应答过短".into()));
         }
         Ok(u16::from_be_bytes([r[5], r[6]]))
     }
@@ -671,7 +745,7 @@ impl Hidpp {
     /// Reads the control sector and returns the sector of the first enabled
     /// profile. The table is `sector(2, BE) + enabled + pad`, ended by 0xFFFF.
     /// 读失败向上传播：暂时性通信错误不能让布局在整个会话里降级。
-    fn find_profile_sector(&mut self, layout: &HidppLayout) -> Result<Option<u16>, String> {
+    fn find_profile_sector(&mut self, layout: &HidppLayout) -> Result<Option<u16>, ReadFailure> {
         let Some(fi) = self.f_onboard else {
             return Ok(None);
         };
@@ -695,7 +769,7 @@ impl Hidpp {
         layout: &HidppLayout,
         fi: u8,
         sector: u16,
-    ) -> Result<Vec<u8>, String> {
+    ) -> Result<Vec<u8>, ReadFailure> {
         let mut out = Vec::with_capacity(layout.sector_len);
         let deadline = Instant::now() + Duration::from_millis(SECTOR_BUDGET_MS);
         for off in sector_read_offsets(layout) {
@@ -707,7 +781,7 @@ impl Hidpp {
             };
             let left = deadline.saturating_duration_since(Instant::now());
             if left.is_zero() {
-                return Err("读取配置扇区超时".into());
+                return Err(ReadFailure::NoResponse("读取配置扇区超时".into()));
             }
             let ms = (left.as_millis() as u32).clamp(1, TIMEOUT_MS);
             let r = self
@@ -717,7 +791,7 @@ impl Hidpp {
                     &[hi(sector), lo(sector), hi(off as u16), lo(off as u16)],
                     ms,
                 )?
-                .ok_or_else(|| timeout.to_string())?;
+                .ok_or_else(|| ReadFailure::NoResponse(timeout.to_string()))?;
             // 尾读开头与上一块重叠的字节已经在 `out` 里了。
             let from = if tail { 4 + layout.tail_overlap } else { 4 };
             let short = if tail {
@@ -725,7 +799,10 @@ impl Hidpp {
             } else {
                 "配置扇区应答过短"
             };
-            out.extend_from_slice(r.get(from..REPORT_LEN).ok_or(short)?);
+            out.extend_from_slice(
+                r.get(from..REPORT_LEN)
+                    .ok_or_else(|| ReadFailure::Failed(short.into()))?,
+            );
         }
         debug_assert_eq!(out.len(), layout.sector_len);
         Ok(out)
@@ -799,10 +876,10 @@ impl Hidpp {
         }
     }
 
-    fn load_profile(&mut self, layout: &HidppLayout) -> Result<(), String> {
+    fn load_profile(&mut self, layout: &HidppLayout) -> Result<(), ReadFailure> {
         let (fi, sector) = match (self.f_onboard, self.profile_sector) {
             (Some(fi), Some(s)) => (fi, s),
-            _ => return Err("设备没有板载配置".into()),
+            _ => return Err(ReadFailure::Failed("设备没有板载配置".into())),
         };
         let data = self.read_sector(layout, fi, sector)?;
         let profile = parse_profile(&data, layout);
@@ -827,7 +904,7 @@ impl Hidpp {
         // 写入风险，还会触发只读恢复流程。
         let mut data = self
             .read_sector(layout, fi, sector)
-            .map_err(WriteError::Rejected)?;
+            .map_err(|e| WriteError::Rejected(e.message().to_string()))?;
         // 写入是整扇区覆盖：读回的数据一旦损坏，重算 CRC 只会把它“洗白”，
         // 再把坏数据连同其他字段一起写进设备。所以先验证原 CRC，不匹配就
         // 拒绝这次写入。
@@ -864,7 +941,10 @@ impl Hidpp {
         // 读不到实时 DPI 就不知道这次提交会不会改掉传感器：宁可拒绝写入，
         // 也不能在运行态未知的情况下提交扇区还报成功。
         let live = match self.f_dpi {
-            Some(fi) => Some(self.read_dpi(fi).map_err(WriteError::Rejected)?),
+            Some(fi) => Some(
+                self.read_dpi(fi)
+                    .map_err(|e| WriteError::Rejected(e.message().to_string()))?,
+            ),
             None => None,
         };
         stamp_crc(&mut data);
@@ -892,10 +972,13 @@ impl Hidpp {
         // 分不清）。这里回读改动块，用设备自己的数据判定落盘。
         let readback = self.verify_sector(layout, fi, sector, &before, &data);
         if readback.is_ok() {
-            if let Some(idx) = carried {
-                self.default_index = idx;
+            // 回读通过说明扇区里的默认档已经是 data 里的值。这个值可能来自
+            // 本次编辑（`flush_default_stage`），也可能来自 `carry_pending_stage`；
+            // 两种情况下持久化都已确认，不能再报“尚未保存”。
+            let stored_default = data[layout.default_index_at];
+            self.default_index = stored_default;
+            if self.pending_default == Some(stored_default) {
                 self.pending_default = None;
-                // 档位已随本次扇区写入落盘，之前的“尚未保存”失败状态一并清掉。
                 self.clear_save_failure();
             }
         }
@@ -1040,17 +1123,6 @@ impl Hidpp {
         self.set_current_dpi(value)
     }
 
-    /// 提交扇区后把传感器放回提交前的实时值，并回读确认。
-    fn restore_live_dpi(&mut self, live: u16) -> Result<(), String> {
-        let Some(fi) = self.f_dpi else {
-            return Ok(());
-        };
-        if self.read_dpi(fi)? == live {
-            return Ok(());
-        }
-        self.set_current_dpi(live)
-    }
-
     /// 把用户最后选中的档位写回设备扇区。
     ///
     /// 只在"下一次周期读取"时调用，而不是每次点档位都调：写一次意味着读回
@@ -1073,14 +1145,25 @@ impl Hidpp {
             self.clear_save_failure();
             return Ok(());
         }
-        self.update_profile(layout, |data| {
+        let result = self.update_profile(layout, |data| {
             if data[layout.default_index_at] == idx {
                 return false;
             }
             data[layout.default_index_at] = idx;
             true
-        })
-        .map_err(|e| e.message().to_string())?;
+        });
+        match result {
+            Ok(()) => {}
+            // 扇区回读成功、只有提交后的实时 DPI 没恢复：持久化目标已达成，
+            // 运行态由 `pending_restore` 补偿，不能把这次保存报成失败。
+            Err(e) if self.pending_default.is_none() => {
+                crate::log::line(
+                    "WARN",
+                    &format!("默认档已保存，但恢复实时 DPI 失败：{}", e.message()),
+                );
+            }
+            Err(e) => return Err(e.message().to_string()),
+        }
         self.default_index = idx;
         self.pending_default = None;
         self.clear_save_failure();
@@ -1303,10 +1386,12 @@ pub fn crc16(data: &[u8]) -> u16 {
 ///
 /// 不能用于写后确认以外的“顺手补写”场景：这个函数本身不补 DPI、不落档位。
 /// `prefer_pending` 只影响“当前档位”的推断，不会向设备发写命令。
-fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, String> {
+fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, ReadFailure> {
     dev.check_identity(false);
     if dev.identity_mismatch {
-        return Err("接收器上的设备已更换，请重新插拔接收器".into());
+        return Err(ReadFailure::Failed(
+            "接收器上的设备已更换，请重新插拔接收器".into(),
+        ));
     }
     let caps = dev.current_caps();
     if let Some(layout) = dev.layout {
@@ -1379,7 +1464,7 @@ impl Driver for Hidpp {
             self.settle_pending_restore();
             self.settle_default_stage();
         }
-        read_snapshot(self, true)
+        read_snapshot(self, true).map_err(String::from)
     }
 
     fn battery(&mut self) -> Result<Option<u8>, String> {
@@ -1672,7 +1757,7 @@ impl Driver for Hidpp {
     /// 通过 `Snapshot::save_error` 单独上报。所以这里只能返回
     /// [`ConfirmResult::ReadOnly`]——它是只读刷新，绝不能冒称已确认持久化。
     fn confirm(&mut self, snap: &mut Snapshot) -> Result<ConfirmResult, String> {
-        *snap = read_snapshot(self, false)?;
+        *snap = read_snapshot(self, false).map_err(String::from)?;
         Ok(ConfirmResult::ReadOnly)
     }
 
@@ -2206,14 +2291,15 @@ mod tests {
         vec![0x11, 1, F_NAME, 0]
     }
 
-    /// 完整错误帧：`params[0]` 是出错的功能，`params[1]` 是错误码。
-    fn error_frame(feature: u8, code: u8) -> Vec<u8> {
+    /// 完整错误帧：`[3]` 回显出错的 feature，`[4]` 是 function/SWID，
+    /// `[5]` 是错误码（与 docs/logitech-g304.md 的真机记录一致）。
+    fn error_frame(feature: u8, func: u8, swid: u8, code: u8) -> Vec<u8> {
         let mut f = vec![0u8; REPORT_LEN];
         f[0] = 0x11;
         f[1] = 1;
         f[2] = 0xFF;
-        f[3] = 0x0B; // func 0 + swid 11；错误帧本来就不比对 swid。
-        f[4] = feature;
+        f[3] = feature;
+        f[4] = (func << 4) | swid;
         f[5] = code;
         f
     }
@@ -2262,7 +2348,7 @@ mod tests {
         let (io, _) = ScriptIo::script(vec![Some(stub_frame()), Some(stub_frame())]);
         let mut dev = hidpp_with(io);
         let err = dev.read_name(F_NAME).unwrap_err();
-        assert!(err.contains("过短"), "{err}");
+        assert!(err.message().contains("过短"), "{err:?}");
     }
 
     /// 截断的错误帧只是半条应答：不能把缺失的错误码当成 0 而提前结束
@@ -2275,7 +2361,7 @@ mod tests {
             Some(vec![0x11, 1, 0xFF]),
             // 5 字节：有功能索引，但错误码还没到。
             Some(vec![0x11, 1, 0xFF, 0x0B, F_NAME]),
-            Some(error_frame(F_NAME, 0x03)),
+            Some(error_frame(F_NAME, 0, 0x0B, 0x03)),
         ]);
         let mut dev = hidpp_with(io);
         let err = dev.call_within(F_NAME, 0, &[], 100).unwrap_err();
@@ -2286,6 +2372,51 @@ mod tests {
         assert_eq!(ins[0].outcome, Some("short"), "截断错误帧不能标 error");
         assert_eq!(ins[1].outcome, Some("short"), "截断错误帧不能标 error");
         assert_eq!(ins[2].outcome, Some("error"), "完整错误帧才标 error");
+    }
+
+    /// 另一请求的迟到错误帧不能提前结束当前查询；当前请求的有效应答随后
+    /// 到达时必须被接受。
+    #[test]
+    fn late_error_for_another_request_is_ignored() {
+        crate::driver::trace::begin();
+        let (io, _) = ScriptIo::script(vec![
+            // feature 不同。
+            Some(error_frame(0x09, 0, 0x0B, 0x05)),
+            // feature 相同、function 不同。
+            Some(error_frame(F_NAME, 1, 0x0B, 0x06)),
+            Some(name_frame(0, &[4])),
+        ]);
+        let mut dev = hidpp_with(io);
+        let r = dev
+            .call_within(F_NAME, 0, &[], 100)
+            .expect("查询不能失败")
+            .expect("必须等到当前请求的应答");
+        assert_eq!(r[2], F_NAME, "接受的是当前请求的应答");
+
+        let (frames, _) = crate::driver::trace::take();
+        let outcomes: Vec<_> = frames
+            .iter()
+            .filter(|f| f.dir == "in")
+            .map(|f| f.outcome)
+            .collect();
+        assert_eq!(outcomes, [Some("stale"), Some("stale"), Some("accepted")]);
+    }
+
+    /// 严格校验 swid 的型号上，同 feature/function 但 swid 不同的错误帧
+    /// 同样不属于当前请求。
+    #[test]
+    fn error_echo_must_match_swid_when_the_model_checks_it() {
+        // 严格型号的普通应答也要回显 swid；这里构造首条请求（swid 0x0B）的应答。
+        let mut valid = name_frame(0, &[4]);
+        valid[3] = 0x0B;
+        let (io, _) = ScriptIo::script(vec![Some(error_frame(F_NAME, 0, 0x01, 0x05)), Some(valid)]);
+        let mut dev = hidpp_with(io);
+        dev.match_swid = true;
+        let r = dev
+            .call_within(F_NAME, 0, &[], 100)
+            .expect("查询不能失败")
+            .expect("swid 不匹配的错误帧必须被丢弃");
+        assert_eq!(r[2], F_NAME);
     }
 
     /// 只有截断错误帧时应按无应答处理，而不是报“错误 0x00”。
@@ -2314,7 +2445,7 @@ mod tests {
     /// 完整错误帧仍然要按“已拒绝”结算，别为了过滤截断帧把真实拒绝吞掉。
     #[test]
     fn complete_error_frame_still_rejects_a_write() {
-        let (io, _) = ScriptIo::script(vec![Some(error_frame(7, 0x02))]);
+        let (io, _) = ScriptIo::script(vec![Some(error_frame(7, 6, 0x0B, 0x02))]);
         let mut dev = hidpp_with(io);
         let err = dev
             .begin_sector_write(7, &[0, 1, 0, 0, 0, 255])
@@ -2349,7 +2480,7 @@ mod tests {
         ]);
         let mut dev = hidpp_with(io);
         let err = dev.read_name(F_NAME).unwrap_err();
-        assert!(err.contains("分片"), "{err}");
+        assert!(err.message().contains("分片"), "{err:?}");
     }
 
     /// 长度 0 是设备明确答复“没有名字”（等同于没有该功能），是有效结果，

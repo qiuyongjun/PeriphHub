@@ -64,6 +64,45 @@ impl WriteError {
     }
 }
 
+/// 只读查询失败的两类原因。
+///
+/// 诊断报告和 CLI 退出码必须区分“设备没应答”（可能休眠/关机，结果未知，
+/// 不算失败）和“明确失败”（打开失败、协议错误、设备拒绝等）。错误类型
+/// 一路从驱动传到这里，不再靠错误文案里的中文子串猜。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ReadFailure {
+    /// 期限内没有收到应答：结果未知。
+    NoResponse(String),
+    /// 明确的打开、协议或 I/O 错误。
+    Failed(String),
+}
+
+impl ReadFailure {
+    pub fn message(&self) -> &str {
+        match self {
+            Self::NoResponse(m) | Self::Failed(m) => m,
+        }
+    }
+
+    pub fn no_response(&self) -> bool {
+        matches!(self, Self::NoResponse(_))
+    }
+}
+
+/// 普通字符串错误默认按“明确失败”处理；只有确知超时的调用点才构造
+/// `NoResponse`。
+impl From<String> for ReadFailure {
+    fn from(message: String) -> Self {
+        Self::Failed(message)
+    }
+}
+
+impl From<ReadFailure> for String {
+    fn from(failure: ReadFailure) -> Self {
+        failure.message().to_string()
+    }
+}
+
 /// 只读确认的结果。`snap` 不论哪种成功结果都应按设备实际值更新。
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ConfirmResult {

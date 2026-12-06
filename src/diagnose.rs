@@ -14,7 +14,7 @@ use serde_json::json;
 
 use crate::driver::{
     fallback, profile, trace, DeviceType, Hidpp, HidppLayout, Limits, Protocol, Rapoo, RapooLayout,
-    Snapshot,
+    ReadFailure, Snapshot,
 };
 use crate::hid::{self, ConnectionType, HidDevice};
 
@@ -173,16 +173,32 @@ impl ReadEntry {
         }
     }
 
-    /// 超时/无应答保留为“未知”，其它错误才算失败。
-    fn from_error(field: &'static str, error: String) -> Self {
-        let unknown = ["超时", "无应答", "没有应答", "未应答"]
-            .iter()
-            .any(|k| error.contains(k));
+    /// 无应答（设备可能休眠/关机）：结果未知，不算失败。
+    fn unknown(field: &'static str, reason: &str) -> Self {
         Self {
             field,
-            status: if unknown { "unknown" } else { "failed" },
+            status: "unknown",
             value: None,
-            error: Some(error),
+            error: Some(reason.to_string()),
+        }
+    }
+
+    /// 明确的打开、协议或 I/O 错误。
+    fn failed(field: &'static str, reason: String) -> Self {
+        Self {
+            field,
+            status: "failed",
+            value: None,
+            error: Some(reason),
+        }
+    }
+
+    /// 驱动把“没有应答”和“明确失败”分开上报，这里不再猜错误文案。
+    fn from_failure(field: &'static str, failure: ReadFailure) -> Self {
+        if failure.no_response() {
+            Self::unknown(field, failure.message())
+        } else {
+            Self::failed(field, failure.message().to_string())
         }
     }
 }
@@ -428,20 +444,17 @@ fn read_rapoo(dev: &HidDevice, layout: &'static RapooLayout, limits: Limits) -> 
     let mut out = Vec::new();
     let mut driver = match Rapoo::open_read_only(&dev.path, layout, limits) {
         Ok(driver) => driver,
-        Err(e) => return vec![ReadEntry::from_error("open", e)],
+        Err(e) => return vec![ReadEntry::from_failure("open", e)],
     };
     match driver.read_only_snapshot() {
         Ok(snap) => push_snapshot(&mut out, &snap),
-        Err(e) => out.push(ReadEntry::from_error("snapshot", e)),
+        Err(e) => out.push(ReadEntry::from_failure("snapshot", e)),
     }
     if layout.caps.battery.read {
         match driver.read_only_battery() {
             Ok(Some(level)) => out.push(ReadEntry::ok("battery", json!(level))),
-            Ok(None) => out.push(ReadEntry::from_error(
-                "battery",
-                "设备未返回有效电量".into(),
-            )),
-            Err(e) => out.push(ReadEntry::from_error("battery", e)),
+            Ok(None) => out.push(ReadEntry::unknown("battery", "设备未返回有效电量")),
+            Err(e) => out.push(ReadEntry::from_failure("battery", e)),
         }
     } else {
         out.push(ReadEntry::unsupported("battery", "该型号不读取电量"));
@@ -457,20 +470,17 @@ fn read_hidpp(
     let mut out = Vec::new();
     let mut driver = match Hidpp::open_read_only(&dev.path, layout, limits) {
         Ok(driver) => driver,
-        Err(e) => return vec![ReadEntry::from_error("open", e)],
+        Err(e) => return vec![ReadEntry::from_failure("open", e)],
     };
     match driver.read_only_snapshot() {
         Ok(snap) => push_snapshot(&mut out, &snap),
-        Err(e) => out.push(ReadEntry::from_error("snapshot", e)),
+        Err(e) => out.push(ReadEntry::from_failure("snapshot", e)),
     }
     if driver.has_battery_feature() {
         match driver.read_only_battery() {
             Ok(Some(level)) => out.push(ReadEntry::ok("battery", json!(level))),
-            Ok(None) => out.push(ReadEntry::from_error(
-                "battery",
-                "设备未应答电量查询".into(),
-            )),
-            Err(e) => out.push(ReadEntry::from_error("battery", e)),
+            Ok(None) => out.push(ReadEntry::unknown("battery", "设备未应答电量查询")),
+            Err(e) => out.push(ReadEntry::failed("battery", e)),
         }
     } else {
         out.push(ReadEntry::unsupported("battery", "设备没有电量功能"));
@@ -725,13 +735,19 @@ mod tests {
         assert_eq!(reads[0].status, "skipped");
     }
 
-    /// 超时归“未知”，其它错误归“失败”，两者在报告里可区分。
+    /// 无应答归“未知”，明确错误归“失败”，两者在报告里可区分。
     #[test]
-    fn timeouts_are_unknown_not_failed() {
-        let timeout = ReadEntry::from_error("battery", "读取超时".into());
+    fn no_response_is_unknown_and_explicit_errors_are_failed() {
+        let timeout = ReadEntry::from_failure(
+            "battery",
+            ReadFailure::NoResponse("接收器上没有设备应答（鼠标可能已关机或休眠）".into()),
+        );
         assert_eq!(timeout.status, "unknown");
-        let broken = ReadEntry::from_error("battery", "设备返回错误 0x01".into());
+        let broken =
+            ReadEntry::from_failure("battery", ReadFailure::Failed("设备返回错误 0x01".into()));
         assert_eq!(broken.status, "failed");
+        let open = ReadEntry::failed("open", "打开设备失败".into());
+        assert_eq!(open.status, "failed");
     }
 
     /// 快照只输出能力位允许读取的字段，顺序稳定。

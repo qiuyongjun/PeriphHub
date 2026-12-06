@@ -15,8 +15,8 @@ use std::time::{Duration, Instant};
 
 use super::transport::{BlockingHid, HidTransport};
 use super::{
-    hz_from_interval_ms, interval_ms_from_hz, Caps, Cmd, ConfirmResult, Driver, Limits, Snapshot,
-    WriteError, WriteOutcome,
+    hz_from_interval_ms, interval_ms_from_hz, Caps, Cmd, ConfirmResult, Driver, Limits,
+    ReadFailure, Snapshot, WriteError, WriteOutcome,
 };
 
 const RID: u8 = 0xBA;
@@ -311,7 +311,7 @@ impl Rapoo {
         path: &[u16],
         layout: &'static RapooLayout,
         limits: Limits,
-    ) -> Result<Rapoo, String> {
+    ) -> Result<Rapoo, ReadFailure> {
         Self::with_io(
             BlockingHid::open_strict(path, RID, REPORT_LEN)?,
             layout,
@@ -319,6 +319,7 @@ impl Rapoo {
             true,
             false,
         )
+        .map_err(ReadFailure::Failed)
     }
 
     fn with_io(
@@ -353,7 +354,7 @@ impl Rapoo {
         })
     }
 
-    fn xfer(&mut self, frame: &[u8; 32], reply: Reply) -> Result<[u8; 32], String> {
+    fn xfer(&mut self, frame: &[u8; 32], reply: Reply) -> Result<[u8; 32], ReadFailure> {
         let read = reply == Reply::Read;
         let addr = u32::from_le_bytes([frame[4], frame[5], frame[6], frame[7]]);
         let len = frame[3] as usize;
@@ -367,7 +368,13 @@ impl Rapoo {
             // 否则按 at_ms 还原时延会把两次尝试合并成一次慢应答。
             // 写入帧也记（诊断会话本身不会写，出现即异常证据）。
             crate::driver::trace::push("out", frame);
-            self.io.send(frame).map_err(|e| e.message().to_string())?;
+            self.io.send(frame).map_err(|e| {
+                if e.timed_out() {
+                    ReadFailure::NoResponse(e.message().to_string())
+                } else {
+                    ReadFailure::Failed(e.message().to_string())
+                }
+            })?;
             let prev = self.last.get();
             // 上一次成功应答也是同地址同长度的读：此时"内容没变"是正常
             // 结果，不是过期回放。
@@ -392,7 +399,7 @@ impl Rapoo {
                         sleep(Duration::from_millis(1));
                         continue;
                     }
-                    Err(e) => return Err(e),
+                    Err(e) => return Err(ReadFailure::Failed(e)),
                 };
                 let resp = match <[u8; 32]>::try_from(resp) {
                     Ok(resp) => resp,
@@ -425,7 +432,7 @@ impl Rapoo {
                     2 => crate::driver::trace::push_in(&resp, "busy"),
                     other => {
                         crate::driver::trace::push_in(&resp, "error");
-                        return Err(format!("设备返回状态 0x{other:02x}"));
+                        return Err(ReadFailure::Failed(format!("设备返回状态 0x{other:02x}")));
                     }
                 }
                 // 有些传输实现会立即回放缓冲区；留 1ms 防止保护期内的空转。
@@ -434,7 +441,7 @@ impl Rapoo {
             // 本轮超时：设备可能补发上一条应答，先丢弃一帧再重试/返回。
             self.discard_late_reply();
         }
-        Err("设备无响应（超时）".into())
+        Err(ReadFailure::NoResponse("设备无响应（超时）".into()))
     }
 
     /// 超时后短暂等待并丢弃一帧迟到应答，避免它被下一条请求误收。
@@ -447,19 +454,21 @@ impl Rapoo {
         }
     }
 
-    fn read(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, String> {
+    fn read(&mut self, addr: u32, len: usize) -> Result<Vec<u8>, ReadFailure> {
         let f = read_frame(addr, len)?;
         let r = self.xfer(&f, Reply::Read)?;
         Ok(r[4..4 + len].to_vec())
     }
 
     fn write_raw(&mut self, addr: u32, data: &[u8]) -> Result<(), String> {
-        self.xfer(&write_frame(addr, data)?, Reply::Write)?;
+        self.xfer(&write_frame(addr, data)?, Reply::Write)
+            .map_err(String::from)?;
         Ok(())
     }
 
     fn commit(&mut self) -> Result<(), String> {
-        self.xfer(&commit_frame(), Reply::Commit)?;
+        self.xfer(&commit_frame(), Reply::Commit)
+            .map_err(String::from)?;
         Ok(())
     }
 
@@ -472,7 +481,7 @@ impl Rapoo {
     /// 快照的读应答）。所以这里不能只靠 `xfer` 的接受条件，还要对内容做一
     /// 次校验（`battery_reply`）：连接 flag 或百分比不对就不算数，等接收器
     /// 把真正的应答放进来再问一次。
-    fn battery_level(&mut self) -> Result<Option<u8>, String> {
+    fn battery_level(&mut self) -> Result<Option<u8>, ReadFailure> {
         let f = battery_frame();
         let mut r = self.xfer(&f, Reply::Battery)?;
         if battery_reply(&r, self.layout).is_none() {
@@ -512,7 +521,7 @@ impl Rapoo {
         match blocks.entry(addr) {
             Entry::Occupied(slot) => Ok(slot.into_mut()),
             Entry::Vacant(slot) => {
-                let b = self.read(addr, 4)?;
+                let b = self.read(addr, 4).map_err(String::from)?;
                 Ok(slot.insert(([b[0], b[1], b[2], b[3]], false)))
             }
         }
@@ -521,7 +530,7 @@ impl Rapoo {
     /// 把一段连续读取切成 4 字节块。DPI 表按整表读、整表回读，避免相邻块
     /// 内容相同时被 `is_fresh` 误判成过期回放。
     fn read_blocks(&mut self, base: u32, len: usize) -> Result<Vec<(u32, [u8; 4])>, String> {
-        let data = self.read(base, len)?;
+        let data = self.read(base, len).map_err(String::from)?;
         let mut out = Vec::new();
         for (i, chunk) in data.chunks(4).enumerate() {
             let mut arr = [0u8; 4];
@@ -535,7 +544,7 @@ impl Rapoo {
     ///
     /// `snapshot()` 与 `confirm()` 共用它：确认路径必须只读，不能触发任何
     /// 补偿写入或落盘。
-    fn read_config(&mut self) -> Result<(Snapshot, BTreeMap<u32, [u8; 4]>), String> {
+    fn read_config(&mut self) -> Result<(Snapshot, BTreeMap<u32, [u8; 4]>), ReadFailure> {
         let p = self.read(self.layout.poll_addr, 4)?;
         let lm = self.read(self.layout.lod_addr, 4)?;
         let d = self.read(self.layout.debounce_addr, 4)?;
@@ -602,12 +611,12 @@ impl Rapoo {
 
 impl Rapoo {
     /// 只读白名单：只发读命令，不补写、不提交、不保存。
-    pub fn read_only_snapshot(&mut self) -> Result<Snapshot, String> {
+    pub fn read_only_snapshot(&mut self) -> Result<Snapshot, ReadFailure> {
         self.read_config().map(|(snapshot, _)| snapshot)
     }
 
     /// 只读电量：协议没有写入电量的命令。
-    pub fn read_only_battery(&mut self) -> Result<Option<u8>, String> {
+    pub fn read_only_battery(&mut self) -> Result<Option<u8>, ReadFailure> {
         if !self.layout.caps.battery.read {
             return Ok(None);
         }
@@ -617,14 +626,16 @@ impl Rapoo {
 
 impl Driver for Rapoo {
     fn snapshot(&mut self) -> Result<Snapshot, String> {
-        self.read_config().map(|(snapshot, _)| snapshot)
+        self.read_config()
+            .map(|(snapshot, _)| snapshot)
+            .map_err(String::from)
     }
 
     fn battery(&mut self) -> Result<Option<u8>, String> {
         if !self.layout.caps.battery.read {
             return Ok(None);
         }
-        self.battery_level()
+        self.battery_level().map_err(String::from)
     }
 
     fn apply(&mut self, cmd: Cmd, snap: &mut Snapshot) -> Result<WriteOutcome, WriteError> {
