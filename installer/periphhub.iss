@@ -35,6 +35,8 @@ Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
 ArchitecturesInstallIn64BitMode=x64compatible
+; 应用是 x64 构建：在不支持 x64 兼容模式的系统上直接拒绝安装。
+ArchitecturesAllowed=x64compatible
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ; 应用持有同名单实例互斥锁（src\main.rs）：升级/卸载时安装器据此发现正在
 ; 运行的实例并提示关闭，避免 exe 被占用导致覆盖失败。
@@ -73,8 +75,34 @@ Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#MyAppName}}
     Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [Code]
+// 自启动值形如 "C:\...\PeriphHub.exe"（可能带参数）。只接受路径精确等于
+// 本安装目录下主程序的值；用目录子串判断会误删 PeriphHubPortable 等便携版。
+function RunValueTargetsApp(const RunValue: string): Boolean;
+var
+  exePath: string;
+  quotedEnd: Integer;
+begin
+  exePath := Trim(RunValue);
+  if (Length(exePath) > 1) and (exePath[1] = '"') then
+  begin
+    Delete(exePath, 1, 1);
+    quotedEnd := Pos('"', exePath);
+    if quotedEnd = 0 then
+      quotedEnd := Length(exePath) + 1;
+    exePath := Copy(exePath, 1, quotedEnd - 1);
+  end
+  else
+  begin
+    // 无引号时以第一个空格为界，避免把启动参数算进路径。
+    quotedEnd := Pos(' ', exePath);
+    if quotedEnd > 0 then
+      exePath := Copy(exePath, 1, quotedEnd - 1);
+  end;
+  Result := CompareText(Trim(exePath), ExpandConstant('{app}\{#MyAppExeName}')) = 0;
+end;
+
 // 应用自己在 HKCU Run 里写自启动（src\autostart.rs），卸载器不接管它；
-// 这里只在值确实指向本安装目录时删掉，便携版在别处开启的自启动不受影响。
+// 这里只在值确实指向本安装的程序时删掉，便携版在别处开启的自启动不受影响。
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
 var
   RunValue: string;
@@ -84,7 +112,7 @@ begin
     if RegQueryStringValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
       'PeriphHub', RunValue) then
     begin
-      if Pos(Lowercase(ExpandConstant('{app}')), Lowercase(RunValue)) > 0 then
+      if RunValueTargetsApp(RunValue) then
         RegDeleteValue(HKCU, 'Software\Microsoft\Windows\CurrentVersion\Run',
           'PeriphHub');
     end;
