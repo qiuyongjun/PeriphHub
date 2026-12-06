@@ -1,6 +1,8 @@
 // 诊断工具：枚举 HID 接口，打印 caps / 报表描述符，并对厂商集合做只读探测。
 // cargo run --example probe -- [vid_hex]
 
+mod common;
+
 use std::ffi::c_void;
 
 use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
@@ -38,27 +40,6 @@ extern "system" {
 /// CTL_CODE(FILE_DEVICE_KEYBOARD, 0, METHOD_NEITHER=3, FILE_ANY_ACCESS)
 const IOCTL_HID_GET_REPORT_DESCRIPTOR: u32 = 0x000B_C000;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-const ERROR_IO_PENDING: i32 = 997;
-
-#[repr(C)]
-struct Overlapped {
-    internal: usize,
-    internal_high: usize,
-    offset: u32,
-    offset_high: u32,
-    h_event: HANDLE,
-}
-
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
-    fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read: *mut u32, ov: *mut Overlapped) -> i32;
-    fn CreateEventW(attr: *mut c_void, manual: i32, initial: i32, name: *const u16) -> HANDLE;
-    fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
-    fn GetOverlappedResult(h: HANDLE, ov: *mut Overlapped, transferred: *mut u32, wait: i32)
-        -> i32;
-    fn CancelIo(h: HANDLE) -> i32;
-    fn GetLastError() -> u32;
-}
 
 unsafe fn wide_path(p: *const u16) -> Vec<u16> {
     let mut n = 0usize;
@@ -255,46 +236,28 @@ fn capture_input(path: &[u16], len: usize, secs: u64) {
             println!("    [overlapped 打开失败]");
             return;
         }
-        let ev = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
         println!("    -- 监听 input 报表 {len}B，{secs} 秒（期间请敲按键/转旋钮）--");
         let start = std::time::Instant::now();
+        let deadline = start + std::time::Duration::from_secs(secs);
         let mut seen = 0;
-        while start.elapsed().as_secs() < secs {
-            let mut buf = vec![0u8; len];
-            let mut ov = Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                h_event: ev,
-            };
-            let mut read = 0u32;
-            let ok = ReadFile(
-                h,
-                buf.as_mut_ptr() as *mut c_void,
-                len as u32,
-                &mut read,
-                &mut ov,
-            );
-            if ok == 0 && GetLastError() != ERROR_IO_PENDING as u32 {
-                println!("    [ReadFile 失败 {}]", GetLastError());
+        loop {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            if left.is_zero() {
                 break;
             }
-            if ok == 0 {
-                let wait = WaitForSingleObject(ev, 200);
-                if wait != 0 {
-                    CancelIo(h);
-                    continue;
+            match common::read(h, len, left.min(std::time::Duration::from_millis(200))) {
+                Ok(Some(buf)) => {
+                    println!("      {:>6} ms  {}", start.elapsed().as_millis(), hex(&buf));
+                    seen += 1;
                 }
-                GetOverlappedResult(h, &mut ov, &mut read, 0);
-            }
-            if read as usize >= len {
-                println!("      {:>6} ms  {}", start.elapsed().as_millis(), hex(&buf));
-                seen += 1;
+                Ok(None) => {}
+                Err(e) => {
+                    println!("    [{e}]");
+                    break;
+                }
             }
         }
         println!("    (共收到 {seen} 帧)");
-        CloseHandle(ev);
         CloseHandle(h);
     }
 }
@@ -346,7 +309,12 @@ fn feat_write(path: &[u16], len: usize, rid: u8) {
     println!("    -- feature 通道写测试 --");
     let mut b = vec![0u8; len];
     b[0] = rid;
-    unsafe { HidD_GetFeature(h, b.as_mut_ptr() as *mut c_void, len as u32) };
+    let ok = unsafe { HidD_GetFeature(h, b.as_mut_ptr() as *mut c_void, len as u32) };
+    if ok == 0 {
+        println!("    基线读取失败，已跳过写入测试");
+        unsafe { CloseHandle(h) };
+        return;
+    }
     println!("    原始读: {}", hex(&b));
 
     let r = unsafe { HidD_SetFeature(h, b.as_ptr() as *const c_void, len as u32) };

@@ -6,6 +6,8 @@
 // short 通道上只回 HID++ 1.0 的 0x8F 错误帧，所有功能都走长通道。
 // 只发送读取类功能，不写配置。
 
+mod common;
+
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -26,28 +28,10 @@ use windows_sys::Win32::Storage::FileSystem::{
 
 #[link(name = "kernel32", kind = "raw-dylib")]
 extern "system" {
-    fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read: *mut u32, ov: *mut Overlapped) -> i32;
-    fn CreateEventW(attr: *mut c_void, manual: i32, initial: i32, name: *const u16) -> HANDLE;
-    fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
-    fn GetOverlappedResult(h: HANDLE, ov: *mut Overlapped, transferred: *mut u32, wait: i32)
-        -> i32;
-    fn CancelIo(h: HANDLE) -> i32;
-    fn ResetEvent(h: HANDLE) -> i32;
-    fn GetLastError() -> u32;
     fn HidD_SetOutputReport(h: HANDLE, buf: *const c_void, len: u32) -> i32;
 }
 
-const ERROR_IO_PENDING: u32 = 997;
 const SW_ID: u8 = 0x0A;
-
-#[repr(C)]
-struct Overlapped {
-    internal: usize,
-    internal_high: usize,
-    offset: u32,
-    offset_high: u32,
-    h_event: HANDLE,
-}
 
 fn hex(b: &[u8]) -> String {
     b.iter()
@@ -174,10 +158,8 @@ fn interfaces() -> Vec<Iface> {
 
 struct Dev {
     h: HANDLE,
-    ev: HANDLE,
     out_len: usize,
     in_len: usize,
-    buf: Vec<u8>,
 }
 
 impl Dev {
@@ -195,14 +177,7 @@ impl Dev {
             if h == INVALID_HANDLE_VALUE {
                 return None;
             }
-            let ev = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
-            Some(Dev {
-                h,
-                ev,
-                out_len,
-                in_len,
-                buf: vec![0u8; in_len.max(out_len)],
-            })
+            Some(Dev { h, out_len, in_len })
         }
     }
 
@@ -215,51 +190,28 @@ impl Dev {
                 return None;
             }
             let start = Instant::now();
-            while start.elapsed() < Duration::from_millis(ms as u64) {
-                ResetEvent(self.ev);
-                let mut ov = Overlapped {
-                    internal: 0,
-                    internal_high: 0,
-                    offset: 0,
-                    offset_high: 0,
-                    h_event: self.ev,
-                };
-                let mut read = 0u32;
-                let ok = ReadFile(
-                    self.h,
-                    self.buf.as_mut_ptr() as *mut c_void,
-                    self.in_len as u32,
-                    &mut read,
-                    &mut ov,
-                );
-                if ok == 0 {
-                    if GetLastError() != ERROR_IO_PENDING {
-                        return None;
-                    }
-                    if WaitForSingleObject(self.ev, ms) != 0 {
-                        CancelIo(self.h);
-                        return None;
-                    }
-                    GetOverlappedResult(self.h, &mut ov, &mut read, 0);
+            let deadline = start + Duration::from_millis(ms as u64);
+            loop {
+                let left = deadline.saturating_duration_since(Instant::now());
+                if left.is_zero() {
+                    return None;
                 }
-                if read >= 4 {
-                    let b = self.buf[..read as usize].to_vec();
-                    if b[1] == frame[1] && (b[2] == frame[2] || b[2] == 0xFF) {
-                        return Some(b);
-                    }
+                let buf = match common::read(self.h, self.in_len, left) {
+                    Ok(Some(buf)) => buf,
+                    Ok(None) => return None,
+                    Err(_) => return None,
+                };
+                if buf.len() >= 4 && buf[1] == frame[1] && (buf[2] == frame[2] || buf[2] == 0xFF) {
+                    return Some(buf);
                 }
             }
-            None
         }
     }
 }
 
 impl Drop for Dev {
     fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.ev);
-            CloseHandle(self.h);
-        }
+        unsafe { CloseHandle(self.h) };
     }
 }
 

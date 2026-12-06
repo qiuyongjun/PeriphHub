@@ -11,6 +11,8 @@
 //   cargo run --example f87_battery -- --watch 120   # 持续查询 120 秒
 //   cargo run --example f87_battery -- --send "13 44 01 00"   # 自定义帧
 
+mod common;
+
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
@@ -35,34 +37,6 @@ const USAGE: u16 = 0x0002;
 const REPORT_ID: u8 = 0x13;
 const FRAME_LEN: usize = 20;
 const FILE_FLAG_OVERLAPPED: u32 = 0x4000_0000;
-const ERROR_IO_PENDING: u32 = 997;
-
-#[repr(C)]
-struct Overlapped {
-    internal: usize,
-    internal_high: usize,
-    offset: u32,
-    offset_high: u32,
-    h_event: HANDLE,
-}
-
-#[link(name = "kernel32", kind = "raw-dylib")]
-extern "system" {
-    fn ReadFile(h: HANDLE, buf: *mut c_void, n: u32, read: *mut u32, ov: *mut Overlapped) -> i32;
-    fn WriteFile(
-        h: HANDLE,
-        buf: *const c_void,
-        n: u32,
-        written: *mut u32,
-        ov: *mut Overlapped,
-    ) -> i32;
-    fn CreateEventW(attr: *mut c_void, manual: i32, initial: i32, name: *const u16) -> HANDLE;
-    fn WaitForSingleObject(h: HANDLE, ms: u32) -> u32;
-    fn GetOverlappedResult(h: HANDLE, ov: *mut Overlapped, transferred: *mut u32, wait: i32)
-        -> i32;
-    fn CancelIo(h: HANDLE) -> i32;
-    fn GetLastError() -> u32;
-}
 
 unsafe fn wide_path(p: *const u16) -> Vec<u16> {
     let mut n = 0usize;
@@ -203,8 +177,6 @@ fn checksum(f: &[u8]) -> u8 {
 
 struct Conn {
     h: HANDLE,
-    ev_read: HANDLE,
-    ev_write: HANDLE,
     start: Instant,
 }
 
@@ -224,8 +196,6 @@ impl Conn {
         }
         Some(Conn {
             h,
-            ev_read: CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()),
-            ev_write: CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null()),
             start: Instant::now(),
         })
     }
@@ -235,33 +205,15 @@ impl Conn {
     }
 
     fn send(&self, f: &[u8; FRAME_LEN]) -> bool {
-        unsafe {
-            let mut ov = Overlapped {
-                internal: 0,
-                internal_high: 0,
-                offset: 0,
-                offset_high: 0,
-                h_event: self.ev_write,
-            };
-            let mut written = 0u32;
-            let ok = WriteFile(
-                self.h,
-                f.as_ptr() as *const c_void,
-                FRAME_LEN as u32,
-                &mut written,
-                &mut ov,
-            );
-            // `&&` 短路：只有 ok == 0 时才去读 last-error。
-            if ok == 0 && GetLastError() == ERROR_IO_PENDING {
-                WaitForSingleObject(self.ev_write, 500);
-                GetOverlappedResult(self.h, &mut ov, &mut written, 0);
-            }
-            if written == 0 {
-                // 退回控制传输
-                let r = HidD_SetOutputReport(self.h, f.as_ptr() as *const c_void, FRAME_LEN as u32);
-                return r != 0;
-            }
-            true
+        match common::write(self.h, f, Duration::from_millis(500)) {
+            Ok(common::Write::Done) => true,
+            // 取消已确认：设备没有收到这帧，才允许退回同步控制传输。
+            Ok(common::Write::Aborted) => unsafe {
+                HidD_SetOutputReport(self.h, f.as_ptr() as *const c_void, FRAME_LEN as u32) != 0
+            },
+            // 写入可能仍在途，重试会变成两次；交给调用方按失败处理。
+            Ok(common::Write::Unknown) => false,
+            Err(_) => false,
         }
     }
 
@@ -269,40 +221,15 @@ impl Conn {
     fn collect(&self, ms: u64) -> Vec<[u8; FRAME_LEN]> {
         let deadline = Instant::now() + Duration::from_millis(ms);
         let mut out = Vec::new();
-        unsafe {
-            while Instant::now() < deadline {
-                let mut buf = [0u8; FRAME_LEN];
-                let mut ov = Overlapped {
-                    internal: 0,
-                    internal_high: 0,
-                    offset: 0,
-                    offset_high: 0,
-                    h_event: self.ev_read,
-                };
-                let mut read = 0u32;
-                let ok = ReadFile(
-                    self.h,
-                    buf.as_mut_ptr() as *mut c_void,
-                    FRAME_LEN as u32,
-                    &mut read,
-                    &mut ov,
-                );
-                if ok == 0 && GetLastError() != ERROR_IO_PENDING {
-                    break;
+        while let Some(left) = remaining(deadline) {
+            match common::read(self.h, FRAME_LEN, left) {
+                Ok(Some(buf)) if buf.len() == FRAME_LEN => {
+                    let mut frame = [0u8; FRAME_LEN];
+                    frame.copy_from_slice(&buf);
+                    out.push(frame);
                 }
-                if ok == 0 {
-                    let left = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u32;
-                    if WaitForSingleObject(self.ev_read, left.max(1)) != 0 {
-                        CancelIo(self.h);
-                        continue;
-                    }
-                    GetOverlappedResult(self.h, &mut ov, &mut read, 0);
-                }
-                if read as usize == FRAME_LEN {
-                    out.push(buf);
-                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(_) => break,
             }
         }
         out
@@ -312,41 +239,19 @@ impl Conn {
     fn listen(&self, ms: u64) -> usize {
         let deadline = Instant::now() + Duration::from_millis(ms);
         let mut n = 0;
-        unsafe {
-            while Instant::now() < deadline {
-                let mut buf = [0u8; FRAME_LEN];
-                let mut ov = Overlapped {
-                    internal: 0,
-                    internal_high: 0,
-                    offset: 0,
-                    offset_high: 0,
-                    h_event: self.ev_read,
-                };
-                let mut read = 0u32;
-                let ok = ReadFile(
-                    self.h,
-                    buf.as_mut_ptr() as *mut c_void,
-                    FRAME_LEN as u32,
-                    &mut read,
-                    &mut ov,
-                );
-                if ok == 0 && GetLastError() != ERROR_IO_PENDING {
-                    break;
-                }
-                if ok == 0 {
-                    let left = deadline
-                        .saturating_duration_since(Instant::now())
-                        .as_millis() as u32;
-                    if WaitForSingleObject(self.ev_read, left.max(1)) != 0 {
-                        CancelIo(self.h);
-                        continue;
-                    }
-                    GetOverlappedResult(self.h, &mut ov, &mut read, 0);
-                }
-                if read as usize == FRAME_LEN {
+        while let Some(left) = remaining(deadline) {
+            match common::read(self.h, FRAME_LEN, left) {
+                Ok(Some(buf)) if buf.len() == FRAME_LEN => {
+                    let mut frame = [0u8; FRAME_LEN];
+                    frame.copy_from_slice(&buf);
                     n += 1;
-                    let tag = describe(&buf);
-                    println!("  [{:>6}ms] 收到 {}  {tag}", self.ms(), hex(&buf));
+                    let tag = describe(&frame);
+                    println!("  [{:>6}ms] 收到 {}  {tag}", self.ms(), hex(&frame));
+                }
+                Ok(Some(_)) | Ok(None) => {}
+                Err(e) => {
+                    println!("  [{:>6}ms] 读取失败：{e}", self.ms());
+                    break;
                 }
             }
         }
@@ -354,13 +259,15 @@ impl Conn {
     }
 }
 
+/// 剩余监听时间；到点返回 `None`。
+fn remaining(deadline: Instant) -> Option<Duration> {
+    let left = deadline.saturating_duration_since(Instant::now());
+    (!left.is_zero()).then_some(left)
+}
+
 impl Drop for Conn {
     fn drop(&mut self) {
-        unsafe {
-            CloseHandle(self.ev_read);
-            CloseHandle(self.ev_write);
-            CloseHandle(self.h);
-        }
+        unsafe { CloseHandle(self.h) };
     }
 }
 
