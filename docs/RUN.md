@@ -109,7 +109,7 @@ pwsh scripts/package.ps1 -SkipBuild  # 复用已有的 release 构建
 `PeriphHub-v<版本>-win-x64-setup.exe` 并一并计入校验和，否则只出便携版。
 推送 `v*` tag 后，`.github/workflows/release.yml` 会在 Windows runner 上
 运行 `cargo test`、执行同一个打包脚本，并自动创建 GitHub Release 附加 zip 和校验和。
-**tag 必须与 `Cargo.toml` 的 `version` 一致**（如 `v0.3.0-beta.2` ↔ `0.3.0-beta.2`），否则工作流直接失败。
+**tag 必须与 `Cargo.toml` 的 `version` 一致**（如 `v0.3.0-beta.3` ↔ `0.3.0-beta.3`），否则工作流直接失败。
 
 当前未做代码签名，用户首次运行会看到 SmartScreen“未知发布者”提示；如果以后接入证书，
 在打包脚本之后、创建 Release 之前加一步 `signtool sign /fd SHA256 /tr <时间戳服务> ...` 即可。

@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/github/license/qiuyongjun/PeriphHub)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 
-> **v0.3.0-beta.2 预览**：数据驱动注册表、未登记罗技设备只读回退、诊断原始报文与写入安全修复。
+> **v0.3.0-beta.3 预览**：数据驱动注册表、未登记罗技设备只读回退、诊断原始报文与写入安全修复。
 > GPW/GPX 尚未完成真机验证，不在本版支持列表内；VT1 Pro / G304 的读写能力与 0.2.6 相同。
 > 变更明细见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -118,14 +118,14 @@ cargo build --release        # 产物：PeriphHub.exe 与 PeriphHubDiagnose.exe
 版本号只在 `Cargo.toml` 维护。改完版本号提交，然后打 tag：
 
 ```powershell
-git tag v0.3.0-beta.2
-git push origin v0.3.0-beta.2
+git tag v0.3.0-beta.3
+git push origin v0.3.0-beta.3
 ```
 
 推送 `v*` tag 后，GitHub Actions 会跑测试、构建、生成带校验和的 zip 并创建 Release。
 本地手动打包：`pwsh scripts/package.ps1`（产物在 `dist\`，加 `-SkipBuild` 可复用已有构建）。
 
-> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.2` ↔ `version = "0.3.0-beta.2"`），否则工作流会失败。
+> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.3` ↔ `version = "0.3.0-beta.3"`），否则工作流会失败。
 
 ## 许可证
 
