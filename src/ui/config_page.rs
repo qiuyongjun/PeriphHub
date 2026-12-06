@@ -73,7 +73,11 @@ pub fn view(
                 } else if state.writing {
                     "正在写入设备…"
                 } else if state.write_unconfirmed {
-                    "写入结果未确认；已重新读取设备实际配置"
+                    if state.write_reread {
+                        "写入结果未确认；已重新读取设备实际配置"
+                    } else {
+                        "写入结果未确认；正在读取设备实际配置…"
+                    }
                 } else if state.sync.stale {
                     // 说过头会比不说更误导：同步异常期间用户可能已经改过值
                     // （命令还在排队或已被放弃），显示的不一定是设备实际值。

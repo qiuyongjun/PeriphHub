@@ -201,6 +201,9 @@ pub struct DeviceState {
     pub pending_confirm: bool,
     /// 提交结果未确认；设备实际配置会被重新读取，但不能宣称已持久化。
     pub write_unconfirmed: bool,
+    /// 写入未确认后，设备实际配置是否已经成功回读完成。
+    /// 失败前不能显示“已重新读取”。
+    pub write_reread: bool,
 }
 
 impl Default for DeviceState {
@@ -216,6 +219,7 @@ impl Default for DeviceState {
             writing: false,
             pending_confirm: false,
             write_unconfirmed: false,
+            write_reread: false,
         }
     }
 }
@@ -269,6 +273,8 @@ enum DeviceMsg {
     Write {
         pending_confirm: bool,
         unconfirmed: bool,
+        /// 未确认后的实际配置是否已经回读完成。
+        reread: bool,
     },
     Results(Vec<(u64, CmdOutcome)>),
 }
@@ -303,6 +309,9 @@ pub struct Entry {
     /// 旧线程还没退出，暂缓启动新 worker；由 `DeviceManager::reap_retired`
     /// 在线程结束后接续。
     needs_start: bool,
+    /// 采集线程崩溃时留下的“命令结果未知”提示。线程重新创建成功还不算
+    /// 重连完成；收到第一份成功快照后再追加“已重新连接并重读配置”。
+    reconnect_note: Option<String>,
 }
 
 /// 已被替换、等待退出的采集线程。
@@ -508,16 +517,7 @@ fn restart_worker(entry: &mut Entry, ctx: &egui::Context, read_mode: &Arc<Atomic
     // 但也不能假装它们成功了：结算数量要如实告诉用户，尤其是写入途中崩掉
     // 的那批——设备有没有落盘是未知的。
     let dropped = entry.unacked.len();
-    let dropped_note = |reconnected: bool| {
-        (dropped > 0).then(|| {
-            let tail = if reconnected {
-                "；已重新连接并重读配置"
-            } else {
-                ""
-            };
-            format!("采集线程异常退出，{dropped} 条命令结果未知{tail}")
-        })
-    };
+    let note = (dropped > 0).then(|| format!("采集线程异常退出，{dropped} 条命令结果未知"));
     if entry.restarts > MAX_RESTARTS {
         entry.state.link =
             Link::Offline("设备读取线程反复异常退出，请重新扫描或重插设备".to_string());
@@ -526,16 +526,22 @@ fn restart_worker(entry: &mut Entry, ctx: &egui::Context, read_mode: &Arc<Atomic
         entry.state.pending_confirm = false;
         entry.state.write_unconfirmed = false;
         entry.state.sync = SyncState::default();
-        entry.state.last_error = dropped_note(false);
+        entry.state.last_error = note;
+        entry.reconnect_note = None;
         entry.unacked.clear();
         entry.needs_start = false;
         return;
     }
     start_worker(entry, ctx, read_mode);
     // `start_worker` 会清掉 `last_error`（旧连接的错误不该压着新连接），
-    // 所以这条提示必须放在它之后。线程没起来时不能宣称“已重新连接”。
-    let reconnected = entry.tx.is_some();
-    entry.state.last_error = dropped_note(reconnected);
+    // 所以这条提示必须放在它之后。线程创建成功只说明线程起来了，打开设备
+    // 和读取仍可能失败；“已重新连接”要等第一份成功快照，见 `poll`。
+    entry.reconnect_note = if entry.tx.is_some() {
+        note.clone()
+    } else {
+        None
+    };
+    entry.state.last_error = note;
     ctx.request_repaint();
 }
 
@@ -793,6 +799,8 @@ struct WritePipeline {
     baseline_dirty: bool,
     /// 写入结果是否尚未确认（界面据此显示“写入未确认”）。
     unconfirmed: bool,
+    /// 未确认后是否已经成功回读设备实际配置。
+    reread: bool,
 }
 
 /// 已发出但还没拿到最终结果的命令序号。
@@ -890,6 +898,7 @@ fn run_worker<F>(
             phase: WritePhase::Idle,
             baseline_dirty: false,
             unconfirmed: false,
+            reread: false,
         },
         cmds: CommandTracker {
             unresolved: BTreeSet::new(),
@@ -912,6 +921,7 @@ where
             DeviceMsg::Write {
                 pending_confirm,
                 unconfirmed,
+                reread: self.write.reread,
             },
         );
     }
@@ -1089,6 +1099,7 @@ where
                 let batch = std::mem::take(&mut self.write.awaiting);
                 let recovered = self.write.unconfirmed;
                 self.write.unconfirmed = false;
+                self.write.reread = false;
                 self.write.baseline_dirty = false;
                 // 这次读取已经刷新了 `snap`，第 3 步不必再读一遍。
                 self.read.force_read = false;
@@ -1134,6 +1145,10 @@ where
                 if !batch.is_empty() {
                     self.write.unconfirmed = true;
                 }
+                // 这次 confirm 已经成功回读了设备实际配置。
+                if self.write.unconfirmed {
+                    self.write.reread = true;
+                }
                 // 没有待确认目标时保持原值：correcting 路径本来就为
                 // true，而一次普通只读刷新不该凭空标成「写入未确认」。
                 self.write.baseline_dirty = false;
@@ -1146,6 +1161,7 @@ where
             Ok(ConfirmResult::Mismatch(m)) => {
                 let batch = std::mem::take(&mut self.write.awaiting);
                 self.write.unconfirmed = false;
+                self.write.reread = false;
                 self.write.baseline_dirty = false;
                 self.read.force_read = false;
                 self.read.schedule.defer(Instant::now());
@@ -1184,6 +1200,7 @@ where
                         );
                     }
                     self.write.unconfirmed = true;
+                    self.write.reread = false;
                     // 只能先读回实际配置，之后才允许新的读改写。
                     self.write.baseline_dirty = true;
                     self.read.force_read = true;
@@ -1232,6 +1249,7 @@ where
                 // “未确认”可以收了（和 Confirmed 同一处理）。
                 if self.write.unconfirmed {
                     self.write.unconfirmed = false;
+                    self.write.reread = false;
                     self.emit_write(false, false);
                 }
                 self.read.schedule.defer(Instant::now());
@@ -1251,6 +1269,7 @@ where
                 // 驱动已经回读确认，之前“未确认”的提示可以清了。
                 if self.write.unconfirmed {
                     self.write.unconfirmed = false;
+                    self.write.reread = false;
                     self.emit_write(false, false);
                 }
                 self.read.schedule.defer(Instant::now());
@@ -1322,6 +1341,7 @@ where
                     results,
                 );
                 self.write.unconfirmed = true;
+                self.write.reread = false;
                 self.write.baseline_dirty = true;
                 self.write.phase = WritePhase::Correcting {
                     retry_at: Instant::now() + CONFIRM_RETRY[0],
@@ -1360,9 +1380,16 @@ where
                 // “写入结果未确认”，但不会把它伪装成写入成功。
                 if self.read.manual_refresh && self.write.unconfirmed {
                     self.write.unconfirmed = false;
+                    self.write.reread = false;
                     self.emit_write(false, false);
                 }
                 self.read.manual_refresh = false;
+                // 未确认后的强制回读成功：界面可以从“正在读取”切到“已读取”。
+                // 不清 `unconfirmed`：读到当前值不等于写入已经持久化。
+                if self.write.unconfirmed && !self.write.reread {
+                    self.write.reread = true;
+                    self.emit_write(false, true);
+                }
                 let was_stale = self.read.stale;
                 self.read.stale = false;
                 let had_error = self.read.sync_error.take().is_some();
@@ -1599,6 +1626,7 @@ where
                         // 唤醒后这条标志会一直显示到下一次成功写入。
                         if self.write.unconfirmed {
                             self.write.unconfirmed = false;
+                            self.write.reread = false;
                             self.emit_write(false, false);
                         }
                         emit(
@@ -1682,6 +1710,7 @@ where
                             results,
                         );
                         self.write.unconfirmed = true;
+                        self.write.reread = false;
                         self.write.baseline_dirty = false;
                         self.read.force_read = true;
                         self.emit_write(false, true);
@@ -1794,10 +1823,33 @@ where
                 self.write.baseline_dirty = false;
                 self.write.pending.clear();
                 self.write.pending_since = None;
-                self.write.awaiting.clear();
                 self.write.phase = WritePhase::Idle;
                 self.conn.last_open = Instant::now();
                 crate::log::line("WARN", &format!("设备已断开：{reason}"));
+                // 已提交、等待确认的命令结果未知，不能和“尚未执行”混在一起。
+                // 先单独结算为 Unconfirmed，仅剩下的 pending 才算不可用。
+                let awaiting = std::mem::take(&mut self.write.awaiting);
+                if !awaiting.is_empty() {
+                    self.write.unconfirmed = true;
+                    self.write.reread = false;
+                    let results = awaiting
+                        .iter()
+                        .map(|q| {
+                            (
+                                q.seq,
+                                CmdOutcome::Unconfirmed(format!(
+                                    "设备已断开，写入结果未确认：{reason}"
+                                )),
+                            )
+                        })
+                        .collect();
+                    resolve(
+                        &self.io.tx,
+                        &self.io.ctx,
+                        &mut self.cmds.unresolved,
+                        results,
+                    );
+                }
                 emit(
                     &self.io.tx,
                     &self.io.ctx,
@@ -2320,6 +2372,7 @@ impl DeviceManager {
                 join: Some(join),
                 abort: None,
                 needs_start: false,
+                reconnect_note: None,
             });
         }
     }
@@ -2466,6 +2519,7 @@ impl DeviceManager {
                 join,
                 abort,
                 needs_start: has_worker && deferred,
+                reconnect_note: None,
             });
         }
     }
@@ -2507,6 +2561,16 @@ impl DeviceManager {
                                         entry.state.snap = Some(Arc::new(snap));
                                         entry.state.synced = Some(Instant::now());
                                     }
+                                    // 线程创建成功不代表设备已打开、配置已读回：
+                                    // 只有真正拿到快照才补上“已重新连接”，并且
+                                    // 只在提示仍是崩溃通知时追加，不覆盖新错误。
+                                    if let Some(note) = entry.reconnect_note.take() {
+                                        if entry.state.last_error.as_deref() == Some(note.as_str())
+                                        {
+                                            entry.state.last_error =
+                                                Some(format!("{note}；已重新连接并重读配置"));
+                                        }
+                                    }
                                 }
                                 DeviceMsg::Battery(b) => entry.state.battery = Some(b),
                                 DeviceMsg::Link(link) => {
@@ -2521,9 +2585,11 @@ impl DeviceManager {
                                 DeviceMsg::Write {
                                     pending_confirm,
                                     unconfirmed,
+                                    reread,
                                 } => {
                                     entry.state.pending_confirm = pending_confirm;
                                     entry.state.write_unconfirmed = unconfirmed;
+                                    entry.state.write_reread = reread && unconfirmed;
                                 }
                                 DeviceMsg::Results(results) => {
                                     let mut failed = false;
@@ -2543,6 +2609,7 @@ impl DeviceManager {
                                             }
                                             CmdOutcome::Unconfirmed(_) => {
                                                 entry.state.write_unconfirmed = true;
+                                                entry.state.write_reread = false;
                                             }
                                             CmdOutcome::Failed(m) | CmdOutcome::Unavailable(m) => {
                                                 entry.state.last_error = Some(m);
@@ -3026,6 +3093,7 @@ mod tests {
             join: None,
             abort: None,
             needs_start: false,
+            reconnect_note: None,
         }
     }
 
@@ -3248,6 +3316,7 @@ mod tests {
             .send(DeviceMsg::Write {
                 pending_confirm: true,
                 unconfirmed: false,
+                reread: false,
             })
             .unwrap();
         msg_tx
@@ -3338,6 +3407,40 @@ mod tests {
         assert_eq!(
             manager.list()[0].state.snap.as_ref().map(|s| s.polling_hz),
             Some(250)
+        );
+    }
+
+    /// 线程重建成功不等于重连完成：打开设备、读回配置仍可能失败，
+    /// “已重新连接并重读配置”必须等第一份成功快照。
+    #[test]
+    fn reconnect_note_waits_for_first_snapshot() {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        let note = "采集线程异常退出，2 条命令结果未知".to_string();
+        entry.state.last_error = Some(note.clone());
+        entry.reconnect_note = Some(note.clone());
+        let (msg_tx, msg_rx) = mpsc::channel();
+        entry.rx = Some(msg_rx);
+        manager.entries.push(entry);
+
+        msg_tx.send(DeviceMsg::Sync(SyncState::default())).unwrap();
+        manager.poll();
+        assert_eq!(
+            manager.list()[0].state.last_error.as_deref(),
+            Some(note.as_str()),
+            "首份快照之前不能宣称已重新连接"
+        );
+
+        msg_tx
+            .send(DeviceMsg::Snapshot {
+                snap: Snapshot::default(),
+                settled: 0,
+            })
+            .unwrap();
+        manager.poll();
+        assert_eq!(
+            manager.list()[0].state.last_error.as_deref(),
+            Some(format!("{note}；已重新连接并重读配置").as_str())
         );
     }
 
@@ -3598,6 +3701,77 @@ mod tests {
             Some(7),
             "结算后 settled 必须追上 sent，否则后续快照会被丢弃"
         );
+        drop(cmd_tx);
+        handle.join().expect("采集线程应正常退出");
+    }
+
+    /// 提交后、确认前断线：命令结果必须是“未确认”，不能混成“未执行”的
+    /// Unavailable；界面也要看到写入结果未知的提示。
+    struct CommitThenDropProbe;
+
+    impl Driver for CommitThenDropProbe {
+        fn snapshot(&mut self) -> Result<Snapshot, String> {
+            Ok(Snapshot::default())
+        }
+        fn battery(&mut self) -> Result<Option<u8>, String> {
+            Ok(None)
+        }
+        fn apply(&mut self, _cmd: Cmd, _snap: &mut Snapshot) -> Result<WriteOutcome, WriteError> {
+            Ok(WriteOutcome::Committed)
+        }
+        fn confirm(&mut self, _snap: &mut Snapshot) -> Result<ConfirmResult, String> {
+            Err("设备已断开".into())
+        }
+        fn link_alive(&self) -> bool {
+            false
+        }
+    }
+
+    #[test]
+    fn a_disconnect_after_commit_reports_unconfirmed() {
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            run_worker(
+                || Ok(Box::new(CommitThenDropProbe) as Box<dyn Driver>),
+                cmd_rx,
+                msg_tx,
+                egui::Context::default(),
+                Arc::new(AtomicU8::new(ReadMode::Full as u8)),
+                Arc::new(AtomicUsize::new(0)),
+                Arc::new(AtomicBool::new(false)),
+            );
+        });
+        cmd_tx
+            .send(QueuedCmd {
+                seq: 7,
+                cmd: Cmd::Polling(500),
+            })
+            .unwrap();
+
+        let deadline = Instant::now() + Duration::from_secs(6);
+        let mut outcome = None;
+        let mut unconfirmed_shown = false;
+        while Instant::now() < deadline && (outcome.is_none() || !unconfirmed_shown) {
+            match msg_rx.recv_timeout(Duration::from_millis(200)) {
+                Ok(DeviceMsg::Results(results)) => {
+                    if let Some((_, result)) = results.iter().find(|(seq, _)| *seq == 7) {
+                        outcome = Some(result.clone());
+                    }
+                }
+                Ok(DeviceMsg::Write { unconfirmed, .. }) => {
+                    unconfirmed_shown |= unconfirmed;
+                }
+                Ok(_) | Err(_) => {}
+            }
+        }
+        match outcome {
+            Some(CmdOutcome::Unconfirmed(message)) => {
+                assert!(message.contains("断开"), "{message}");
+            }
+            other => panic!("提交后断线必须结算为未确认，实际 {other:?}"),
+        }
+        assert!(unconfirmed_shown, "界面必须看到写入未确认状态");
         drop(cmd_tx);
         handle.join().expect("采集线程应正常退出");
     }
@@ -4200,6 +4374,7 @@ mod tests {
                 phase: WritePhase::Idle,
                 baseline_dirty: false,
                 unconfirmed: false,
+                reread: false,
             },
             cmds: CommandTracker {
                 unresolved: BTreeSet::new(),
