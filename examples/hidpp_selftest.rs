@@ -8,13 +8,13 @@
 //   1) 当前档 DPI +100 → 回读 → 还原
 //   2) 切到相邻档 → 回读当前 DPI → 切回原档
 //   3) 回报率换一档 → 回读 → 还原
-//   4) 整批还原 + flush，再读一次与基线比对
+//   4) 档位/回报率写回，板载默认档与运行态 DPI 分别恢复，再读一次与基线比对
 //
 // 运行前请退出 PeriphHub：两个程序共享接收器应答，会互相读到对方的报文。
 //
 //   cargo run --example hidpp_selftest
 
-use periphhub::driver::{self, Cmd, Driver, Snapshot};
+use periphhub::driver::{self, Cmd, Driver, Hidpp, Snapshot};
 use periphhub::hid;
 
 /// `WriteError` 是驱动层类型，自检只关心能否写成功和一句可读的原因。
@@ -38,22 +38,33 @@ fn run() -> Result<(), String> {
         .find(|d| d.vid == 0x046D && d.pid == 0xC53F && d.driver.is_some())
         .ok_or("没找到 Lightspeed 接收器（046D:C53F）")?;
     let spec = dev.driver.ok_or("接收器没有可用的驱动")?;
-    let mut drv = driver::open(spec, &dev.path)?;
+    let layout = match spec.protocol {
+        driver::Protocol::Hidpp(Some(layout)) => layout,
+        driver::Protocol::Hidpp(None) => return Err("该接收器的板载布局尚未验证".into()),
+        driver::Protocol::Rapoo(_) => return Err("注册表里 046D:C53F 不是 HID++ 协议".into()),
+    };
+    let mut drv = Hidpp::open(&dev.path, Some(layout), spec.limits)?;
 
     let base = drv.snapshot()?;
+    // 板载默认档与“当前运行档”不是一回事：物理按键切档后两者可以不同。
+    // 自检必须按扇区里的默认档恢复，不能拿快照推断的活动档反写。
+    let default_stage = drv
+        .onboard_default()
+        .ok_or("没读到板载默认档，无法保证还原基线")?;
     println!(
-        "基线：{}({}) dpi={:?} active={} polling={}Hz battery={:?}",
+        "基线：{}({}) dpi={:?} active={} default={} polling={}Hz battery={:?}",
         dev.brand,
         dev.model,
         base.dpi,
         base.stage_active,
+        default_stage,
         base.polling_hz,
         drv.battery()?
     );
 
-    let exercise = exercise(&mut *drv, &base);
+    let exercise = exercise(&mut drv, &base);
     // 不管前面哪一步失败，都尝试把基线写回去；还原本身也要报告结果。
-    let restore = restore(&mut *drv, &base);
+    let restore = restore(&mut drv, &base, default_stage);
 
     match (exercise, restore) {
         (Ok(()), Ok(())) => {
@@ -134,8 +145,8 @@ fn exercise(drv: &mut dyn Driver, base: &Snapshot) -> Result<(), String> {
     Ok(())
 }
 
-/// 把基线整批写回：所有档位、回报率、活动档，再 flush 落盘。
-fn restore(drv: &mut dyn Driver, base: &Snapshot) -> Result<(), String> {
+/// 把基线分别写回：档位/回报率走扇区，板载默认档与运行态 DPI 单独恢复。
+fn restore(drv: &mut Hidpp, base: &Snapshot, default_stage: u8) -> Result<(), String> {
     let mut snap = drv.snapshot()?;
     let mut cmds: Vec<Cmd> = base
         .dpi
@@ -144,9 +155,14 @@ fn restore(drv: &mut dyn Driver, base: &Snapshot) -> Result<(), String> {
         .map(|(i, v)| Cmd::Dpi(i as u8, *v))
         .collect();
     cmds.push(Cmd::Polling(base.polling_hz));
-    cmds.push(Cmd::Activate(base.stage_active));
     drv.apply_batch(&cmds, &mut snap)
         .map_err(|e| e.message().to_string())?;
+    // 上面的扇区写入会把自检期间切档留下的待落盘索引一起带进去，必须再按
+    // 基线单独写回默认档；它不会改变运行态 DPI。
+    drv.restore_onboard_default(default_stage)?;
+    if let Some(live) = base.dpi_current {
+        drv.restore_live_dpi(live)?;
+    }
     drv.flush()?;
 
     let after = drv.snapshot()?;
@@ -154,16 +170,22 @@ fn restore(drv: &mut dyn Driver, base: &Snapshot) -> Result<(), String> {
     if after.dpi != base.dpi {
         wrong.push(format!("dpi {:?} != {:?}", after.dpi, base.dpi));
     }
-    if after.stage_active != base.stage_active {
-        wrong.push(format!(
-            "active {} != {}",
-            after.stage_active, base.stage_active
-        ));
-    }
     if after.polling_hz != base.polling_hz {
         wrong.push(format!(
             "polling {} != {}",
             after.polling_hz, base.polling_hz
+        ));
+    }
+    if drv.onboard_default() != Some(default_stage) {
+        wrong.push(format!(
+            "板载默认档 {:?} != {default_stage}",
+            drv.onboard_default()
+        ));
+    }
+    if after.dpi_current != base.dpi_current {
+        wrong.push(format!(
+            "运行态 DPI {:?} != {:?}",
+            after.dpi_current, base.dpi_current
         ));
     }
     if wrong.is_empty() {

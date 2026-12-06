@@ -6,11 +6,13 @@
 //   3) DPI 往返：当前档位 +100 → 回读 → 还原 → 回读，验证改动真的落到设备
 //
 // 只做原值写回和一次可还原的 DPI 改动；还原失败会明确告警，正常不会留下持久改动。
+// 任何检查失败（含 DPI 还原失败）都以非零退出码结束，便于脚本判定验收结果。
 // 运行时请先退出 PeriphHub：两个程序共享应答缓冲，会互相读到对方的应答。
 //
 //   cargo run --example rapoo_selftest
 
 use std::ffi::c_void;
+use std::process::ExitCode;
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -283,14 +285,14 @@ fn ok(b: bool) -> &'static str {
     }
 }
 
-fn main() {
+fn main() -> ExitCode {
     let Some((path, pid, _)) = (unsafe { find_device() }) else {
         println!("没找到雷柏设备（24AE:4414 有线 / 24AE:1214 接收器）");
-        return;
+        return ExitCode::FAILURE;
     };
     let Some(mut d) = Dev::open(&path) else {
         println!("打开设备失败：{}", std::io::Error::last_os_error());
-        return;
+        return ExitCode::FAILURE;
     };
     println!(
         "设备 24AE:{pid:04X}（{}），命令通道 0xFF00/0x0E\n",
@@ -306,7 +308,7 @@ fn main() {
         Ok(v) => v,
         Err(e) => {
             println!("读回报率块失败：{e}");
-            return;
+            return ExitCode::FAILURE;
         }
     };
     let lm = d.read(A_LOD, 4).unwrap_or_default();
@@ -315,7 +317,7 @@ fn main() {
     let y = d.read(A_DPI_Y, 24).unwrap_or_default();
     if lm.len() < 2 || deb.len() < 4 || x.len() < 18 || y.len() < 18 {
         println!("快照读取不完整（LOD / 防抖 / DPI 表），请重试");
-        return;
+        return ExitCode::FAILURE;
     }
     let stages = (x[14].saturating_add(1)).min(MAX_STAGES);
     let active = x[16].min(stages.saturating_sub(1));
@@ -485,66 +487,98 @@ fn main() {
     }
 
     // ---- DPI 往返：当前档 +100 → 回读 → 还原 ----
+    // X/Y 两轴可能原本就不同，必须分别保存整块、分别恢复并验证。
     println!("\n== DPI 往返（当前档 +100，再还原）==");
     let idx = active as u32;
-    let orig = dpi_x[active as usize];
-    let moved = (orig + 100).min(DPI_MAX);
-    let write_dpi = |d: &mut Dev, v: u16| -> Result<(), String> {
-        let bytes = v.to_le_bytes();
-        for addr in [A_DPI_X + idx * 2, A_DPI_Y + idx * 2] {
-            let block = addr & !3;
-            let off = (addr - block) as usize;
-            let cur = d.read(block, 4)?;
-            let mut arr = [cur[0], cur[1], cur[2], cur[3]];
-            arr[off] = bytes[0];
-            arr[off + 1] = bytes[1];
-            d.write_block(block, &arr)?;
-        }
-        d.commit()?;
+    let x_addr = A_DPI_X + idx * 2;
+    let y_addr = A_DPI_Y + idx * 2;
+    let x_block_addr = x_addr & !3;
+    let y_block_addr = y_addr & !3;
+    let x_off = (x_addr - x_block_addr) as usize;
+    let y_off = (y_addr - y_block_addr) as usize;
+    let base_x = d.read(x_block_addr, 4);
+    let base_y = d.read(y_block_addr, 4);
+    let dpi_ok;
+
+    let read_axis = |d: &mut Dev, block: u32, off: usize| -> Result<u16, String> {
+        let b = d.read(block, 4)?;
+        Ok(u16::from_le_bytes([b[off], b[off + 1]]))
+    };
+    let write_axis = |d: &mut Dev, block: u32, off: usize, v: u16| -> Result<(), String> {
+        let cur = d.read(block, 4)?;
+        let mut arr = [cur[0], cur[1], cur[2], cur[3]];
+        arr[off..off + 2].copy_from_slice(&v.to_le_bytes());
+        d.write_block(block, &arr)?;
         Ok(())
     };
-    let read_dpi = |d: &mut Dev, slot: u32| -> u16 {
-        let addr = A_DPI_X + slot * 2;
-        let block = addr & !3;
-        let off = (addr - block) as usize;
-        d.read(block, 4)
-            .map(|b| u16::from_le_bytes([b[off], b[off + 1]]))
-            .unwrap_or(0)
-    };
-    let t0 = Instant::now();
-    let w1 = write_dpi(&mut d, moved).is_ok();
-    let back1 = read_dpi(&mut d, idx);
-    // 还原失败不能让 +100 留在设备里：有限重试并校验回读值。
-    let mut back2 = 0u16;
-    let mut w2 = false;
-    for attempt in 0..3 {
-        if attempt > 0 {
-            sleep(Duration::from_millis(100));
+
+    match (&base_x, &base_y) {
+        (Ok(bx), Ok(by)) => {
+            let orig_x = u16::from_le_bytes([bx[x_off], bx[x_off + 1]]);
+            let orig_y = u16::from_le_bytes([by[y_off], by[y_off + 1]]);
+            let moved_x = orig_x.saturating_add(100).min(DPI_MAX);
+            let moved_y = orig_y.saturating_add(100).min(DPI_MAX);
+            let t0 = Instant::now();
+
+            let w1 = write_axis(&mut d, x_block_addr, x_off, moved_x)
+                .and_then(|_| write_axis(&mut d, y_block_addr, y_off, moved_y))
+                .and_then(|_| d.commit())
+                .is_ok();
+            let back1_x = read_axis(&mut d, x_block_addr, x_off).unwrap_or(0);
+            let back1_y = read_axis(&mut d, y_block_addr, y_off).unwrap_or(0);
+
+            // 还原失败不能让 +100 留在设备里：有限重试并逐块比对原始字节。
+            let mut restored = false;
+            let mut w2 = false;
+            for attempt in 0..3 {
+                if attempt > 0 {
+                    sleep(Duration::from_millis(100));
+                }
+                w2 = d
+                    .write_block(x_block_addr, &[bx[0], bx[1], bx[2], bx[3]])
+                    .and_then(|_| d.write_block(y_block_addr, &[by[0], by[1], by[2], by[3]]))
+                    .and_then(|_| d.commit())
+                    .is_ok();
+                restored = matches!(d.read(x_block_addr, 4), Ok(v) if v == *bx)
+                    && matches!(d.read(y_block_addr, 4), Ok(v) if v == *by);
+                if w2 && restored {
+                    break;
+                }
+            }
+            dpi_ok = w1 && back1_x == moved_x && back1_y == moved_y && w2 && restored;
+            println!(
+                "  X {orig_x} → 写 {moved_x} {} → 回读 {back1_x} {}",
+                ok(w1),
+                ok(back1_x == moved_x)
+            );
+            println!(
+                "  Y {orig_y} → 写 {moved_y} {} → 回读 {back1_y} {}",
+                ok(w1),
+                ok(back1_y == moved_y)
+            );
+            println!(
+                "  还原两轴原块 {}（X {orig_x} / Y {orig_y}，用时 {} ms）",
+                ok(restored),
+                t0.elapsed().as_millis()
+            );
+            if !(w2 && restored) {
+                println!(
+                    "  警告：DPI 还原失败，设备里的当前档可能仍是 X {moved_x} / Y {moved_y}。请打开 PeriphHub 确认并手动改回 X {orig_x} / Y {orig_y}。"
+                );
+            }
         }
-        w2 = write_dpi(&mut d, orig).is_ok();
-        back2 = read_dpi(&mut d, idx);
-        if w2 && back2 == orig {
-            break;
+        _ => {
+            dpi_ok = false;
+            println!(
+                "  跳过：原始 DPI 块读取失败（X {:?} / Y {:?}）",
+                base_x.as_ref().err(),
+                base_y.as_ref().err()
+            );
         }
-    }
-    println!(
-        "  {orig} → 写 {moved} {} → 回读 {back1} {} → 还原 {orig} {} → 回读 {back2} {}   用时 {} ms",
-        ok(w1),
-        ok(back1 == moved),
-        ok(w2),
-        ok(back2 == orig),
-        t0.elapsed().as_millis()
-    );
-    if !(w2 && back2 == orig) {
-        println!(
-            "  警告：DPI 还原失败，设备里的当前档可能仍是 {moved}。请打开 PeriphHub 确认并手动改回 {orig}。"
-        );
     }
 
     // ---- 结论 ----
-    let failed = rows.iter().filter(|r| !r.write.contains("ok")).count()
-        + usize::from(back1 != moved)
-        + usize::from(back2 != orig);
+    let failed = rows.iter().filter(|r| !r.write.contains("ok")).count() + usize::from(!dpi_ok);
     println!(
         "\n结论：{}",
         if failed == 0 {
@@ -553,4 +587,9 @@ fn main() {
             format!("有 {failed} 项异常，见上表")
         }
     );
+    if failed == 0 {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
 }
