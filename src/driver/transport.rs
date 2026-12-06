@@ -54,6 +54,9 @@ const IOCTL_HID_GET_INPUT_REPORT: u32 = 0x000B_01A2;
 const CONTROL_PROBE_AFTER: u32 = 3;
 /// 探测用的短预算；探测失败不能把一次正常读取拖过驱动的 450ms 预算。
 const CONTROL_PROBE_MS: u64 = 150;
+/// 探测总预算下限。控制读取的固定 50ms 取消宽限会从预算里先扣掉，
+/// 剩余不足同等宽限时真实等待几乎归零，探测只会立即取消并点燃冷却。
+const CONTROL_PROBE_MIN_MS: u64 = CANCEL_GRACE_MS as u64 * 2;
 /// 探测失败后的冷却：设备可能只是休眠，醒来后还要有机会自动切换。
 const CONTROL_PROBE_COOLDOWN: Duration = Duration::from_secs(10);
 
@@ -575,6 +578,15 @@ fn split_timeout(timeout: Duration) -> (u32, u32) {
     (total.saturating_sub(grace), grace)
 }
 
+/// 控制探测能用的预算；剩余时间连取消宽限的两倍都不够时返回 `None`。
+///
+/// 预算不够还硬探，`control_read` 会把全部时间留给取消确认，异步请求
+/// 立即被取消，探测必然失败还会点燃 10 秒冷却。留给下一次完整读取。
+fn probe_budget(left: Duration) -> Option<Duration> {
+    (left >= Duration::from_millis(CONTROL_PROBE_MIN_MS))
+        .then(|| left.min(Duration::from_millis(CONTROL_PROBE_MS)))
+}
+
 /// 控制端点返回的缓冲区：首字节可能是原样保留的报告 ID，也可能已经被
 /// HID 栈剥掉；两种都兼容，统一裁成协议层的定长帧。
 fn control_payload(buf: &[u8], report_id: u8, payload_len: usize) -> Vec<u8> {
@@ -805,23 +817,27 @@ impl HidTransport for BlockingHid {
                     // 有些设备（本机 VT1 Pro 有线）根本不发中断 IN 报告，
                     // 只在 GET_INPUT_REPORT 控制请求上回包。连续超时后试一次
                     // 带超时的控制读取；成功就永久切换，失败冷却后再试。
+                    // 中断读取可能已经用掉整个预算：探测必须共享同一个截止
+                    // 时间，预算不足就留给下一次调用，不能把 450ms 拖成 600ms。
+                    let left = deadline.saturating_duration_since(Instant::now());
                     let probe_due = self
                         .last_probe
                         .is_none_or(|t| t.elapsed() >= CONTROL_PROBE_COOLDOWN);
                     if !self.strict && probe_due && self.timeouts >= CONTROL_PROBE_AFTER {
-                        self.last_probe = Some(Instant::now());
-                        let budget = timeout.min(Duration::from_millis(CONTROL_PROBE_MS));
-                        if let Ok(Some(frame)) = self.control_read(budget) {
-                            if let Some(reply) =
-                                normalize_reply(frame, self.report_id, self.report_len)
-                            {
-                                self.fallback = true;
-                                self.timeouts = 0;
-                                crate::log::line(
-                                    "WARN",
-                                    "设备只认控制端点读取，已切换到带超时的回退通道",
-                                );
-                                return Ok(Some(reply));
+                        if let Some(budget) = probe_budget(left) {
+                            self.last_probe = Some(Instant::now());
+                            if let Ok(Some(frame)) = self.control_read(budget) {
+                                if let Some(reply) =
+                                    normalize_reply(frame, self.report_id, self.report_len)
+                                {
+                                    self.fallback = true;
+                                    self.timeouts = 0;
+                                    crate::log::line(
+                                        "WARN",
+                                        "设备只认控制端点读取，已切换到带超时的回退通道",
+                                    );
+                                    return Ok(Some(reply));
+                                }
                             }
                         }
                     }
@@ -837,7 +853,11 @@ impl HidTransport for BlockingHid {
                             "WARN",
                             "该设备不支持 overlapped 读取，已切换到带超时的控制端点",
                         );
-                        return match self.control_read(timeout) {
+                        let left = deadline.saturating_duration_since(Instant::now());
+                        if left.is_zero() {
+                            return Ok(None);
+                        }
+                        return match self.control_read(left) {
                             Ok(Some(frame)) => {
                                 self.timeouts = 0;
                                 Ok(normalize_reply(frame, self.report_id, self.report_len))
@@ -960,5 +980,15 @@ mod tests {
         assert_eq!(split(400), (350, 50));
         assert_eq!(split(30), (0, 30), "短超时必须全部留给取消确认");
         assert_eq!(split(0), (0, 0));
+    }
+
+    /// 探测必须给真实等待留出空间：预算只够取消宽限时跳过探测，
+    /// 不能发出一个必然被立即取消的请求并点燃冷却。
+    #[test]
+    fn probe_skipped_when_budget_covers_only_cancel_grace() {
+        let budget = |ms| super::probe_budget(std::time::Duration::from_millis(ms));
+        assert_eq!(budget(99), None);
+        assert_eq!(budget(100), Some(std::time::Duration::from_millis(100)));
+        assert_eq!(budget(450), Some(std::time::Duration::from_millis(150)));
     }
 }
