@@ -398,7 +398,7 @@ impl Hidpp {
             writable,
             sw_id: SW_ID,
         };
-        dev.dev_idx = dev.find_device().ok_or_else(|| {
+        dev.dev_idx = dev.find_device()?.ok_or_else(|| {
             ReadFailure::NoResponse("接收器上没有设备应答（鼠标可能已关机或休眠）".into())
         })?;
         // 功能发现失败（超时/错误帧）不能当成“没有这个功能”：那是暂时性
@@ -589,18 +589,36 @@ impl Hidpp {
 
     /// Finds the device index the mouse answers on (1 for a single paired
     /// device, but a receiver can hold several).
-    fn find_device(&mut self) -> Option<u8> {
+    ///
+    /// 保留发送、读取和协议错误：超时或错误帧只说明这个索引没有可用设备，
+    /// 继续扫下一个；通道本身故障必须上报。统一压成 `NoResponse` 会让
+    /// 严格发送失败看起来像鼠标休眠，诊断也会误报 unknown。
+    fn find_device(&mut self) -> Result<Option<u8>, ReadFailure> {
         for idx in 1..=6u8 {
             self.dev_idx = idx;
             // A sleeping mouse simply never answers, so pings stay short: six
             // silent indices must not stall the reconnect for seconds.
-            if let Ok(Some(r)) = self.call_within(0x00, 0, &[], 250) {
-                if r[2] != 0xFF {
-                    return Some(idx);
+            let swid = self.next_swid();
+            let frame = build_frame(idx, 0x00, 0, swid, &[]);
+            crate::driver::trace::push("out", &frame);
+            self.send_request(&frame).map_err(|e| {
+                if e.timed_out() {
+                    ReadFailure::NoResponse(e.message().to_string())
+                } else {
+                    ReadFailure::Failed(e.message().to_string())
                 }
+            })?;
+            match self
+                .await_reply(&frame, 0x00, 250)
+                .map_err(ReadFailure::Failed)?
+            {
+                // 错误帧 = 空槽或未配对：这个索引没有可用设备。
+                Some(r) if r.get(2) == Some(&0xFF) => continue,
+                Some(_) => return Ok(Some(idx)),
+                None => continue,
             }
         }
-        None
+        Ok(None)
     }
 
     /// Feature index of `id`, or `None` when the device explicitly says it does
@@ -2330,6 +2348,77 @@ mod tests {
         f[4] = (func << 4) | swid;
         f[5] = code;
         f
+    }
+
+    /// 空槽（错误帧或静默）继续扫描，后面的配对设备仍能被找到。
+    #[test]
+    fn find_device_skips_empty_slots_and_keeps_scanning() {
+        let mut slot_error = error_frame(0x00, 0, 0, 0x03);
+        slot_error[1] = 1;
+        let mut normal = vec![0u8; REPORT_LEN];
+        normal[0] = 0x11;
+        normal[1] = 3;
+        normal[2] = 0x00;
+        let (io, _) = ScriptIo::script(vec![Some(slot_error), None, Some(normal)]);
+        let mut dev = hidpp_with(io);
+        assert_eq!(dev.find_device().unwrap(), Some(3));
+    }
+
+    /// 全部索引都无应答：返回 Ok(None)，由 open 统一报“鼠标可能休眠”。
+    #[test]
+    fn find_device_reports_no_response_for_silent_slots() {
+        let (io, _) = ScriptIo::script(vec![None, None, None, None, None, None]);
+        let mut dev = hidpp_with(io);
+        assert_eq!(dev.find_device().unwrap(), None);
+    }
+
+    /// 发送/读取故障不能被吞成“没有设备应答”。
+    struct FailingIo {
+        send_error: Option<SendError>,
+        recv_error: bool,
+    }
+
+    impl HidTransport for FailingIo {
+        fn send(&mut self, _report: &[u8]) -> Result<(), SendError> {
+            match &self.send_error {
+                Some(e) => Err(e.clone()),
+                None => Ok(()),
+            }
+        }
+
+        fn recv(&mut self, _timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+            if self.recv_error {
+                Err("读取应答失败（错误码 1）".into())
+            } else {
+                Ok(None)
+            }
+        }
+
+        fn alive(&self) -> bool {
+            true
+        }
+    }
+
+    #[test]
+    fn find_device_keeps_explicit_transport_errors() {
+        let mut dev = hidpp_with(Box::new(FailingIo {
+            send_error: Some(SendError::Failed("发送失败（错误码 1）".into())),
+            recv_error: false,
+        }));
+        assert!(matches!(dev.find_device(), Err(ReadFailure::Failed(_))));
+
+        let mut dev = hidpp_with(Box::new(FailingIo {
+            send_error: None,
+            recv_error: true,
+        }));
+        assert!(matches!(dev.find_device(), Err(ReadFailure::Failed(_))));
+
+        // 发送超时表示结果未知，仍按无应答处理。
+        let mut dev = hidpp_with(Box::new(FailingIo {
+            send_error: Some(SendError::Timeout("发送未完成".into())),
+            recv_error: false,
+        }));
+        assert!(matches!(dev.find_device(), Err(ReadFailure::NoResponse(_))));
     }
 
     /// 头帧缺失长度字节时先重试一次：偶发短帧能被救回来，不能让会话降级。
