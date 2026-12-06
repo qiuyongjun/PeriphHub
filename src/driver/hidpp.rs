@@ -285,11 +285,27 @@ impl Hidpp {
         (!self.stages.is_empty()).then_some(self.default_index)
     }
 
+    /// 自检恢复入口的公共边界：只读会话、未验证型号和没有已验证布局的
+    /// 会话都不能借这两个方法写设备。
+    fn restore_guard(&self, action: &str) -> Result<(), String> {
+        if self.read_only {
+            return Err(format!("只读诊断会话不能{action}"));
+        }
+        if !self.writable {
+            return Err("该型号尚未完成真机验证，当前只允许读取".into());
+        }
+        if self.layout.is_none() {
+            return Err(format!("没有已验证的板载布局，不能{action}"));
+        }
+        Ok(())
+    }
+
     /// 自检恢复用：把板载默认档写回 `idx`，运行态 DPI 由调用方另行恢复。
     ///
     /// 返回值只反映“默认档是否已确认落盘”：扇区回读成功、仅提交后的
     /// 实时 DPI 恢复失败时仍按成功返回，运行态由 `pending_restore` 补偿。
     pub fn restore_onboard_default(&mut self, idx: u8) -> Result<(), String> {
+        self.restore_guard("恢复默认档")?;
         let Some(layout) = self.layout else {
             return Err("没有已验证的板载布局，无法恢复默认档".into());
         };
@@ -325,7 +341,19 @@ impl Hidpp {
     }
 
     /// 把传感器放回提交前的实时值并回读确认；自检恢复也走这里。
+    ///
+    /// 恢复值必须落在该型号的已证实范围内；内部补偿路径用
+    /// [`Self::restore_live_dpi_inner`]，不受自检入口的边界限制。
     pub fn restore_live_dpi(&mut self, live: u16) -> Result<(), String> {
+        self.restore_guard("恢复运行态 DPI")?;
+        let (min, max) = self.limits.dpi;
+        if live < min || live > max {
+            return Err(format!("运行态 DPI {live} 超出已证实范围 {min}–{max}"));
+        }
+        self.restore_live_dpi_inner(live)
+    }
+
+    fn restore_live_dpi_inner(&mut self, live: u16) -> Result<(), String> {
         let Some(fi) = self.f_dpi else {
             return Ok(());
         };
@@ -1104,7 +1132,7 @@ impl Hidpp {
     /// 当场恢复成功才清掉它。
     fn defer_live_dpi(&mut self, live: u16) -> Result<(), String> {
         self.pending_restore = Some(live);
-        match self.restore_live_dpi(live) {
+        match self.restore_live_dpi_inner(live) {
             Ok(()) => {
                 self.pending_restore = None;
                 Ok(())
@@ -3087,6 +3115,58 @@ mod tests {
             before,
             "只读会话不能发送变更帧"
         );
+    }
+
+    /// 自检恢复入口也是写设备：只读会话、未验证型号和没有已验证布局的
+    /// 会话必须直接拒绝，且不能发出任何帧。
+    #[test]
+    fn restore_entries_respect_read_only_and_unverified_bounds() {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        let before = state.lock().unwrap().sent.len();
+
+        dev.read_only = true;
+        assert!(dev.restore_onboard_default(1).is_err());
+        assert!(dev.restore_live_dpi(800).is_err());
+
+        dev.read_only = false;
+        dev.writable = false;
+        assert!(dev.restore_onboard_default(1).is_err());
+        assert!(dev.restore_live_dpi(800).is_err());
+
+        dev.writable = true;
+        dev.layout = None;
+        assert!(dev.restore_onboard_default(1).is_err());
+        assert!(dev.restore_live_dpi(800).is_err());
+        assert_eq!(
+            state.lock().unwrap().sent.len(),
+            before,
+            "被拒绝的恢复不能发帧"
+        );
+    }
+
+    /// 恢复值必须落在布局/型号的已证实范围内。
+    #[test]
+    fn restore_values_follow_verified_bounds() {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        let before = state.lock().unwrap().sent.len();
+        assert!(dev.restore_onboard_default(99).is_err(), "档位超出布局");
+        let (_, dpi_max) = dev.limits.dpi;
+        assert!(
+            dev.restore_live_dpi(dpi_max + 1).is_err(),
+            "运行态 DPI 超出已证实范围"
+        );
+        assert_eq!(state.lock().unwrap().sent.len(), before);
+    }
+
+    /// 已验证的可写会话仍能正常恢复：边界校验不能挡住自检本身。
+    #[test]
+    fn verified_writable_session_can_restore() {
+        let (io, _state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        dev.restore_onboard_default(1).expect("默认档恢复");
+        dev.restore_live_dpi(800).expect("运行态 DPI 恢复");
     }
 
     /// 回报率的扇区编码回归：领域 Hz 写进 report_rate 字节必须仍是整数
