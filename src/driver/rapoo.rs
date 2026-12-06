@@ -1074,13 +1074,19 @@ mod tests {
 
     struct FakeState {
         mem: BTreeMap<u32, [u8; 4]>,
+        /// `0xA5` 写入先停在这里；只有 `0xA3` 提交才落到 `mem`，读命令看不到。
+        staged: BTreeMap<u32, [u8; 4]>,
         /// 真机应答缓冲区会一直重复上一条应答，直到下一条命令覆盖它。
         reply: Vec<u8>,
         commits: usize,
         writes: usize,
         reads: usize,
-        /// 写命令仍回 OK，但不落到寄存器：模拟接收器吞命令。
+        /// 写命令仍回 OK，但不进暂存区：模拟接收器吞命令。
         drop_writes: bool,
+        /// 提交命令被吞：暂存写入不落盘，也不回提交应答。
+        drop_commit: bool,
+        /// 指定块写入返回错误状态，模拟部分块失败。
+        fail_write_at: Option<u32>,
         /// 提交已经生效、只是应答丢了：缓冲区保持上一条应答。
         lose_commit_reply: bool,
         /// 只吞掉下一条读命令的应答，用来确认读仍在自动重试。
@@ -1114,11 +1120,14 @@ mod tests {
             }
             let state = Arc::new(Mutex::new(FakeState {
                 mem,
+                staged: BTreeMap::new(),
                 reply: Vec::new(),
                 commits: 0,
                 writes: 0,
                 reads: 0,
                 drop_writes: false,
+                drop_commit: false,
+                fail_write_at: None,
                 lose_commit_reply: false,
                 drop_read_once: false,
             }));
@@ -1151,21 +1160,39 @@ mod tests {
                     }
                 }
                 0xA5 => {
-                    if !s.drop_writes {
+                    s.writes += 1;
+                    if s.fail_write_at.is_some_and(|block| block == addr & !3) {
+                        // 设备拒绝这个块：后面的块不能再写，整批不能提交。
+                        reply[0] = 0xE1;
+                    } else if !s.drop_writes {
                         let block = addr & !3;
                         let off = (addr - block) as usize;
-                        let mut bytes = s.mem.get(&block).copied().unwrap_or([0; 4]);
+                        let base = s
+                            .staged
+                            .get(&block)
+                            .or_else(|| s.mem.get(&block))
+                            .copied()
+                            .unwrap_or([0; 4]);
+                        let mut bytes = base;
                         bytes[off..off + len].copy_from_slice(&report[8..8 + len]);
-                        s.mem.insert(block, bytes);
+                        s.staged.insert(block, bytes);
                     }
-                    s.writes += 1;
                 }
                 0xA3 => {
                     s.commits += 1;
-                    if s.lose_commit_reply {
+                    if s.drop_commit {
+                        // 提交被吞：暂存写入不落盘，缓冲区保持上一条应答。
                         keep_stale = true;
+                    } else {
+                        for (block, bytes) in std::mem::take(&mut s.staged) {
+                            s.mem.insert(block, bytes);
+                        }
+                        if s.lose_commit_reply {
+                            keep_stale = true;
+                        } else {
+                            reply[1] = 0x7D;
+                        }
                     }
-                    reply[1] = 0x7D;
                 }
                 0xAA => {
                     reply[1] = 1;
@@ -1451,6 +1478,86 @@ mod tests {
             "提交结果未知时不能再提交一次"
         );
         assert!(dev.pending.is_empty(), "未确认时不保留待校验目标");
+    }
+
+    /// 写入在提交前只进暂存区：提交被吞时寄存器保持原值。
+    #[test]
+    fn staged_writes_need_a_commit_to_take_effect() {
+        let (io, state) = FakeIo::new();
+        state.lock().unwrap().drop_commit = true;
+        let mut dev = test_rapoo(io);
+        let mut snap = seven_stages();
+
+        match dev.apply(Cmd::Lod(3), &mut snap).unwrap_err() {
+            WriteError::Unconfirmed(m) => assert!(m.contains("超时"), "{m}"),
+            other => panic!("提交被吞必须报未确认，实际 {other:?}"),
+        }
+        let s = state.lock().unwrap();
+        assert_eq!(s.commits, 1);
+        assert_eq!(
+            s.mem[&VT1_PRO.lod_addr],
+            [2, 1, 1, 0],
+            "没有提交就不能改寄存器"
+        );
+        assert_eq!(
+            s.staged[&VT1_PRO.lod_addr],
+            [3, 1, 1, 0],
+            "写入应停在暂存区"
+        );
+    }
+
+    /// 多个脏块里有一个被设备拒绝：整批在提交前停止，已暂存的块不能落盘。
+    #[test]
+    fn a_partial_block_failure_stops_the_batch_before_commit() {
+        let (io, state) = FakeIo::new();
+        state.lock().unwrap().fail_write_at = Some(VT1_PRO.dpi_x_addr);
+        let mut dev = test_rapoo(io);
+        let mut snap = seven_stages();
+
+        match dev.apply_batch(&[Cmd::Lod(3), Cmd::Dpi(1, 1200)], &mut snap) {
+            Err(WriteError::Unconfirmed(m)) => assert!(m.contains("0xe1"), "{m}"),
+            other => panic!("部分块失败必须报未确认，实际 {other:?}"),
+        }
+        let s = state.lock().unwrap();
+        assert_eq!(s.commits, 0, "失败后不能提交");
+        assert_eq!(
+            s.mem[&VT1_PRO.lod_addr],
+            [2, 1, 1, 0],
+            "未提交的暂存写入不能生效"
+        );
+        assert_eq!(
+            s.mem[&VT1_PRO.dpi_x_addr],
+            [0x90, 0x01, 0x20, 0x03],
+            "被拒绝的块不能落盘"
+        );
+    }
+
+    /// 协议不回显地址：X/Y 整表逐字节相同时，新应答与过期回放无法区分。
+    /// 驱动必须保守地重发后报无应答，不能把 X 的数据当成 Y。
+    #[test]
+    fn truly_identical_xy_replies_are_never_guessed() {
+        let (io, state) = FakeIo::new();
+        {
+            let mut s = state.lock().unwrap();
+            let x: Vec<[u8; 4]> = (0..4u32)
+                .map(|i| s.mem[&(VT1_PRO.dpi_x_addr + i * 4)])
+                .collect();
+            for (i, bytes) in x.into_iter().enumerate() {
+                s.mem.insert(VT1_PRO.dpi_y_addr + i as u32 * 4, bytes);
+            }
+        }
+        let mut dev = test_rapoo(io);
+        let reads_before = state.lock().unwrap().reads;
+
+        match dev.read_only_snapshot() {
+            Err(ReadFailure::NoResponse(m)) => assert!(m.contains("超时"), "{m}"),
+            Err(other) => panic!("应为无响应，实际 {other:?}"),
+            Ok(_) => panic!("相同 X/Y 应答不能被猜成合法数据"),
+        }
+        assert!(
+            state.lock().unwrap().reads > reads_before + 1,
+            "必须先重发一次再放弃"
+        );
     }
 
     /// 读超时仍是自动重发一次：读取没有副作用，重发只是再读一遍。
