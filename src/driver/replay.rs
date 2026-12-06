@@ -6,8 +6,10 @@
 //!   顺序和只读边界。任何不在 fixture 里的请求（包括写入/提交）都会让
 //!   会话立刻失败。
 //!
-//! 时序字段只作为记录保留，不在单测里真实等待：异常通过应答序列复现，
-//! 不靠睡眠时间。
+//! 时序字段按虚拟时钟回放：`recv` 的等待预算推进时间，应答在
+//! `delay_ms` 到点后才交付。没被消费的应答留在排期表里，可以跨请求
+//! 作为迟到帧出现，而不是在下一帧请求时被悄悄丢掉——这正是真机上
+//! “迟到的上一条应答被下一个请求误收”的现场，单测必须能复现。
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
@@ -52,7 +54,7 @@ struct Exchange {
     /// 本次请求之后依次交给驱动的原始帧。空数组表示设备没有应答。
     #[serde(default)]
     responses: Vec<String>,
-    /// 录制时的应答时延（毫秒）。回放不真实等待，只用于文档和校验。
+    /// 录制时的应答时延（毫秒）。回放按虚拟时钟推进，不真实等待。
     #[serde(default)]
     delay_ms: u32,
     #[serde(default)]
@@ -61,8 +63,16 @@ struct Exchange {
 
 struct Scripted {
     request: Vec<u8>,
-    responses: VecDeque<Vec<u8>>,
+    responses: Vec<Vec<u8>>,
+    delay: Duration,
     note: String,
+}
+
+/// 已排期、尚未交付的一帧应答。
+struct Scheduled {
+    due: Duration,
+    seq: u64,
+    frame: Vec<u8>,
 }
 
 /// 回放期间发出的全部请求，供只读边界断言使用。
@@ -101,7 +111,11 @@ impl ReplayLog {
 
 pub(crate) struct ReplayTransport {
     pending: VecDeque<Scripted>,
-    current: VecDeque<Vec<u8>>,
+    /// 已排期但还没交出去的应答；包含旧请求的迟到帧，跨请求保留。
+    scheduled: Vec<Scheduled>,
+    /// 虚拟时间：只在 `recv` 等待时前进，不真实睡眠。
+    now: Duration,
+    seq: u64,
     log: ReplayLog,
 }
 
@@ -150,6 +164,7 @@ impl ReplayTransport {
                 Scripted {
                     request: parse_hex(&exchange.request),
                     responses: exchange.responses.iter().map(|r| parse_hex(r)).collect(),
+                    delay: Duration::from_millis(exchange.delay_ms as u64),
                     note: exchange.note,
                 }
             })
@@ -159,7 +174,9 @@ impl ReplayTransport {
         (
             Self {
                 pending,
-                current: VecDeque::new(),
+                scheduled: Vec::new(),
+                now: Duration::ZERO,
+                seq: 0,
                 log: log.clone(),
             },
             log,
@@ -190,12 +207,30 @@ impl HidTransport for ReplayTransport {
             )));
         }
         let next = self.pending.pop_front().expect("已检查非空");
-        self.current = next.responses;
+        let due = self.now + next.delay;
+        for frame in next.responses {
+            self.scheduled.push(Scheduled {
+                due,
+                seq: self.seq,
+                frame,
+            });
+            self.seq += 1;
+        }
+        // 迟到帧按真实到达时间排序；同一时刻保持 fixture 里的先后顺序。
+        self.scheduled.sort_by_key(|s| (s.due, s.seq));
         Ok(())
     }
 
-    fn recv(&mut self, _timeout: Duration) -> Result<Option<Vec<u8>>, String> {
-        Ok(self.current.pop_front())
+    fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
+        let horizon = self.now + timeout;
+        if let Some(pos) = self.scheduled.iter().position(|s| s.due <= horizon) {
+            let scheduled = self.scheduled.remove(pos);
+            // 到期时间可能早于当前虚拟时间（上一轮等待已经越过它）。
+            self.now = self.now.max(scheduled.due);
+            return Ok(Some(scheduled.frame));
+        }
+        self.now = horizon;
+        Ok(None)
     }
 
     fn alive(&self) -> bool {
@@ -221,4 +256,82 @@ fn hex(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02X}"))
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ReplayTransport;
+    use crate::driver::transport::HidTransport;
+    use std::time::Duration;
+
+    fn fixture(exchanges: &str) -> String {
+        format!(
+            r#"{{
+              "schema": 1,
+              "device": {{"brand":"Test","model":"Replay","vid":"046D","pid":"C53F","connection":"wired"}},
+              "source": {{"kind":"synthetic","ref":"时序测试"}},
+              "session":"timing",
+              "exchanges":[{exchanges}]
+            }}"#
+        )
+    }
+
+    fn exchange(request: &str, delay_ms: u32, responses: &[&str]) -> String {
+        let responses = responses
+            .iter()
+            .map(|r| format!("\"{r}\""))
+            .collect::<Vec<_>>()
+            .join(",");
+        format!(r#"{{"request":"{request}","responses":[{responses}],"delay_ms":{delay_ms}}}"#)
+    }
+
+    /// 应答按虚拟时钟交付：预算没到 `delay_ms` 就不能提前读到。
+    #[test]
+    fn responses_are_delivered_only_after_their_delay() {
+        let json = fixture(&exchange("AA BB", 100, &["01 02 03"]));
+        let (mut replay, _log) = ReplayTransport::from_json(&json);
+        replay.send(&[0xAA, 0xBB]).unwrap();
+        assert_eq!(replay.recv(Duration::from_millis(99)).unwrap(), None);
+        assert_eq!(
+            replay.recv(Duration::from_millis(1)).unwrap(),
+            Some(vec![1, 2, 3])
+        );
+    }
+
+    /// 旧请求的迟到帧不能被下一请求覆盖；它按到达时间排在新应答之后。
+    #[test]
+    fn unconsumed_replies_survive_the_next_request() {
+        let json = fixture(&format!(
+            "{},{}",
+            exchange("AA BB", 200, &["01"]),
+            exchange("CC DD", 0, &["02"])
+        ));
+        let (mut replay, _log) = ReplayTransport::from_json(&json);
+        replay.send(&[0xAA, 0xBB]).unwrap();
+        assert_eq!(replay.recv(Duration::from_millis(100)).unwrap(), None);
+
+        replay.send(&[0xCC, 0xDD]).unwrap();
+        assert_eq!(replay.recv(Duration::ZERO).unwrap(), Some(vec![2]));
+        assert_eq!(
+            replay.recv(Duration::from_millis(100)).unwrap(),
+            Some(vec![1])
+        );
+    }
+
+    /// 同一请求里没消费完的应答同样保留，不能在下一次 send 时清空。
+    #[test]
+    fn partially_consumed_exchange_keeps_remaining_frames() {
+        let json = fixture(&format!(
+            "{},{}",
+            exchange("AA BB", 0, &["01", "02"]),
+            exchange("CC DD", 0, &["03"])
+        ));
+        let (mut replay, _log) = ReplayTransport::from_json(&json);
+        replay.send(&[0xAA, 0xBB]).unwrap();
+        assert_eq!(replay.recv(Duration::ZERO).unwrap(), Some(vec![1]));
+
+        replay.send(&[0xCC, 0xDD]).unwrap();
+        assert_eq!(replay.recv(Duration::ZERO).unwrap(), Some(vec![2]));
+        assert_eq!(replay.recv(Duration::ZERO).unwrap(), Some(vec![3]));
+    }
 }
