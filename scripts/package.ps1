@@ -24,6 +24,15 @@ try {
     if (-not (Test-Path $exe)) { throw "找不到构建产物：$exe" }
     if (-not (Test-Path $diagnose)) { throw "找不到诊断工具：$diagnose" }
 
+    # 只检查文件存在挡不住旧构建：-SkipBuild 或显式 -Version 时，旧 exe 会
+    # 被按新版本号打包。两个程序的嵌入版本都必须等于目标版本。
+    foreach ($bin in @($exe, $diagnose)) {
+        $fileVersion = "$((Get-Item $bin).VersionInfo.FileVersion)".Trim()
+        if ($fileVersion -ne $Version) {
+            throw "构建产物版本不符：$bin 的嵌入版本为 '$fileVersion'，目标为 '$Version'；请去掉 -SkipBuild 重新编译"
+        }
+    }
+
     $name = "PeriphHub-v$Version-win-x64"
     $dist = Join-Path $root 'dist'
     $stage = Join-Path $dist $name
