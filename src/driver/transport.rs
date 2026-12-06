@@ -679,18 +679,167 @@ pub(crate) struct BlockingHid {
     report_id: u8,
     report_len: usize,
     path: Vec<u16>,
-    /// 该集合不回中断 IN 报告时，改用带超时的控制端点读取。
-    fallback: bool,
     /// 回退通道单独开一个 overlapped 句柄：不能和主 `ReadFile` 抢同一个
     /// 输入队列，也只在确实需要时才打开。
     control: Option<OverlappedHid>,
-    /// 上一次控制端点探测的时刻；失败后冷却一段时间再试。
-    last_probe: Option<Instant>,
+    probe: ProbeState,
+}
+
+/// 连续超时后的控制端点探测状态。
+///
+/// 探测必须在中断读取**之前**预留预算：中断读取会吃满传入的时限，
+/// 等它超时再探测只剩取消宽限，达不到控制读取需要的最小窗口。
+struct ProbeState {
+    /// 已永久切到控制端点，不再读中断端点。
+    fallback: bool,
+    /// 只读诊断会话：不允许回退到控制端点读取。
+    strict: bool,
     /// 连续无数据次数，用于提示“可能只支持控制端点”。
     timeouts: u32,
+    /// 上一次控制端点探测的时刻；失败后冷却一段时间再试。
+    last_probe: Option<Instant>,
     hinted: bool,
-    /// 只读诊断会话：不允许回退到控制端点读取或同步发送。
-    strict: bool,
+}
+
+impl ProbeState {
+    fn new(strict: bool, fallback: bool) -> Self {
+        Self {
+            fallback,
+            strict,
+            timeouts: 0,
+            last_probe: None,
+            hinted: false,
+        }
+    }
+
+    fn note_timeout(&mut self) {
+        self.timeouts = self.timeouts.saturating_add(1);
+        if self.timeouts >= 5 && !self.hinted {
+            self.hinted = true;
+            if self.strict {
+                crate::log::line("WARN", "只读诊断连续读取超时，已停止；不会回退到控制端点");
+            } else if self.fallback {
+                crate::log::line("WARN", "控制端点连续读取超时；设备可能休眠，保持在线重试");
+            } else {
+                crate::log::line(
+                    "WARN",
+                    "连续读取超时；已尝试控制端点探测，设备可能休眠或不支持中断读取",
+                );
+            }
+        }
+    }
+
+    /// 达到探测条件时返回本次应预留的探测预算。
+    fn due_budget(&self, left: Duration) -> Option<Duration> {
+        if self.strict || self.fallback || self.timeouts < CONTROL_PROBE_AFTER {
+            return None;
+        }
+        if self
+            .last_probe
+            .is_some_and(|t| t.elapsed() < CONTROL_PROBE_COOLDOWN)
+        {
+            return None;
+        }
+        probe_budget(left)
+    }
+}
+
+/// 中断读取失败：`unsupported` 表示集合本身不支持带超时的读取。
+struct ReadError {
+    message: String,
+    unsupported: bool,
+}
+
+/// 一次带自动回退的读取。
+///
+/// 连续超时后先探测控制端点：成功就永久切换，失败进入冷却。探测与
+/// 中断读取共用同一个截止时间，总时长不突破调用方的预算。
+fn read_with_fallback<I, C>(
+    state: &mut ProbeState,
+    report_id: u8,
+    report_len: usize,
+    timeout: Duration,
+    mut interrupt: I,
+    mut control: C,
+) -> Result<Option<Vec<u8>>, String>
+where
+    I: FnMut(Duration) -> Result<Option<Vec<u8>>, ReadError>,
+    C: FnMut(Duration) -> Result<Option<Vec<u8>>, String>,
+{
+    let normalize = |frame| normalize_reply(frame, report_id, report_len);
+    if state.fallback {
+        return match control(timeout) {
+            Ok(Some(frame)) => {
+                state.timeouts = 0;
+                Ok(normalize(frame))
+            }
+            Ok(None) => {
+                state.note_timeout();
+                Ok(None)
+            }
+            Err(e) => Err(e),
+        };
+    }
+    let deadline = Instant::now() + timeout;
+    // 先探测：中断读取会把剩余预算全部用掉，等它超时再探就只剩取消宽限。
+    if let Some(budget) = state.due_budget(timeout) {
+        state.last_probe = Some(Instant::now());
+        if let Ok(Some(frame)) = control(budget) {
+            if let Some(reply) = normalize(frame) {
+                state.fallback = true;
+                state.timeouts = 0;
+                crate::log::line("WARN", "设备只认控制端点读取，已切换到带超时的回退通道");
+                return Ok(Some(reply));
+            }
+        }
+    }
+    loop {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Ok(None);
+        }
+        match interrupt(left) {
+            Ok(Some(frame)) => {
+                state.timeouts = 0;
+                // 其他输入报告（长度不符）不是协议应答，丢掉后继续等。
+                if let Some(reply) = normalize(frame) {
+                    return Ok(Some(reply));
+                }
+            }
+            Ok(None) => {
+                state.note_timeout();
+                return Ok(None);
+            }
+            Err(e) => {
+                if e.unsupported {
+                    if state.strict {
+                        return Err("该集合不支持带超时的读取，只读诊断不回退到控制端点".into());
+                    }
+                    state.fallback = true;
+                    crate::log::line(
+                        "WARN",
+                        "该设备不支持 overlapped 读取，已切换到带超时的控制端点",
+                    );
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Ok(None);
+                    }
+                    return match control(left) {
+                        Ok(Some(frame)) => {
+                            state.timeouts = 0;
+                            Ok(normalize(frame))
+                        }
+                        Ok(None) => {
+                            state.note_timeout();
+                            Ok(None)
+                        }
+                        Err(e) => Err(e),
+                    };
+                }
+                return Err(e.message);
+            }
+        }
+    }
 }
 
 impl BlockingHid {
@@ -732,47 +881,14 @@ impl BlockingHid {
             report_id,
             report_len,
             path: path.to_vec(),
-            fallback,
             control: None,
-            last_probe: None,
-            timeouts: 0,
-            hinted: false,
-            strict,
+            probe: ProbeState::new(strict, fallback),
         })
-    }
-
-    fn note_timeout(&mut self) {
-        self.timeouts = self.timeouts.saturating_add(1);
-        if self.timeouts >= 5 && !self.hinted {
-            self.hinted = true;
-            if self.strict {
-                crate::log::line("WARN", "只读诊断连续读取超时，已停止；不会回退到控制端点");
-            } else if self.fallback {
-                crate::log::line("WARN", "控制端点连续读取超时；设备可能休眠，保持在线重试");
-            } else {
-                crate::log::line(
-                    "WARN",
-                    "连续读取超时；已尝试控制端点探测，设备可能休眠或不支持中断读取",
-                );
-            }
-        }
     }
 
     /// 打开时校验 VID/PID 用；之后驱动不再需要设备属性。
     pub(crate) fn ids(&self) -> Option<(u16, u16)> {
         self.inner.ids()
-    }
-
-    /// 控制端点读取。第一次需要时才开第二个句柄，避免正常设备多占一个
-    /// 文件对象；读取本身仍然带 overlapped 超时和取消确认。
-    fn control_read(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
-        if self.control.is_none() {
-            self.control = Some(OverlappedHid::open(&self.path, self.report_len + 1)?);
-        }
-        self.control
-            .as_mut()
-            .expect("control handle just created")
-            .control_read(self.report_id, timeout)
     }
 }
 
@@ -785,94 +901,36 @@ impl HidTransport for BlockingHid {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
-        if self.fallback {
-            return match self.control_read(timeout) {
-                Ok(Some(frame)) => {
-                    self.timeouts = 0;
-                    Ok(normalize_reply(frame, self.report_id, self.report_len))
+        let Self {
+            inner,
+            report_id,
+            report_len,
+            path,
+            control,
+            probe,
+        } = self;
+        read_with_fallback(
+            probe,
+            *report_id,
+            *report_len,
+            timeout,
+            |t| {
+                inner.recv(t).map_err(|message| ReadError {
+                    unsupported: inner.read_unsupported(),
+                    message,
+                })
+            },
+            |t| {
+                // 第一次需要时才开第二个句柄，避免正常设备多占一个文件对象。
+                if control.is_none() {
+                    *control = Some(OverlappedHid::open(path, *report_len + 1)?);
                 }
-                Ok(None) => {
-                    self.note_timeout();
-                    Ok(None)
-                }
-                Err(e) => Err(e),
-            };
-        }
-        let deadline = Instant::now() + timeout;
-        loop {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Ok(None);
-            }
-            match self.inner.recv(left) {
-                Ok(Some(frame)) => {
-                    self.timeouts = 0;
-                    // 其他输入报告（长度不符）不是协议应答，丢掉后继续等。
-                    if let Some(reply) = normalize_reply(frame, self.report_id, self.report_len) {
-                        return Ok(Some(reply));
-                    }
-                }
-                Ok(None) => {
-                    self.note_timeout();
-                    // 有些设备（本机 VT1 Pro 有线）根本不发中断 IN 报告，
-                    // 只在 GET_INPUT_REPORT 控制请求上回包。连续超时后试一次
-                    // 带超时的控制读取；成功就永久切换，失败冷却后再试。
-                    // 中断读取可能已经用掉整个预算：探测必须共享同一个截止
-                    // 时间，预算不足就留给下一次调用，不能把 450ms 拖成 600ms。
-                    let left = deadline.saturating_duration_since(Instant::now());
-                    let probe_due = self
-                        .last_probe
-                        .is_none_or(|t| t.elapsed() >= CONTROL_PROBE_COOLDOWN);
-                    if !self.strict && probe_due && self.timeouts >= CONTROL_PROBE_AFTER {
-                        if let Some(budget) = probe_budget(left) {
-                            self.last_probe = Some(Instant::now());
-                            if let Ok(Some(frame)) = self.control_read(budget) {
-                                if let Some(reply) =
-                                    normalize_reply(frame, self.report_id, self.report_len)
-                                {
-                                    self.fallback = true;
-                                    self.timeouts = 0;
-                                    crate::log::line(
-                                        "WARN",
-                                        "设备只认控制端点读取，已切换到带超时的回退通道",
-                                    );
-                                    return Ok(Some(reply));
-                                }
-                            }
-                        }
-                    }
-                    return Ok(None);
-                }
-                Err(e) => {
-                    if self.inner.read_unsupported() {
-                        if self.strict {
-                            return Err("该集合不支持带超时的读取，只读诊断不回退到控制端点".into());
-                        }
-                        self.fallback = true;
-                        crate::log::line(
-                            "WARN",
-                            "该设备不支持 overlapped 读取，已切换到带超时的控制端点",
-                        );
-                        let left = deadline.saturating_duration_since(Instant::now());
-                        if left.is_zero() {
-                            return Ok(None);
-                        }
-                        return match self.control_read(left) {
-                            Ok(Some(frame)) => {
-                                self.timeouts = 0;
-                                Ok(normalize_reply(frame, self.report_id, self.report_len))
-                            }
-                            Ok(None) => {
-                                self.note_timeout();
-                                Ok(None)
-                            }
-                            Err(e) => Err(e),
-                        };
-                    }
-                    return Err(e);
-                }
-            }
-        }
+                control
+                    .as_mut()
+                    .expect("control handle just created")
+                    .control_read(*report_id, t)
+            },
+        )
     }
 
     fn alive(&self) -> bool {
@@ -882,7 +940,11 @@ impl HidTransport for BlockingHid {
 
 #[cfg(test)]
 mod tests {
-    use super::{control_payload, normalize_reply};
+    use super::{
+        control_payload, normalize_reply, read_with_fallback, ProbeState, ReadError,
+        CONTROL_PROBE_AFTER, CONTROL_PROBE_COOLDOWN, CONTROL_PROBE_MS,
+    };
+    use std::time::{Duration, Instant};
 
     const REPORT_LEN: usize = 32;
     const REPORT_ID: u8 = 0xBA;
@@ -990,5 +1052,169 @@ mod tests {
         assert_eq!(budget(99), None);
         assert_eq!(budget(100), Some(std::time::Duration::from_millis(100)));
         assert_eq!(budget(450), Some(std::time::Duration::from_millis(150)));
+    }
+
+    fn probe_state(strict: bool, timeouts: u32) -> ProbeState {
+        ProbeState {
+            fallback: false,
+            strict,
+            timeouts,
+            last_probe: None,
+            hinted: true,
+        }
+    }
+
+    /// 连续超时后必须在中断读取**之前**探测：中断读取会吃满预算，等它
+    /// 超时再探只剩取消宽限，自动回退永远不会触发。探测成功后永久切换。
+    #[test]
+    fn consecutive_timeouts_probe_before_interrupt_and_switch() {
+        let mut state = probe_state(false, 0);
+        for _ in 0..CONTROL_PROBE_AFTER {
+            let reply = read_with_fallback(
+                &mut state,
+                REPORT_ID,
+                REPORT_LEN,
+                Duration::from_millis(450),
+                |_| Ok(None),
+                |_| panic!("未达连续超时阈值不应探测"),
+            )
+            .unwrap();
+            assert_eq!(reply, None);
+        }
+        assert_eq!(state.timeouts, CONTROL_PROBE_AFTER);
+
+        let frame = vec![0u8; REPORT_LEN];
+        let mut probe_budget = None;
+        let mut interrupt_budget = None;
+        let reply = read_with_fallback(
+            &mut state,
+            REPORT_ID,
+            REPORT_LEN,
+            Duration::from_millis(450),
+            |t| {
+                interrupt_budget = Some(t);
+                Ok(None)
+            },
+            |t| {
+                probe_budget = Some(t);
+                Ok(Some(frame.clone()))
+            },
+        )
+        .unwrap();
+        assert_eq!(reply, Some(frame));
+        assert_eq!(probe_budget, Some(Duration::from_millis(CONTROL_PROBE_MS)));
+        assert!(interrupt_budget.is_none(), "探测成功后不应再读中断端点");
+        assert!(state.fallback, "探测成功后应永久切换");
+        assert_eq!(state.timeouts, 0);
+
+        let reply = read_with_fallback(
+            &mut state,
+            REPORT_ID,
+            REPORT_LEN,
+            Duration::from_millis(450),
+            |_| panic!("切换后不应再读中断端点"),
+            |_| Ok(None),
+        )
+        .unwrap();
+        assert_eq!(reply, None);
+    }
+
+    /// 探测失败进入冷却：冷却期内不能反复探测，结束后才重试；中断读取
+    /// 拿到的是扣除探测时间后的剩余预算。
+    #[test]
+    fn failed_probe_cools_down_before_retry() {
+        let mut state = probe_state(false, CONTROL_PROBE_AFTER);
+        let mut probes = 0;
+        let interrupt_budget = std::cell::Cell::new(None);
+        let run = |state: &mut ProbeState, probes: &mut u32| {
+            read_with_fallback(
+                state,
+                REPORT_ID,
+                REPORT_LEN,
+                Duration::from_millis(450),
+                |t| {
+                    interrupt_budget.set(Some(t));
+                    Ok(None)
+                },
+                |_| {
+                    *probes += 1;
+                    Ok(None)
+                },
+            )
+            .unwrap()
+        };
+        assert_eq!(run(&mut state, &mut probes), None);
+        assert_eq!(probes, 1, "达到阈值后应探测一次");
+        assert!(
+            interrupt_budget.get().unwrap() <= Duration::from_millis(450),
+            "探测与中断读取必须共享同一个截止时间"
+        );
+        assert_eq!(run(&mut state, &mut probes), None);
+        assert_eq!(probes, 1, "冷却期内不能反复探测");
+
+        state.last_probe = Some(Instant::now() - CONTROL_PROBE_COOLDOWN - Duration::from_millis(1));
+        assert_eq!(run(&mut state, &mut probes), None);
+        assert_eq!(probes, 2, "冷却结束后应再次探测");
+    }
+
+    /// 只读诊断会话即使连续超时也不能探测控制端点。
+    #[test]
+    fn strict_sessions_never_probe() {
+        let mut state = probe_state(true, 10);
+        let reply = read_with_fallback(
+            &mut state,
+            REPORT_ID,
+            REPORT_LEN,
+            Duration::from_millis(450),
+            |_| Ok(None),
+            |_| panic!("只读诊断会话不应探测控制端点"),
+        )
+        .unwrap();
+        assert_eq!(reply, None);
+        assert!(!state.fallback);
+    }
+
+    /// 集合明确不支持 overlapped 读取时立即切换，不需要等连续超时。
+    #[test]
+    fn unsupported_interrupt_read_switches_immediately() {
+        let mut state = probe_state(false, 0);
+        let frame = vec![0u8; REPORT_LEN];
+        let reply = read_with_fallback(
+            &mut state,
+            REPORT_ID,
+            REPORT_LEN,
+            Duration::from_millis(450),
+            |_| {
+                Err(ReadError {
+                    message: "不支持".into(),
+                    unsupported: true,
+                })
+            },
+            |_| Ok(Some(frame.clone())),
+        )
+        .unwrap();
+        assert_eq!(reply, Some(frame));
+        assert!(state.fallback);
+    }
+
+    /// 只读诊断会话对“不支持”仍然直接失败，不回退。
+    #[test]
+    fn strict_sessions_reject_unsupported_reads() {
+        let mut state = probe_state(true, 0);
+        let err = read_with_fallback(
+            &mut state,
+            REPORT_ID,
+            REPORT_LEN,
+            Duration::from_millis(450),
+            |_| {
+                Err(ReadError {
+                    message: "不支持".into(),
+                    unsupported: true,
+                })
+            },
+            |_| panic!("只读诊断会话不应回退到控制端点"),
+        )
+        .unwrap_err();
+        assert!(err.contains("只读诊断"), "{err}");
     }
 }
