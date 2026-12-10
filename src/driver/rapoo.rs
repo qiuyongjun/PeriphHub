@@ -583,6 +583,8 @@ impl Rapoo {
         Ok((
             Snapshot {
                 model: String::new(),
+                // 雷柏协议没有可读的设备实例编号，身份只能靠 container id。
+                unit_id: None,
                 caps: if self.writable {
                     self.layout.caps
                 } else {

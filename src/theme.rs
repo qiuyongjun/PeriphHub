@@ -311,7 +311,9 @@ fn visuals(p: &Palette) -> egui::Visuals {
     v.widgets.active.fg_stroke = Stroke::new(1.0, p.text);
     v.widgets.active.corner_radius = CornerRadius::same(ctl::RADIUS);
     v.menu_corner_radius = CornerRadius::same(12);
-    v.window_corner_radius = CornerRadius::same(16);
+    // 与 `ui::widgets::CARD_RADIUS` 同值：这一项只作用于 egui 自己的 Window
+    // 边框（本应用没有用），写死是为了不让 theme 反向依赖 ui 层。
+    v.window_corner_radius = CornerRadius::same(12);
     v.window_stroke = Stroke::new(1.0, p.border);
     v.popup_shadow = egui::Shadow {
         offset: [0, 4],

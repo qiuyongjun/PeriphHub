@@ -1,6 +1,6 @@
 [package]
 name = "periphhub"
-version = "0.3.0-beta.3"
+version = "0.3.0-beta.4"
 edition = "2021"
 description = "Windows 桌面外设配置面板：直接通过 USB HID 厂商协议读写鼠标/键盘参数"
 authors = ["qiuyongjun"]
@@ -46,6 +46,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    # 启动时把保存的物理窗口位置换算成 egui 点：要问目标显示器的有效 DPI。
+    "Win32_UI_HiDpi",
     "Win32_UI_WindowsAndMessaging",
 ] }
 

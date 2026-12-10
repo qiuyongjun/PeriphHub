@@ -109,7 +109,7 @@ pwsh scripts/package.ps1 -SkipBuild  # 复用已有的 release 构建
 `PeriphHub-v<版本>-win-x64-setup.exe` 并一并计入校验和，否则只出便携版。
 推送 `v*` tag 后，`.github/workflows/release.yml` 会在 Windows runner 上
 运行 `cargo test`、执行同一个打包脚本，并自动创建 GitHub Release 附加 zip 和校验和。
-**tag 必须与 `Cargo.toml` 的 `version` 一致**（如 `v0.3.0-beta.3` ↔ `0.3.0-beta.3`），否则工作流直接失败。
+**tag 必须与 `Cargo.toml` 的 `version` 一致**（如 `v0.3.0-beta.4` ↔ `0.3.0-beta.4`），否则工作流直接失败。
 
 当前未做代码签名，用户首次运行会看到 SmartScreen“未知发布者”提示；如果以后接入证书，
 在打包脚本之后、创建 Release 之前加一步 `signtool sign /fd SHA256 /tr <时间戳服务> ...` 即可。
@@ -177,38 +177,49 @@ cargo test
      "mini_pos": [1600.0, 756.0],
      "mini_pinned": true,
      "main_pos": null,
-     "main_size": null
+     "main_size": null,
+     "pos_is_physical": true,
+     "dpi_baseline": {}
    }
    ```
 
    `theme` 可取值 `Dark` / `Light`。当前处于主界面还是浮窗是运行时状态，
    **不写进这个文件**：启动固定从浮窗开始，主界面随时能一键切回去。文件缺失或
    解析失败时一律回落默认值（深色 + 桌面浮窗），不会报错。
+
+   - `mini_pos` / `main_pos` 是**物理像素**（桌面上的绝对坐标），`main_size` 是逻辑点
+     （对应 `InnerSize`）。旧版本把位置按逻辑点存；`pos_is_physical` 为 `false` 时读入后
+     按当前缩放换算一次并置 `true`。这次换算只是近似（不知道当时的缩放），之后不会再
+     随换屏漂移。
+   - `dpi_baseline` 是“恢复初始值”的基线，键为 `容器 id|型号|实例编号`（读不到实例
+     编号的设备退回 `容器 id|型号`），只在实例与当前快照一致时读写。
 12. **开机自启动**：开关在"设置 → 开机自启动"，写入
    `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `PeriphHub` 值（带引号的 exe 绝对路径）。
    程序每次启动时若发现自启动已开，会重写一次该值，这样 exe 改名或挪目录后路径不会失效。
 
-> 注意：浮窗与主界面都是**透明无边框窗口**，卡片四周留 `mini::SHADOW_PAD`（16pt）透明边距：
-> 窗口矩形比可见卡片大一圈，这圈边距是投影（`ui::widgets::shadow_card`，σ=8 的两瓣高斯，
-> 看得见的部分到 12px 就结束，加下移 15px）的落脚处。圆角（`CARD_RADIUS` = 12）同样是手绘的，
-> 窗口本身没有圆角。
+> 注意：浮窗与主界面都是**透明无边框窗口**，窗口矩形只比可见卡片大 `chrome::WINDOW_PAD`（2pt）——
+> 这圈只留给边缘羽化，不承担投影。窗口圆角（`chrome::WINDOW_RADIUS` = 8）与页面内容卡片的圆角
+> （`ui::widgets::CARD_RADIUS` = 12）都是手绘的，窗口本身没有圆角。
 >
-> 这圈边距的代价与对应补丁：窗口是矩形的，边距上的点击本来会被本窗口吃掉。以前靠在
-> `WM_NCHITTEST` 里返回 `HTTRANSPARENT`，但按 Win32 文档它只在**同线程**窗口之间继续查找
+> 投影由 `src/shadow.rs` 的独立分层窗口画：它向客户区**外扩** `shadow::SHADOW_PAD`（16pt），
+> 不改变主窗口的尺寸。`WS_EX_LAYERED` 给逐像素 alpha（`UpdateLayeredWindow`），
+> `WS_EX_TRANSPARENT` 让它完全不参与命中测试，`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 不让它
+> 抢焦点、不进 Alt+Tab。像素与 `ui::widgets::shadow_card` 同源（σ=8 的两瓣高斯），所以窗口和
+> 页面内嵌卡片的影子观感一致；这个窗口连续绘制失败时只停用投影，主窗口的尺寸、圆角和操作边界
+> 都保持不变。
+>
+> 命中测试那一侧：窗口矩形仍是矩形，边上那 2pt 属于本窗口。`app::apply_card_region` 用
+> `SetWindowRgn` 把主窗口裁成卡片轮廓（比可见卡片再外扩 1–3px，由 `REGION_BLEED` 保住边缘羽化），
+> 区域之外的像素不属于这个窗口，点击直接落到桌面或其他应用，跨进程也成立。以前在
+> `WM_NCHITTEST` 里返回 `HTTRANSPARENT` 的做法只在**同线程**窗口之间继续查找
 > （[wm-nchittest](https://learn.microsoft.com/en-us/windows/win32/inputdev/wm-nchittest)），
-> 对桌面和其他应用无效——浮窗置顶时仍是一圈"隐形挡板"。现在的做法是：
+> 对桌面和其他应用无效——浮窗置顶时仍是一圈"隐形挡板"。
 >
-> 1. `app::apply_card_region` 用 `SetWindowRgn` 把主窗口裁成卡片形状。区域之外的像素不属于
->    这个窗口，点击直接落到下面的桌面或其他应用，跨进程也成立。
-> 2. 区域同样会裁掉绘制，投影因此搬到 `src/shadow.rs` 的独立分层窗口：`WS_EX_LAYERED` 给逐像素
->    alpha，`WS_EX_TRANSPARENT` 让它完全不参与命中测试，`WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW`
->    不让它抢焦点、不进 Alt+Tab。它永远贴在主窗口正下方，像素由同一组高斯环算出，和
->    `shadow_card` 逐环一致；那个窗口建不起来时退回主窗口自绘，这时也不裁区域。
-> 3. 拖动/缩放走的是系统模态循环，界面那侧不再有帧，所以几何同步挂在窗口过程里
->    （`app::window_hook` 处理 `WM_WINDOWPOSCHANGED` / `WM_MOVE` / `WM_SIZE`）。
+> 拖动/缩放走的是系统模态循环，界面那侧不再有帧，所以几何同步挂在窗口过程里
+> （`app::window_hook` 处理 `WM_WINDOWPOSCHANGED` / `WM_MOVE` / `WM_SIZE`）。
 >
-> 边缘缩放的命中区仍按可见卡片 + 圆角判定（`ui::chrome::resize_handles`）；贴边、Alt-Tab、
-> 任务栏缩略图仍按窗口矩形算，所以卡片实际离屏幕边会比设定值多出 16pt。
+> 边缘缩放的命中区按可见卡片 + 圆角判定（`ui::chrome::resize_handles`）；贴边、Alt-Tab、任务栏
+> 缩略图仍按窗口矩形算，而窗口只比卡片大 2pt，所以卡片离屏幕边的实际距离与设定值只差这 2pt。
 >
 > **窗口顶部那条 1px 深线的来由（已修）**：winit 对无边框窗口保留 `WS_CAPTION` / `WS_SIZEBOX`
 > 样式，靠改写非客户区（`WM_NCCALCSIZE`）把标题栏藏起来；为了让 DWM 仍画一层投影，它会故意把
@@ -231,9 +242,9 @@ cargo test
 > 摘样式后屏幕上剩下的唯一一圈线，是界面自己画的卡片描边（`theme::Palette::border`，颜色跟随主题，
 > 当前浅色为 RGB(226, 231, 238)、深色为 RGB(45, 50, 60)）。
 > Windows 11 上额外把 `DWMWA_BORDER_COLOR` 设为 `NONE`，关掉 DWM 给透明窗口补的那一圈 1px 边框。
-> `DWMWA_WINDOW_CORNER_PREFERENCE` 现在**不再设置**：它作用在窗口矩形上，而这个矩形比卡片大一圈
-> `SHADOW_PAD`，圆角切出来的是透明区域，等于没生效（78e391c 已移除）。Windows 10 不支持这些属性，
-> 调用失败即忽略。
+> `DWMWA_WINDOW_CORNER_PREFERENCE` 现在**不再设置**：圆角由界面自绘（逐像素透明窗口没有
+> 可用的系统圆角），DWM 的圆角作用在窗口矩形上，和自绘轮廓不是同一条弧（78e391c 已移除）。
+> Windows 10 不支持这些属性，调用失败即忽略。
 
 ---
 

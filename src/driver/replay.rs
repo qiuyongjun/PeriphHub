@@ -17,6 +17,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 
+use super::clock::{Clock, VirtualClock};
 use super::transport::{HidTransport, SendError};
 
 #[derive(Deserialize)]
@@ -53,7 +54,7 @@ struct Exchange {
     request: String,
     /// 本次请求之后依次交给驱动的原始帧。空数组表示设备没有应答。
     #[serde(default)]
-    responses: Vec<String>,
+    responses: Vec<ResponseSpec>,
     /// 录制时的应答时延（毫秒）。回放按虚拟时钟推进，不真实等待。
     #[serde(default)]
     delay_ms: u32,
@@ -61,9 +62,40 @@ struct Exchange {
     note: String,
 }
 
+/// 一条应答：裸帧沿用这次交换的 `delay_ms`；写成对象可以单独指定到达
+/// 时延，用来复现“先来一条陈旧帧、真正的应答超出预算”的现场。
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum ResponseSpec {
+    Frame(String),
+    Timed {
+        frame: String,
+        #[serde(default)]
+        delay_ms: Option<u32>,
+    },
+}
+
+impl ResponseSpec {
+    fn frame(&self) -> &str {
+        match self {
+            Self::Frame(f) => f,
+            Self::Timed { frame, .. } => frame,
+        }
+    }
+
+    fn delay(&self) -> Option<u32> {
+        match self {
+            Self::Frame(_) => None,
+            Self::Timed { delay_ms, .. } => *delay_ms,
+        }
+    }
+}
+
 struct Scripted {
     request: Vec<u8>,
     responses: Vec<Vec<u8>>,
+    /// 每条应答自己的到达时延；`None` 用交换级的 `delay`。
+    delays: Vec<Option<Duration>>,
     delay: Duration,
     note: String,
 }
@@ -117,6 +149,9 @@ pub(crate) struct ReplayTransport {
     now: Duration,
     seq: u64,
     log: ReplayLog,
+    /// 与驱动共享的时钟。协议层的总预算必须按这条时间轴算，否则回放推进
+    /// 虚拟时间、协议算真实时间，迟到的应答会被当成预算内到达。
+    clock: Arc<VirtualClock>,
 }
 
 impl ReplayTransport {
@@ -161,9 +196,27 @@ impl ReplayTransport {
                     exchange.note,
                     exchange.delay_ms
                 );
+                let delays: Vec<Option<Duration>> = exchange
+                    .responses
+                    .iter()
+                    .map(|r| {
+                        let delay = r.delay().unwrap_or(exchange.delay_ms);
+                        assert!(
+                            delay < 10_000,
+                            "{} 的应答时延异常：{delay} ms",
+                            exchange.note
+                        );
+                        r.delay().map(|_| Duration::from_millis(delay as u64))
+                    })
+                    .collect();
                 Scripted {
                     request: parse_hex(&exchange.request),
-                    responses: exchange.responses.iter().map(|r| parse_hex(r)).collect(),
+                    responses: exchange
+                        .responses
+                        .iter()
+                        .map(|r| parse_hex(r.frame()))
+                        .collect(),
+                    delays,
                     delay: Duration::from_millis(exchange.delay_ms as u64),
                     note: exchange.note,
                 }
@@ -178,6 +231,7 @@ impl ReplayTransport {
                 now: Duration::ZERO,
                 seq: 0,
                 log: log.clone(),
+                clock: Arc::new(VirtualClock::new()),
             },
             log,
         )
@@ -186,6 +240,17 @@ impl ReplayTransport {
     /// 本 fixture 记录的请求总数，用来确认回放表恰好用完。
     pub(crate) fn expected_requests(&self) -> usize {
         self.pending.len()
+    }
+
+    /// 交给驱动的共享时钟：驱动侧算预算、回放侧推进时间，必须是同一个。
+    pub(crate) fn clock(&self) -> Arc<dyn Clock> {
+        self.clock.clone()
+    }
+
+    /// 推进虚拟时间，并同步给驱动侧时钟。
+    fn advance_to(&mut self, at: Duration) {
+        self.now = self.now.max(at);
+        self.clock.set_elapsed(self.now);
     }
 }
 
@@ -207,8 +272,10 @@ impl HidTransport for ReplayTransport {
             )));
         }
         let next = self.pending.pop_front().expect("已检查非空");
-        let due = self.now + next.delay;
-        for frame in next.responses {
+        for (frame, delay) in next.responses.into_iter().zip(next.delays) {
+            // 逐帧时延让“陈旧帧在预算内、真正的应答超出预算”这种现场也能
+            // 用虚拟时钟复现；没写时延的帧沿用交换级 delay。
+            let due = self.now + delay.unwrap_or(next.delay);
             self.scheduled.push(Scheduled {
                 due,
                 seq: self.seq,
@@ -226,10 +293,10 @@ impl HidTransport for ReplayTransport {
         if let Some(pos) = self.scheduled.iter().position(|s| s.due <= horizon) {
             let scheduled = self.scheduled.remove(pos);
             // 到期时间可能早于当前虚拟时间（上一轮等待已经越过它）。
-            self.now = self.now.max(scheduled.due);
+            self.advance_to(scheduled.due);
             return Ok(Some(scheduled.frame));
         }
-        self.now = horizon;
+        self.advance_to(horizon);
         Ok(None)
     }
 

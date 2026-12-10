@@ -11,6 +11,7 @@
 //! keyboard lighting/keymap settings requires a separate settings model, not
 //! more fields here.
 
+mod clock;
 pub mod hidpp;
 pub mod rapoo;
 mod registry;
@@ -281,6 +282,11 @@ pub struct Snapshot {
     /// Filled in by drivers that can ask the device for its own name; empty
     /// means "keep the name from the device table".
     pub model: String,
+    /// 设备实例编号（十六进制），能读到的驱动才填。
+    ///
+    /// 名称只说明型号，接收器换配另一只同型号鼠标时一模一样；编号变了
+    /// 才是“另一台设备”，界面据此重新采集 DPI 基线。
+    pub unit_id: Option<String>,
     pub caps: Caps,
     /// 回报率的领域单位：Hz。协议自己编码成毫秒间隔/枚举，界面不再换算
     /// `1000 / ms`。

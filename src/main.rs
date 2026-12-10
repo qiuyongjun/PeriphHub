@@ -43,9 +43,15 @@ fn main() -> eframe::Result<()> {
         });
 
     // Reopening where the user left off beats re-centering every launch, and
-    // it also avoids a visible jump on the first frame.
+    // it also avoids a visible jump on the first frame. 保存的是物理像素，
+    // 而 `with_position` 收逻辑点：按那块屏的缩放换算，窗口创建时 winit 再
+    // 乘回去，第一帧就落在原位（旧配置本来就是点，原样用）。
     if let Some([x, y]) = cfg.mini_pos {
-        viewport = viewport.with_position([x, y]);
+        if !cfg.pos_is_physical {
+            viewport = viewport.with_position([x, y]);
+        } else if let Some(scale) = app::scale_at_physical(x, y) {
+            viewport = viewport.with_position([x / scale, y / scale]);
+        }
     }
 
     let options = eframe::NativeOptions {

@@ -24,6 +24,7 @@ fn info(n: u8, brand: &str, model: &str, connection: ConnectionType) -> DeviceIn
         id: DeviceId(Arc::from(format!("demo-{n}").as_str())),
         brand: brand.to_string(),
         model: model.to_string(),
+        unit_id: None,
         kind: DeviceType::Mouse,
         connection,
         has_config: true,
@@ -49,6 +50,7 @@ fn snapshot(
 ) -> Snapshot {
     Snapshot {
         model: String::new(),
+        unit_id: None,
         caps: Caps::MOUSE_FULL,
         polling_hz,
         lod,

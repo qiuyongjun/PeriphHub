@@ -4,7 +4,12 @@ use eframe::egui::{
 };
 
 use crate::theme::{alpha, heading, Palette};
-use crate::ui::widgets::{activated, focus_ring, mix, CARD_RADIUS};
+use crate::ui::widgets::{activated, focus_ring, mix};
+
+/// 窗口轮廓独立于页面卡片，标题栏和缩放命中区共用此半径。
+pub const WINDOW_RADIUS: u8 = 8;
+/// 只给边缘抗锯齿留余量；投影在独立窗口中向外绘制。
+pub const WINDOW_PAD: f32 = 2.0;
 
 /// 标题栏高度。
 pub const BAR_H: f32 = 50.0;
@@ -39,8 +44,17 @@ pub fn titlebar(ui: &mut Ui, p: &Palette, cfg: Bar<'_>) -> BarAction {
     let (bar, _) = ui.allocate_exact_size(Vec2::new(width, BAR_H), Sense::hover());
     // 标题栏铺满圆角卡片的整个宽度，顶部两角跟随卡片圆角，否则方角会从
     // 卡片圆弧里戳出去；最大化时卡片无圆角，标题栏也回到方角。
-    let top = if cfg.maximized { 0 } else { CARD_RADIUS };
-    ui.painter().rect_filled(
+    let top = if cfg.maximized { 0 } else { WINDOW_RADIUS };
+    // 外壳裁剪框要包含羽化，避免顶边的半透明像素被截掉。`Painter::set_clip_rect`
+    // 是**替换**（`with_clip_rect` 才是取交集），所以这里能把 `card_ui` 收在卡片
+    // 上的裁剪重新放宽到卡片外 1px；再与内容区求交，保证不会画到窗口外。
+    let mut shell_painter = ui.painter().clone();
+    shell_painter.set_clip_rect(
+        ui.clip_rect()
+            .expand(1.0 / ui.ctx().pixels_per_point())
+            .intersect(ui.ctx().content_rect()),
+    );
+    shell_painter.rect_filled(
         bar,
         CornerRadius {
             nw: top,
@@ -165,9 +179,7 @@ pub fn titlebar(ui: &mut Ui, p: &Palette, cfg: Bar<'_>) -> BarAction {
 
 /// 无边框窗口沿用系统缩放行为，最大化时停用边缘手柄。
 ///
-/// 只在可见卡片边缘的圆角环带内判定：窗口四周留了 16px 透明边距画投影，
-/// 那片区域不是窗口的"边"，鼠标经过时既不该出缩放光标，也不该把点击变成
-/// 缩放。角上按圆弧算，圆角外的投影同样不响应。
+/// 命中区与可见轮廓共用圆角，窗口外的投影不响应缩放。
 pub fn resize_handles(ui: &Ui, card: Rect, enabled: bool) {
     const EDGE: f32 = 8.0;
 
@@ -178,7 +190,7 @@ pub fn resize_handles(ui: &Ui, card: Rect, enabled: bool) {
     let Some(pos) = ctx.input(|i| i.pointer.hover_pos()) else {
         return;
     };
-    let radius = CARD_RADIUS as f32;
+    let radius = WINDOW_RADIUS as f32;
     let inner = card.shrink(EDGE);
     if inner.width() <= 0.0 || inner.height() <= 0.0 {
         return;

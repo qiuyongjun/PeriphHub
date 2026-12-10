@@ -31,16 +31,26 @@ pub struct Config {
     /// 存进 config.json 只会产生一个永远被覆盖的死值。
     #[serde(skip)]
     pub mode: RunMode,
-    /// Outer top-left of the mini widget in screen coordinates.
+    /// Outer top-left of the mini widget, **in physical pixels**.
+    ///
+    /// 物理像素而不是逻辑坐标：逻辑坐标的含义取决于保存时那块屏幕的缩放，
+    /// 换到另一块不同缩放的显示器后再按当前缩放还原就会整体偏移。
     pub mini_pos: Option<[f32; 2]>,
     /// Keep the widget above other windows.
     pub mini_pinned: bool,
     /// Last geometry of the main window, so leaving the widget restores what
     /// the user actually had instead of a hard-coded default.
+    ///
+    /// `main_pos` 是物理像素；`main_size` 仍是逻辑点——尺寸跟随界面缩放，
+    /// 位置是桌面上的绝对坐标，两者的量纲本来就不同。
     pub main_pos: Option<[f32; 2]>,
     pub main_size: Option<[f32; 2]>,
+    /// `main_pos` / `mini_pos` 是否已经是物理像素。旧版本存的是逻辑坐标，
+    /// 读到 false 时按当前缩放换算一次并置 true（见 `Panel::new`）。
+    pub pos_is_physical: bool,
     /// 每台鼠标首次读取到的各档 DPI，作为“恢复初始值”的基线。
-    /// 键是设备 id + 型号：同一个接收器换鼠标后型号会变，不能共用旧值。
+    /// 键是设备 id + 型号 + 实例编号：同一接收器换鼠标后型号或编号会变，
+    /// 不能共用旧值（见 `app::dpi_baseline_key`）。
     pub dpi_baseline: BTreeMap<String, Vec<u16>>,
 }
 
@@ -53,6 +63,9 @@ impl Default for Config {
             mini_pinned: true,
             main_pos: None,
             main_size: None,
+            // 老配置（和全新配置）都从这个值开始：全零位置本来就是 None，
+            // 转换只是把“旧文件里的逻辑坐标”换成物理像素，然后置 true。
+            pos_is_physical: false,
             dpi_baseline: BTreeMap::new(),
         }
     }

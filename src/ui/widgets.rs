@@ -14,8 +14,8 @@ use crate::theme::{
 /// Shortcut shown in rescan tooltips; must match the binding in `app.rs`.
 pub const RESCAN_HINT: &str = "F5 或 Ctrl+R";
 
-/// 窗口级卡片的圆角半径，主界面与浮窗共用一个值以保持观感一致。
-pub const CARD_RADIUS: u8 = 16;
+/// 页面内容卡片的圆角；窗口外壳独立使用 `chrome::WINDOW_RADIUS`。
+pub const CARD_RADIUS: u8 = 12;
 
 /// 圆角卡片 + 手绘投影，画在窗口矩形内的透明边距里。
 ///
@@ -31,7 +31,7 @@ pub const CARD_RADIUS: u8 = 16;
 /// 两者都向下偏移一点，光看起来来自上方（系统阴影也是这个味道）。
 ///
 /// σ=8、offsetY=3 时看得见的部分（alpha ≥ 2/255）到 12px 就结束，加上下移
-/// 是 15px，压在调用方留的 `SHADOW_PAD`（16px）内。两者是一对：动 pad 之前
+/// 是 15px，压在独立投影窗口的 `SHADOW_PAD`（16px）内。两者是一对：动 pad 之前
 /// 先看这里最外一环还剩多少 alpha，`visible_shadow_stays_inside_the_padding`
 /// 就是这条约束的看门人。
 ///
@@ -1192,7 +1192,7 @@ mod tests {
     /// 改 `SHADOW_PAD` 或改 σ/dy 都要先过这条断言。
     #[test]
     fn visible_shadow_stays_inside_the_padding() {
-        let pad = crate::ui::mini::SHADOW_PAD;
+        let pad = crate::shadow::SHADOW_PAD;
         // 取两瓣中最亮的一档（深色 + 聚焦）。
         let lobes = shadow_lobes(true, true);
         for (sigma, dy, peak) in lobes {

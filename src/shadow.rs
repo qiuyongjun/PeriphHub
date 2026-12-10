@@ -1,40 +1,39 @@
 //! 卡片投影：一个不参与命中测试的分层窗口。
 //!
-//! 卡片四周留 `mini::SHADOW_PAD` 的透明边距给投影落脚，可窗口是矩形的：这圈
-//! 像素仍然属于客户区，落在上面的点击会被本窗口吃掉。`WM_NCHITTEST` 返回
-//! `HTTRANSPARENT` 解决不了这个问题——按 Win32 文档，它只在**同线程**窗口
-//! 之间继续查找（<https://learn.microsoft.com/windows/win32/inputdev/wm-nchittest>），
-//! 对桌面和其他应用无效，那圈边距依旧是一块"隐形挡板"。
-//!
-//! 能跨进程放行的是窗口区域：`SetWindowRgn` 把主窗口裁成卡片形状后，区域外
-//! 的像素根本不属于这个窗口，点击直接落到下层。代价是区域同样裁掉绘制，投影
-//! 不能再画在主窗口里——所以它搬到了这个窗口上：
+//! 主窗口只保留圆角抗锯齿需要的余量；投影窗口独立向客户区外扩，阴影不再
+//! 占用主窗口的尺寸。主窗口区域保留卡片羽化，圆角外的点击直接落到下层。
+//! 投影单独使用以下样式，让阴影范围不挡住桌面或其他应用：
 //!
 //! - `WS_EX_LAYERED` 给逐像素 alpha（`UpdateLayeredWindow`），阴影才能半透明；
 //! - `WS_EX_TRANSPARENT` 让它完全不参与命中测试，这一圈点击穿透到底下；
 //! - `WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW` 让它不抢焦点、不进 Alt+Tab。
 //!
 //! 它永远贴在主窗口正下方，画的就是卡片外围那一圈。像素算法与
-//! `ui::widgets::shadow_card` 同源（同一组高斯环），两条绘制路径出来的影子
-//! 一模一样：这个窗口建不起来时，主窗口仍按老办法自绘投影。
+//! `ui::widgets::shadow_card` 同源（同一组高斯环），所以窗口投影和页面内嵌
+//! 卡片的投影观感一致。投影不可用时只省略这层影子，主窗口的尺寸、圆角和
+//! 操作边界都不变。
 
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::Mutex;
 
 use windows_sys::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC, SelectObject,
-    AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION, DIB_RGB_COLORS,
+    ClientToScreen, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GetDC, ReleaseDC,
+    SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, BLENDFUNCTION,
+    DIB_RGB_COLORS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DestroyWindow, GetWindowRect, IsIconic, RegisterClassW,
-    SetWindowPos, ShowWindow, UpdateLayeredWindow, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE,
-    SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, GetClientRect, IsIconic, IsWindowVisible,
+    IsZoomed, RegisterClassW, SetWindowPos, ShowWindow, UpdateLayeredWindow, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, ULW_ALPHA, WNDCLASSW, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::ui::widgets::{ring_alpha, shadow_lobes};
+
+/// 独立投影的外扩距离（逻辑点），不计入主窗口尺寸。
+pub(crate) const SHADOW_PAD: f32 = 16.0;
 
 /// 投影窗口的句柄；0 表示没有（建不起来，或还没建）。
 static HANDLE: AtomicIsize = AtomicIsize::new(0);
@@ -44,7 +43,7 @@ static HIDDEN: AtomicBool = AtomicBool::new(true);
 /// 影响像素的一组输入。只在它变化时重画，挪窗口不重画。
 #[derive(Clone, Copy, PartialEq)]
 struct Face {
-    /// 可见卡片到窗口边缘的距离（物理像素）。
+    /// 可见卡片到投影窗口边缘的距离（物理像素，含独立外扩距离）。
     pad: f32,
     /// 卡片圆角（物理像素）。
     radius: f32,
@@ -52,6 +51,19 @@ struct Face {
     scale: f32,
     dark: bool,
     focused: bool,
+}
+
+impl Face {
+    /// 把主窗口内的卡片余量换成投影窗口内的余量，保留原卡片轮廓。
+    fn from_card(pad: f32, radius: f32, scale: f32, dark: bool, focused: bool) -> Self {
+        Self {
+            pad: pad + shadow_halo(scale) as f32,
+            radius,
+            scale,
+            dark,
+            focused,
+        }
+    }
 }
 
 /// 已经画出来的那一份：外观、尺寸与落点。
@@ -64,10 +76,10 @@ struct Painted {
 
 static PAINTED: Mutex<Option<Painted>> = Mutex::new(None);
 /// 连续绘制失败的次数。持续失败（GDI 资源耗尽、非 DWM 合成）时不能每帧
-/// 重新分配整幅像素重试，第三次失败后直接回退到主窗口自绘投影。
+/// 重新分配整幅像素重试，第三次失败后停用投影。
 static PAINT_FAILURES: AtomicU32 = AtomicU32::new(0);
 
-/// 建好投影窗口并挂到 `owner` 底下。返回 `false` 时调用方要退回自绘投影。
+/// 建好投影窗口并挂到 `owner` 底下；失败时只省略投影。
 pub(crate) fn attach(owner: HWND) -> bool {
     if HANDLE.load(Ordering::Relaxed) != 0 {
         return true;
@@ -120,8 +132,8 @@ pub(crate) fn attach(owner: HWND) -> bool {
             0,
             SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
         );
-        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-        HIDDEN.store(false, Ordering::Relaxed);
+        // 等第一份像素与位置就绪再显示，避免壳切换时留下旧影子。
+        HIDDEN.store(true, Ordering::Relaxed);
         HANDLE.store(hwnd as isize, Ordering::Relaxed);
         true
     }
@@ -129,13 +141,11 @@ pub(crate) fn attach(owner: HWND) -> bool {
 
 /// 主窗口每帧调用：几何与外观一起对齐。
 pub(crate) fn follow(owner: HWND, pad: f32, radius: f32, scale: f32, dark: bool, focused: bool) {
-    let face = Face {
-        pad,
-        radius,
-        scale,
-        dark,
-        focused,
-    };
+    if pad < 0.5 {
+        hide();
+        return;
+    }
+    let face = Face::from_card(pad, radius, scale, dark, focused);
     sync(owner, Some(face));
 }
 
@@ -163,11 +173,12 @@ pub(crate) fn hide() {
     }
 }
 
-/// 投影窗口是否可用。不可用时界面走自绘投影，窗口也不裁成卡片形状。
+/// 投影窗口是否可用；不可用时不影响主窗口的形状和尺寸。
 pub(crate) fn attached() -> bool {
     HANDLE.load(Ordering::Relaxed) != 0
 }
 
+/// 客户区变化时对齐投影，只有外观或像素尺寸变化才重绘。
 fn sync(owner: HWND, face: Option<Face>) {
     let hwnd = HANDLE.load(Ordering::Relaxed) as HWND;
     if hwnd.is_null() {
@@ -175,12 +186,16 @@ fn sync(owner: HWND, face: Option<Face>) {
     }
     // 从窗口过程来的调用：几何或 z 序刚变过，落点无论如何都要重申一次。
     let from_hook = face.is_none();
-    let Some((x, y, w, h)) = window_rect(owner) else {
+    // 系统模态拖动和最大化过程中没有 UI 帧，直接查询主窗口的即时状态。
+    if unsafe { IsIconic(owner) != 0 || IsZoomed(owner) != 0 || IsWindowVisible(owner) == 0 } {
+        hide();
+        return;
+    }
+    let Some(client) = client_rect(owner) else {
         hide();
         return;
     };
-    // SAFETY: owner 是主窗口，IsIconic 只读状态。
-    if w <= 0 || h <= 0 || unsafe { IsIconic(owner) } != 0 {
+    if client.2 <= 0 || client.3 <= 0 {
         hide();
         return;
     }
@@ -190,12 +205,7 @@ fn sync(owner: HWND, face: Option<Face>) {
     let Some(face) = face.or_else(|| painted.as_ref().map(|p| p.face)) else {
         return;
     };
-    // 整块卡片都是卡片本身：没有边距就没有投影，主窗口这时也不裁区域。
-    if face.pad < 0.5 {
-        drop(painted);
-        hide();
-        return;
-    }
+    let (x, y, w, h) = shadow_bounds(client, face.scale);
     let need_paint = painted
         .as_ref()
         .is_none_or(|p| p.face != face || p.w != w || p.h != h);
@@ -204,13 +214,12 @@ fn sync(owner: HWND, face: Option<Face>) {
         let failures = PAINT_FAILURES.fetch_add(1, Ordering::Relaxed) + 1;
         hide();
         if failures >= 3 {
-            // 回退到主窗口自绘投影：attached() 变 false 后，调用方不再
-            // 每帧要求绘制，也不再按卡片裁剪窗口。
+            // 阴影失败不再扩大主窗口；只停用投影，保留原有操作边界。
             // 先销毁隐藏的投影窗口再清句柄：只清句柄会把窗口和类资源留到
             // 进程退出，持续失败的场景反而多泄漏一份 GDI 资源。
             unsafe { DestroyWindow(hwnd) };
             HANDLE.store(0, Ordering::Relaxed);
-            crate::log::line("WARN", "投影窗口连续绘制失败，已回退到自绘投影");
+            crate::log::line("WARN", "投影窗口连续绘制失败，已停用投影");
         }
         return;
     }
@@ -237,19 +246,32 @@ fn sync(owner: HWND, face: Option<Face>) {
     }
 }
 
-/// 主窗口的屏幕矩形：`(x, y, w, h)`。
-fn window_rect(owner: HWND) -> Option<(i32, i32, i32, i32)> {
+/// 主窗口客户区的屏幕矩形，避免非客户区偏移让投影和卡片错位。
+fn client_rect(owner: HWND) -> Option<(i32, i32, i32, i32)> {
     let mut rc = RECT {
         left: 0,
         top: 0,
         right: 0,
         bottom: 0,
     };
-    // SAFETY: rc 在栈上，owner 是主窗口。
-    if unsafe { GetWindowRect(owner, &mut rc) } == 0 {
+    let mut origin = POINT { x: 0, y: 0 };
+    // SAFETY: 两个结构体在栈上，owner 是主窗口；查询只写入调用方提供的结构体。
+    if unsafe { GetClientRect(owner, &mut rc) == 0 || ClientToScreen(owner, &mut origin) == 0 } {
         return None;
     }
-    Some((rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top))
+    Some((origin.x, origin.y, rc.right - rc.left, rc.bottom - rc.top))
+}
+
+/// 外扩距离向上取整，确保非整数 DPI 下的像素与卡片轮廓使用同一落点。
+fn shadow_halo(scale: f32) -> i32 {
+    (SHADOW_PAD * scale).ceil() as i32
+}
+
+/// 阴影只扩展自己的窗口，卡片仍位于原客户区内。
+fn shadow_bounds(client: (i32, i32, i32, i32), scale: f32) -> (i32, i32, i32, i32) {
+    let (x, y, w, h) = client;
+    let halo = shadow_halo(scale);
+    (x - halo, y - halo, w + 2 * halo, h + 2 * halo)
 }
 
 /// 把投影画进分层窗口：原地在 `(x, y)`、尺寸 `w × h` 处交给系统合成。
@@ -317,6 +339,7 @@ fn paint(hwnd: HWND, at: (i32, i32), size: (i32, i32), face: Face) -> bool {
     }
 }
 
+/// 阴影像素交给分层合成，其他系统消息沿用默认行为。
 unsafe extern "system" fn shadow_proc(
     hwnd: HWND,
     msg: u32,
@@ -478,6 +501,7 @@ fn rounded_distance(x: f32, y: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) 
 mod tests {
     use super::*;
 
+    /// 常见浅色、聚焦外观，便于各测试只指定边距。
     fn face(pad: f32) -> Face {
         Face {
             pad,
@@ -488,8 +512,63 @@ mod tests {
         }
     }
 
+    /// 读取预乘 BGRA 中的透明度。
     fn alpha_at(px: &[u8], w: i32, x: i32, y: i32) -> u8 {
         px[((y * w + x) * 4 + 3) as usize]
+    }
+
+    /// 外扩和 DPI 取整不能移动渲染轮廓；负坐标副屏同样要贴合客户区。
+    #[test]
+    fn expanded_shadow_preserves_the_card_outline_at_every_scale() {
+        let client = (-1600, 83, 480, 300);
+        for scale in [1.0, 1.1, 1.25, 1.5, 1.75, 2.0] {
+            let inset = 2.0 * scale;
+            let face = Face::from_card(inset, 8.0 * scale, scale, false, true);
+            let (x, y, w, h) = shadow_bounds(client, scale);
+            let (cx, cy) = (x as f32 + w as f32 / 2.0, y as f32 + h as f32 / 2.0);
+            let (hx, hy) = (w as f32 / 2.0 - face.pad, h as f32 / 2.0 - face.pad);
+            for (px, py) in [
+                (client.0 as f32 + inset, cy),
+                ((client.0 + client.2) as f32 - inset, cy),
+                (cx, client.1 as f32 + inset),
+                (cx, (client.1 + client.3) as f32 - inset),
+            ] {
+                let distance = rounded_distance(px, py, cx, cy, hx, hy, face.radius);
+                assert!(
+                    distance.abs() < 0.001,
+                    "scale={scale} 卡片边缘偏移 {distance}px"
+                );
+            }
+            assert!((client.0 - x) as f32 >= SHADOW_PAD * scale);
+            assert!((client.1 - y) as f32 >= SHADOW_PAD * scale);
+        }
+    }
+
+    /// 主窗口缩小后，原来能看到的阴影像素必须保持一致，避免外扩改变曲率或深浅。
+    #[test]
+    fn moving_the_shadow_outside_preserves_existing_pixels() {
+        for dark in [false, true] {
+            let old_face = Face {
+                radius: 8.0,
+                dark,
+                ..face(16.0)
+            };
+            let old = shadow_pixels(200, 160, old_face);
+            // 可见卡片仍是 (16,16)..(184,144)，只把主窗口旧的 16px 余量收为 2px。
+            let client = (14, 14, 172, 132);
+            let face = Face::from_card(2.0, 8.0, 1.0, dark, true);
+            let (x, y, w, h) = shadow_bounds(client, 1.0);
+            let expanded = shadow_pixels(w, h, face);
+            for py in 0..160 {
+                for px in 0..200 {
+                    assert_eq!(
+                        alpha_at(&old, 200, px, py),
+                        alpha_at(&expanded, w, px - x, py - y),
+                        "dark={dark} 原坐标 ({px},{py}) 的阴影改变"
+                    );
+                }
+            }
+        }
     }
 
     /// 卡片本身必须是全透明的：那块地方由主窗口自己画，两个窗口都涂一层

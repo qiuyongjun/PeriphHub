@@ -13,29 +13,17 @@ use eframe::egui::{
 
 use crate::devices::{DeviceId, DeviceManager, Entry, Link};
 use crate::theme::{alpha, battery_color, battery_level, heading_font, paint_brand, text, Palette};
-use crate::ui::chrome::{paint_gear, paint_theme};
+use crate::ui::chrome::{paint_gear, paint_theme, WINDOW_PAD, WINDOW_RADIUS};
 use crate::ui::widgets::{
-    activated, connection_color, focus_ring, mix, paint_device_glyph, shadow_card, short_model,
-    CARD_RADIUS,
+    activated, connection_color, focus_ring, mix, paint_device_glyph, short_model,
 };
 
-/// Widget card width. The native window is this plus `SHADOW_PAD` on each side.
+/// 浮窗可见卡片宽度。
 pub const WIDTH: f32 = 320.0;
-/// 卡片四周的透明边距：egui 只能在窗口矩形内作画，系统级阴影在 Win10 上
-/// 又拿不到（DWM 缝线无法隐藏），所以投影由自己画在卡片后面，这段边距
-/// 就是阴影的落脚处。它由 `crate::shadow` 的独立分层窗口绘制——主窗口会被
-/// 裁成卡片形状，边距上的点击才能穿透到桌面与其他应用（见那边的模块注释）。
-///
-/// 取 16 而不是更宽：σ=8 那瓣**看得见**的环（alpha ≥ 2/255）到 12px 就没了，
-/// 加上 3px 下移正好 15px；再往外只剩 1/255 的尾巴，被窗口边缘裁掉也看不出
-/// 接缝。再往上加只会让窗口矩形比卡片多出一圈纯空白——贴边、Alt-Tab 缩略图、
-/// 命中测试都按窗口矩形算，那圈空白都是要付账的（`visible_shadow_stays_inside_the_padding`
-/// 把这条约束钉住了）。
-pub const SHADOW_PAD: f32 = 16.0;
 
-/// 浮窗原生窗口尺寸 = 卡片内容尺寸 + 四周 `SHADOW_PAD`。
+/// 原生尺寸只加入抗锯齿余量，阴影不占用客户区。
 pub fn window_size(content_w: f32, content_h: f32) -> Vec2 {
-    Vec2::new(content_w + 2.0 * SHADOW_PAD, content_h + 2.0 * SHADOW_PAD)
+    Vec2::new(content_w + 2.0 * WINDOW_PAD, content_h + 2.0 * WINDOW_PAD)
 }
 
 /// 行高按两行文字（13 + 11）加 4px 余量取整，比上一版收紧，浮窗整体更小。
@@ -109,7 +97,7 @@ fn status_color(p: &Palette, online: usize, connecting: usize, scanning: bool) -
 pub fn view(ui: &mut Ui, p: &Palette, manager: &DeviceManager, pinned: bool) -> MiniAction {
     let mut action = MiniAction::default();
     let window = ui.ctx().content_rect();
-    let card = window.shrink(SHADOW_PAD);
+    let card = window.shrink(WINDOW_PAD);
     let entries = manager.list();
     let visible = online_only(entries);
     let online = visible.len();
@@ -182,23 +170,10 @@ pub fn view(ui: &mut Ui, p: &Palette, manager: &DeviceManager, pinned: bool) -> 
     action
 }
 
-/// Card over the window. Inset from the window edge so the shadow has room to
-/// spread; the shadow itself is what separates the card from the desktop, so the
-/// card carries no stroke — a hard 1px outline read as a stray line at the top
-/// of the widget.
-///
-/// 投影平时画在卡片外面那个独立的分层窗口里（`crate::shadow`）：主窗口被裁成
-/// 卡片形状，边距上的点击才能穿透到桌面与其他应用，而裁剪同样会裁掉绘制。
-/// 只有那个窗口建不起来时才退回在这里自绘。
+/// 绘制浮窗表面；阴影失败也不扩大窗口，避免再次出现透明挡板。
 fn paint_card(ui: &Ui, p: &Palette, card: Rect) {
-    if !crate::shadow::attached() {
-        let focused = ui.ctx().input(|i| i.focused);
-        shadow_card(ui.painter(), card, p.card, CARD_RADIUS, p.dark, focused);
-        return;
-    }
-    // 卡片要铺满整块：留出半像素缝会从窗口区域的边缘透出桌面。
     ui.painter()
-        .rect_filled(card, CornerRadius::same(CARD_RADIUS), p.card);
+        .rect_filled(card, CornerRadius::same(WINDOW_RADIUS), p.card);
 }
 
 /// 标题与状态词分成两行，避免状态文字覆盖右侧工具按钮。

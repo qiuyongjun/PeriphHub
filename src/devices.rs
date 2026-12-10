@@ -102,6 +102,11 @@ pub struct DeviceInfo {
     pub id: DeviceId,
     pub brand: String,
     pub model: String,
+    /// 设备实例编号（十六进制），只有能读到的驱动才有。
+    ///
+    /// `model` 只说明型号：同一接收器换配另一只同型号鼠标时它是同一个值，
+    /// 而设备侧的待写状态、DPI 基线都必须跟着实例走，不能跟着型号走。
+    pub unit_id: Option<String>,
     /// 设备形态：首页卡片和配置页的图标据此区分鼠标、键盘、接收器。
     pub kind: DeviceType,
     pub connection: ConnectionType,
@@ -2495,6 +2500,7 @@ impl DeviceManager {
                     id,
                     brand: dev.brand,
                     model: dev.model,
+                    unit_id: None,
                     kind: dev.kind,
                     connection: dev.connection,
                     has_config: has_worker,
@@ -2557,6 +2563,9 @@ impl DeviceManager {
                                             }
                                             entry.info.model = snap.model.clone();
                                         }
+                                        // 实例编号跟着快照走：换配同型号鼠标时
+                                        // 名字不变，只有它能让上层重新采集基线。
+                                        entry.info.unit_id = snap.unit_id.clone();
                                         entry.state.editor = EditorState::from_snapshot(&snap);
                                         entry.state.snap = Some(Arc::new(snap));
                                         entry.state.synced = Some(Instant::now());
@@ -3072,6 +3081,7 @@ mod tests {
                 id: DeviceId(Arc::from(id)),
                 brand: "BY Tech".to_string(),
                 model: model.to_string(),
+                unit_id: None,
                 kind: DeviceType::Keyboard,
                 connection,
                 has_config: false,

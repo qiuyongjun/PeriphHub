@@ -50,378 +50,18 @@
     },
     {
       "delay_ms": 1,
-      "note": "DEVICE_NAME getCount",
-      "request": "11 01 01 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "root.getFeature(0x0003)：打开时的身份锚点，在读名称和布局之前（返回索引 0x02）",
+      "request": "11 01 00 01 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
-        "11 01 01 00 25 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+        "11 01 00 00 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
     },
     {
       "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=0)",
-      "request": "11 01 01 12 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_FW_VERSION getInfo：初始化锚点，Unit UUID 34 12 A7 0C（构造值，待真机抓包）",
+      "request": "11 01 02 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
-        "11 01 01 10 47 33 30 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=3)",
-      "request": "11 01 01 13 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 34 20 4C 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=6)",
-      "request": "11 01 01 14 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 69 67 68 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=9)",
-      "request": "11 01 01 15 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 74 73 70 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=12)",
-      "request": "11 01 01 16 0C 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 65 65 64 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=15)",
-      "request": "11 01 01 17 0F 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 20 57 69 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=18)",
-      "request": "11 01 01 18 12 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 72 65 6C 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=21)",
-      "request": "11 01 01 19 15 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 65 73 73 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=24)",
-      "request": "11 01 01 1A 18 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 20 47 61 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=27)",
-      "request": "11 01 01 1B 1B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 6D 69 6E 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=30)",
-      "request": "11 01 01 1C 1E 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 67 20 4D 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=33)",
-      "request": "11 01 01 1D 21 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 6F 75 73 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "DEVICE_NAME getString(offset=36)",
-      "request": "11 01 01 1E 24 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 01 10 65 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES getInfo",
-      "request": "11 01 07 0F 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 00 01 03 01 01 01 06 06 00 FF 0A 02 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=0)",
-      "request": "11 01 07 51 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 01 01 00 FF FF 00 00 FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=16)",
-      "request": "11 01 07 52 00 00 00 10 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=32)",
-      "request": "11 01 07 53 00 00 00 20 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=48)",
-      "request": "11 01 07 54 00 00 00 30 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=64)",
-      "request": "11 01 07 55 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=80)",
-      "request": "11 01 07 56 00 00 00 50 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=96)",
-      "request": "11 01 07 57 00 00 00 60 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=112)",
-      "request": "11 01 07 58 00 00 00 70 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=128)",
-      "request": "11 01 07 59 00 00 00 80 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=144)",
-      "request": "11 01 07 5A 00 00 00 90 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=160)",
-      "request": "11 01 07 5B 00 00 00 A0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=176)",
-      "request": "11 01 07 5C 00 00 00 B0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=192)",
-      "request": "11 01 07 5D 00 00 00 C0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=208)",
-      "request": "11 01 07 5E 00 00 00 D0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=224)",
-      "request": "11 01 07 5F 00 00 00 E0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=0, offset=239)",
-      "request": "11 01 07 51 00 00 00 EF 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF 58 7C"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=0)",
-      "request": "11 01 07 52 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 01 01 00 90 01 20 03 40 06 80 0C 00 19 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=16)",
-      "request": "11 01 07 53 00 01 00 10 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=32)",
-      "request": "11 01 07 54 00 01 00 20 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=48)",
-      "request": "11 01 07 55 00 01 00 30 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=64)",
-      "request": "11 01 07 56 00 01 00 40 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=80)",
-      "request": "11 01 07 57 00 01 00 50 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=96)",
-      "request": "11 01 07 58 00 01 00 60 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=112)",
-      "request": "11 01 07 59 00 01 00 70 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=128)",
-      "request": "11 01 07 5A 00 01 00 80 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=144)",
-      "request": "11 01 07 5B 00 01 00 90 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=160)",
-      "request": "11 01 07 5C 00 01 00 A0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=176)",
-      "request": "11 01 07 5D 00 01 00 B0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=192)",
-      "request": "11 01 07 5E 00 01 00 C0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=208)",
-      "request": "11 01 07 5F 00 01 00 D0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=224)",
-      "request": "11 01 07 51 00 01 00 E0 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
-      ]
-    },
-    {
-      "delay_ms": 1,
-      "note": "ONBOARD_PROFILES readSector(sector=1, offset=239)",
-      "request": "11 01 07 52 00 01 00 EF 00 00 00 00 00 00 00 00 00 00 00 00",
-      "responses": [
-        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 E0 53"
+        "11 01 02 00 02 34 12 A7 0C 03 00 00 00 00 00 00 00 00 00 00"
       ]
     },
     {
@@ -538,8 +178,144 @@
     },
     {
       "delay_ms": 1,
+      "note": "ONBOARD_PROFILES getInfo",
+      "request": "11 01 07 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 00 01 03 01 01 01 06 06 00 FF 0A 02 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=0)",
+      "request": "11 01 07 53 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 01 01 00 FF FF 00 00 FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=16)",
+      "request": "11 01 07 54 00 00 00 10 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=32)",
+      "request": "11 01 07 55 00 00 00 20 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=48)",
+      "request": "11 01 07 56 00 00 00 30 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=64)",
+      "request": "11 01 07 57 00 00 00 40 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=80)",
+      "request": "11 01 07 58 00 00 00 50 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=96)",
+      "request": "11 01 07 59 00 00 00 60 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=112)",
+      "request": "11 01 07 5A 00 00 00 70 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=128)",
+      "request": "11 01 07 5B 00 00 00 80 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=144)",
+      "request": "11 01 07 5C 00 00 00 90 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=160)",
+      "request": "11 01 07 5D 00 00 00 A0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=176)",
+      "request": "11 01 07 5E 00 00 00 B0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=192)",
+      "request": "11 01 07 5F 00 00 00 C0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=208)",
+      "request": "11 01 07 51 00 00 00 D0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=224)",
+      "request": "11 01 07 52 00 00 00 E0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF FF"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=0, offset=239)",
+      "request": "11 01 07 53 00 00 00 EF 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 FF FF FF FF FF FF FF FF FF FF FF FF FF FF 58 7C"
+      ]
+    },
+    {
+      "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=0)",
-      "request": "11 01 07 52 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 54 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 01 01 00 90 01 20 03 40 06 80 0C 00 19 00 00 00"
       ]
@@ -547,7 +323,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=16)",
-      "request": "11 01 07 53 00 01 00 10 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 55 00 01 00 10 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -555,7 +331,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=32)",
-      "request": "11 01 07 54 00 01 00 20 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 56 00 01 00 20 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -563,7 +339,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=48)",
-      "request": "11 01 07 55 00 01 00 30 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 57 00 01 00 30 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -571,7 +347,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=64)",
-      "request": "11 01 07 56 00 01 00 40 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 58 00 01 00 40 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -579,7 +355,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=80)",
-      "request": "11 01 07 57 00 01 00 50 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 59 00 01 00 50 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -587,7 +363,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=96)",
-      "request": "11 01 07 58 00 01 00 60 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 5A 00 01 00 60 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -595,7 +371,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=112)",
-      "request": "11 01 07 59 00 01 00 70 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 5B 00 01 00 70 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -603,7 +379,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=128)",
-      "request": "11 01 07 5A 00 01 00 80 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 5C 00 01 00 80 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -611,7 +387,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=144)",
-      "request": "11 01 07 5B 00 01 00 90 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 5D 00 01 00 90 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -619,7 +395,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=160)",
-      "request": "11 01 07 5C 00 01 00 A0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 5E 00 01 00 A0 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -627,7 +403,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=176)",
-      "request": "11 01 07 5D 00 01 00 B0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 5F 00 01 00 B0 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -635,7 +411,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=192)",
-      "request": "11 01 07 5E 00 01 00 C0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 51 00 01 00 C0 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -643,7 +419,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=208)",
-      "request": "11 01 07 5F 00 01 00 D0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 52 00 01 00 D0 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -651,7 +427,7 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=224)",
-      "request": "11 01 07 51 00 01 00 E0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 53 00 01 00 E0 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -659,7 +435,143 @@
     {
       "delay_ms": 1,
       "note": "ONBOARD_PROFILES readSector(sector=1, offset=239)",
-      "request": "11 01 07 52 00 01 00 EF 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 07 54 00 01 00 EF 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 E0 53"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "DEVICE_FW_VERSION getInfo（收尾复核：名称与布局读完后确认仍是同一台设备）",
+      "request": "11 01 02 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 02 00 02 34 12 A7 0C 03 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=0)",
+      "request": "11 01 07 56 00 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 01 01 00 90 01 20 03 40 06 80 0C 00 19 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=16)",
+      "request": "11 01 07 57 00 01 00 10 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=32)",
+      "request": "11 01 07 58 00 01 00 20 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=48)",
+      "request": "11 01 07 59 00 01 00 30 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=64)",
+      "request": "11 01 07 5A 00 01 00 40 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=80)",
+      "request": "11 01 07 5B 00 01 00 50 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=96)",
+      "request": "11 01 07 5C 00 01 00 60 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=112)",
+      "request": "11 01 07 5D 00 01 00 70 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=128)",
+      "request": "11 01 07 5E 00 01 00 80 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=144)",
+      "request": "11 01 07 5F 00 01 00 90 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=160)",
+      "request": "11 01 07 51 00 01 00 A0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=176)",
+      "request": "11 01 07 52 00 01 00 B0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=192)",
+      "request": "11 01 07 53 00 01 00 C0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=208)",
+      "request": "11 01 07 54 00 01 00 D0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=224)",
+      "request": "11 01 07 55 00 01 00 E0 00 00 00 00 00 00 00 00 00 00 00 00",
+      "responses": [
+        "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ]
+    },
+    {
+      "delay_ms": 1,
+      "note": "ONBOARD_PROFILES readSector(sector=1, offset=239)",
+      "request": "11 01 07 56 00 01 00 EF 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 07 50 00 00 00 00 00 00 00 00 00 00 00 00 00 00 E0 53"
       ]
@@ -667,7 +579,7 @@
     {
       "delay_ms": 1,
       "note": "ADJUSTABLE_DPI getSensorDpi",
-      "request": "11 01 1A 23 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 1A 27 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 1A 20 00 03 20 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -675,7 +587,7 @@
     {
       "delay_ms": 1,
       "note": "BATTERY_LEVEL_STATUS",
-      "request": "11 01 05 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "request": "11 01 05 08 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
       "responses": [
         "11 01 05 00 1E 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
       ]
@@ -685,6 +597,6 @@
   "session": "read_only_diagnose_session",
   "source": {
     "kind": "synthetic",
-    "ref": "测试替身按 docs/logitech-g304.md 的帧格式与字段偏移生成完整只读会话，配置数据为构造值；用于锁定诊断请求序列与只读边界"
+    "ref": "测试替身按 docs/logitech-g304.md 的帧格式与字段偏移生成完整只读会话，配置数据为构造值；用于锁定诊断请求序列与只读边界；身份在打开前后各核对一次（getFeature + 两次 getInfo，UUID 为构造值）"
   }
 }

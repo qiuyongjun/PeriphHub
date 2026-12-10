@@ -1,3 +1,4 @@
+use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
@@ -16,8 +17,7 @@ use crate::theme::{self, ThemeMode};
 use crate::tray::{self, Tray, TrayAction};
 use crate::ui::mini;
 use crate::ui::widgets::{
-    activated, card, chip, divider, focus_ring, section_heading, shadow_card, split_row,
-    toggle_row, CARD_RADIUS,
+    activated, card, chip, divider, focus_ring, section_heading, split_row, toggle_row,
 };
 use crate::ui::{chrome, config_page, home};
 
@@ -50,10 +50,9 @@ const MAIN_MAX: f32 = 16384.0;
 /// Gap between the widget and the screen edge when it first appears.
 const MINI_MARGIN: f32 = 24.0;
 
-/// 浮窗窗口比可见卡片四周多出 `SHADOW_PAD` 的透明投影边距；贴边时扣掉
-/// 这段，`MINI_MARGIN` 才是用户看到的留白。
+/// 贴边距离按可见卡片计算，扣除窗口的抗锯齿余量。
 fn mini_edge_inset() -> f32 {
-    (MINI_MARGIN - mini::SHADOW_PAD).max(0.0)
+    (MINI_MARGIN - chrome::WINDOW_PAD).max(0.0)
 }
 
 /// 设置页左侧分组导航的宽度；与配置页的两栏断点保持一致。
@@ -161,17 +160,25 @@ impl Panel {
         let mut cfg = config::load();
         // 与 main.rs 的视口创建保持一致：启动即浮窗，不读取上次保存的模式。
         cfg.mode = RunMode::Mini;
+        // 旧版本存的是逻辑坐标：先按当前缩放换算成物理像素，之后就一直用
+        // 物理像素。这次换算只是近似（不知道当时的缩放），但从此不会再漂。
+        if !cfg.pos_is_physical {
+            let scale = ctx.pixels_per_point();
+            cfg.main_pos = cfg.main_pos.map(|p| to_physical(p, scale));
+            cfg.mini_pos = cfg.mini_pos.map(|p| to_physical(p, scale));
+            cfg.pos_is_physical = true;
+        }
         // 显示器/分辨率可能变过：上次保存的坐标若已经不在任何一块屏上，
         // 启动后窗口就再也找不回来（浮窗尤其致命，托盘里没有"重置位置"）。
-        if let Some([x, y]) = cfg.main_pos {
+        if let Some(pos) = cfg.main_pos {
             let size = cfg.main_size.map(|[w, h]| vec2(w, h)).unwrap_or(MAIN_SIZE);
-            if !is_reachable(ctx, egui::pos2(x, y), size) {
+            if !is_reachable(ctx, to_points(pos, ctx.pixels_per_point()), size) {
                 cfg.main_pos = None;
             }
         }
-        if let Some([x, y]) = cfg.mini_pos {
+        if let Some(pos) = cfg.mini_pos {
             let size = mini::window_size(mini::WIDTH, mini::height(1));
-            if !is_reachable(ctx, egui::pos2(x, y), size) {
+            if !is_reachable(ctx, to_points(pos, ctx.pixels_per_point()), size) {
                 cfg.mini_pos = None;
             }
         }
@@ -310,8 +317,14 @@ impl Panel {
     }
 
     /// 首次读到某台鼠标的 DPI 档位时记下来，作为配置页“恢复初始值”的基线。
+    ///
+    /// 键换成“容器 + 型号 + 实例编号”之后，旧版本按 `id|model` 存的基线会
+    /// 查不到。这时不能把“查不到”当成“新设备”去采集当前档位——用户改过的值
+    /// 一旦被记成出厂值，“恢复初始值”就失效了。旧键有值就搬过来。
     fn capture_dpi_baselines(&mut self) {
-        let pending: Vec<(String, Vec<u16>)> = self
+        // 两阶段：先只读设备列表收集候选，再改配置。遍历 manager 的同时
+        // 不能可变借用 cfg。
+        let pending: Vec<(String, Option<String>, Vec<u16>)> = self
             .manager
             .list()
             .iter()
@@ -320,15 +333,34 @@ impl Panel {
                 if !snap.caps.dpi.read || snap.dpi.is_empty() {
                     return None;
                 }
+                // 身份与快照必须来自同一次读取：读不到一致的身份就不记基线，
+                // 否则会把这只鼠标的档位记到另一只同型号的设备名下。
+                if !baseline_matches(&e.info, snap) {
+                    return None;
+                }
                 let key = dpi_baseline_key(&e.info);
-                (!self.cfg.dpi_baseline.contains_key(&key)).then(|| (key, snap.dpi.clone()))
+                if self.cfg.dpi_baseline.contains_key(&key) {
+                    return None;
+                }
+                // 有实例编号时新键才有第三段，才可能出现“旧键还在”的情况。
+                let legacy = e
+                    .info
+                    .unit_id
+                    .as_ref()
+                    .map(|_| format!("{}|{}", e.info.id.0, e.info.model));
+                Some((key, legacy, snap.dpi.clone()))
             })
             .collect();
         if pending.is_empty() {
             return;
         }
-        for (key, values) in pending {
-            self.cfg.dpi_baseline.insert(key, values);
+        for (key, legacy, dpi) in pending {
+            if let Some(legacy) = legacy {
+                if adopt_legacy_baseline(&mut self.cfg.dpi_baseline, &legacy, &key, dpi.len()) {
+                    continue;
+                }
+            }
+            self.cfg.dpi_baseline.insert(key, dpi);
         }
         self.save();
     }
@@ -372,14 +404,28 @@ impl Panel {
     /// out: its rect is the whole screen, and restoring that as a normal size
     /// would give a full-screen window with no title bar state.
     fn remember_main(&mut self, ctx: &egui::Context) {
-        let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
-        if maximized {
+        let scale = ctx.pixels_per_point();
+        // 位置和尺寸必须从同一帧、同一次读取里一起拿到：一个缺失就整块跳过。
+        // 分开写会留下“新位置配旧尺寸”的混合几何，下次恢复出来既不是原来的
+        // 大小，也不是原来的位置。
+        let Some((pos, size)) = ctx.input(|i| {
+            let viewport = i.viewport();
+            if viewport.maximized.unwrap_or(false) {
+                return None;
+            }
+            // 位置用外框、尺寸用客户区：恢复时分别对应 OuterPosition 和
+            // InnerSize，量纲对不上就会随边框厚度漂移。
+            let outer = viewport.outer_rect?;
+            let inner = viewport.inner_rect?;
+            Some((
+                to_physical([outer.left(), outer.top()], scale),
+                [inner.width(), inner.height()],
+            ))
+        }) else {
             return;
-        }
-        if let Some(r) = ctx.input(|i| i.viewport().outer_rect) {
-            self.cfg.main_pos = Some([r.left(), r.top()]);
-            self.cfg.main_size = Some([r.width(), r.height()]);
-        }
+        };
+        self.cfg.main_pos = Some(pos);
+        self.cfg.main_size = Some(size);
     }
 
     fn show_main(&mut self, ctx: &egui::Context) {
@@ -451,8 +497,8 @@ impl Panel {
                 // 窗口可能比当前工作区还大（换了更小的屏幕）。纯居中会把
                 // 标题栏推到屏幕上沿之外，用户既抓不到也拖不回来；至少把
                 // 卡片顶部夹在工作区内，保证标题栏可达。
-                let min_y = r.top() - mini::SHADOW_PAD;
-                let max_y = (r.bottom() - mini::SHADOW_PAD - chrome::BAR_H).max(min_y);
+                let min_y = r.top() - chrome::WINDOW_PAD;
+                let max_y = (r.bottom() - chrome::WINDOW_PAD - chrome::BAR_H).max(min_y);
                 egui::pos2(
                     r.left() + (r.width() - size.x) / 2.0,
                     (r.top() + (r.height() - size.y) / 2.0).clamp(min_y, max_y),
@@ -463,10 +509,10 @@ impl Panel {
                 egui::pos2((monitor.x - size.x) / 2.0, (monitor.y - size.y) / 2.0)
             }
         };
-        let Some([x, y]) = self.cfg.main_pos else {
+        let Some(saved) = self.cfg.main_pos else {
             return Some(centered);
         };
-        let pos = egui::pos2(x, y);
+        let pos = to_points(saved, ctx.pixels_per_point());
         Some(if is_reachable(ctx, pos, size) {
             pos
         } else {
@@ -495,7 +541,6 @@ impl Panel {
             }
             RunMode::Mini => {
                 let h = self.mini_height();
-                // 窗口比卡片大一圈透明边距，容纳自绘投影（见 mini::SHADOW_PAD）。
                 let size = mini::window_size(mini::WIDTH, h);
                 // winit 不会自己退出最大化/最小化：从最大化状态点"收起为浮窗"，
                 // 窗口仍是 maximized，浮窗会以整屏尺寸铺开；此时再把 Min/Max 内
@@ -517,8 +562,11 @@ impl Panel {
                 // 位置是上一次留下的：设备数量可能变过，下一帧按真实窗口
                 // 矩形再校正一次，避免卡片长出屏幕。
                 self.mini_clamp = true;
-                if let Some([x, y]) = self.cfg.mini_pos {
-                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(egui::pos2(x, y)));
+                if let Some(pos) = self.cfg.mini_pos {
+                    ctx.send_viewport_cmd(ViewportCommand::OuterPosition(to_points(
+                        pos,
+                        ctx.pixels_per_point(),
+                    )));
                 }
             }
         }
@@ -577,12 +625,7 @@ impl Panel {
         }
     }
 
-    /// 把卡片形状和投影同步给窗口层：区域决定命中测试，投影由独立的分层
-    /// 窗口画（见 `crate::shadow`）。
-    ///
-    /// 投影只在非最大化时存在；最大化时整窗都是卡片，不裁区域、也不画影子。
-    /// 投影窗口建不起来时退回"主窗口自绘投影"的老路径：这时更不能裁区域，
-    /// 否则那圈影子会被自己的裁剪框切掉。
+    /// 同步可见轮廓与外部阴影，最大化时清除圆角和阴影。
     fn sync_shell_shape(&self, ctx: &egui::Context) {
         use std::sync::atomic::Ordering;
 
@@ -592,7 +635,7 @@ impl Panel {
         let maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
         let (pad, radius) = match (self.cfg.mode, maximized) {
             (RunMode::Desktop, true) => (0.0, 0.0),
-            _ => (mini::SHADOW_PAD, CARD_RADIUS as f32),
+            _ => (chrome::WINDOW_PAD, chrome::WINDOW_RADIUS as f32),
         };
         let scale = ctx.pixels_per_point();
         let pad_px = pad * scale;
@@ -696,7 +739,7 @@ impl Panel {
             (area.right() - h.x - edge).max(area.left() + edge),
             (area.bottom() - h.y - edge).max(area.top() + edge),
         );
-        self.cfg.mini_pos = Some([pos.x, pos.y]);
+        self.cfg.mini_pos = Some(to_physical([pos.x, pos.y], ctx.pixels_per_point()));
         self.mini_placed = true;
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(pos));
         ctx.request_repaint();
@@ -710,7 +753,7 @@ impl Panel {
         let Some(r) = ctx.input(|i| i.viewport().outer_rect) else {
             return;
         };
-        let pos = [r.left(), r.top()];
+        let pos = to_physical([r.left(), r.top()], ctx.pixels_per_point());
         if self.cfg.mini_pos != Some(pos) {
             self.cfg.mini_pos = Some(pos);
             self.save();
@@ -799,9 +842,16 @@ impl Panel {
             .manager
             .entry(id)
             .map(|e| (e.info.clone(), e.state.clone()));
-        let baseline = entry
-            .as_ref()
-            .and_then(|(info, _)| self.cfg.dpi_baseline.get(&dpi_baseline_key(info)).cloned());
+        // 基线必须与屏幕上显示的 DPI 来自同一次读取：换配后首帧快照到达之前，
+        // `info` 可能还留着上一只鼠标的实例编号，这时宁可不显示“初始值”，
+        // 也不能把别人的出厂档位当成这只鼠标的。
+        let baseline = entry.as_ref().and_then(|(info, state)| {
+            let snap = state.snap.as_ref()?;
+            if !baseline_matches(info, snap) {
+                return None;
+            }
+            self.cfg.dpi_baseline.get(&dpi_baseline_key(info)).cloned()
+        });
 
         // A short settle-in: the page drifts up from where the card sat, which
         // reads as a push rather than a hard cut between two screens.
@@ -1503,29 +1553,25 @@ impl Panel {
             ),
         };
 
-        // 主界面外壳与浮窗同款：窗口四周留透明边距，圆角卡片画在这里，投影
-        // 由 `crate::shadow` 的独立窗口画在卡片外面（主窗口被裁成卡片形状，
-        // 边距上的点击才穿得过去，而裁剪也会裁掉绘制）。最大化时铺满工作区、
-        // 去圆角去投影，与系统窗口行为一致。
+        // 顶部轮廓只由标题栏绘制，避免两层羽化叠加让圆角变硬。
         let window = ui.max_rect();
-        let pad = if maximized { 0.0 } else { mini::SHADOW_PAD };
+        let pad = if maximized { 0.0 } else { chrome::WINDOW_PAD };
         let card = window.shrink(pad);
-        if maximized {
-            ui.painter().rect_filled(card, 0.0, p.bg);
-        } else if crate::shadow::attached() {
-            ui.painter()
-                .rect_filled(card, CornerRadius::same(CARD_RADIUS), p.bg);
-        } else {
-            // 投影窗口建不起来：退回自绘，这时窗口也不裁区域。
-            shadow_card(
-                ui.painter(),
-                card,
-                p.bg,
-                CARD_RADIUS,
-                p.dark,
-                ctx.input(|i| i.focused),
-            );
-        }
+        let body = egui::Rect::from_min_max(
+            egui::pos2(card.left(), card.top() + chrome::BAR_H - 1.0),
+            card.max,
+        );
+        let bottom = if maximized { 0 } else { chrome::WINDOW_RADIUS };
+        ui.painter().rect_filled(
+            body,
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: bottom,
+                se: bottom,
+            },
+            p.bg,
+        );
         let mut card_ui = ui.new_child(
             UiBuilder::new()
                 .max_rect(card)
@@ -1620,10 +1666,99 @@ impl Panel {
     }
 }
 
+/// 桌面上窗口左上角的持久化坐标：**物理像素**。
+///
+/// 逻辑点（egui 坐标）的含义取决于保存时那块屏幕的缩放，换到别处再用当前
+/// 缩放还原就会整体偏移：100% 屏上保存的 (200, 300) 在 150% 屏上会被当成
+/// (300, 450) 物理像素。物理坐标是绝对的，只在送进 egui 的那一刻按当前缩放
+/// 换算（见 `to_points`）。
+fn to_physical([x, y]: [f32; 2], scale: f32) -> [f32; 2] {
+    let scale = scale.max(0.1);
+    [x * scale, y * scale]
+}
+
+/// 物理像素 → 当前窗口的 egui 坐标。egui 之后会按同一缩放乘回去，落点因此
+/// 和保存时是同一个屏幕位置，与中间换过几块不同缩放的屏无关。
+fn to_points([x, y]: [f32; 2], scale: f32) -> egui::Pos2 {
+    let scale = scale.max(0.1);
+    egui::pos2(x / scale, y / scale)
+}
+
+/// 物理坐标 (x, y) 处那块显示器的有效缩放。
+///
+/// 只在创建窗口之前用：`with_position` 收的是逻辑点，窗口又会创建在离这个
+/// 点最近的那块屏上，所以必须按**那块屏**的缩放换算。拿不到 DPI 时返回
+/// `None`，调用方跳过预置位置，交给 `apply_shell` 摆。
+pub fn scale_at_physical(x: f32, y: f32) -> Option<f32> {
+    use windows_sys::Win32::Foundation::POINT;
+    use windows_sys::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTONEAREST};
+    use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
+
+    let mut dpi_x = 0u32;
+    let mut dpi_y = 0u32;
+    // SAFETY: 两个调用都只读系统状态并写调用方提供的两个 u32；坐标是普通值。
+    unsafe {
+        let monitor = MonitorFromPoint(
+            POINT {
+                x: x as i32,
+                y: y as i32,
+            },
+            MONITOR_DEFAULTTONEAREST,
+        );
+        if monitor.is_null() {
+            return None;
+        }
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y) != 0 {
+            return None;
+        }
+    }
+    (dpi_x > 0).then(|| dpi_x as f32 / 96.0)
+}
+
+/// 把旧版本按 `id|model` 存的基线搬到带实例编号的新键下。
+///
+/// 返回是否搬运成功。档位数对不上（说明不是同一型号留下的基线）就不搬，
+/// 让调用方退回采集当前值，避免把别的型号的档位当成这台设备的初始值。
+fn adopt_legacy_baseline(
+    map: &mut BTreeMap<String, Vec<u16>>,
+    legacy: &str,
+    key: &str,
+    stages: usize,
+) -> bool {
+    if legacy == key {
+        return false;
+    }
+    let Some(values) = map.get(legacy).cloned() else {
+        return false;
+    };
+    if values.len() != stages {
+        return false;
+    }
+    map.remove(legacy);
+    map.insert(key.to_string(), values);
+    true
+}
+
+/// 基线与快照是否属于同一台设备实例。
+///
+/// DPI 值和“是谁的”必须来自同一次读取：接收器换配后、首帧快照到达之前，
+/// `DeviceInfo` 里可能还留着上一只鼠标的实例编号。两边都读不到编号的设备
+/// （雷柏、不报编号的罗技）按 `id|model` 处理，仍算匹配。
+fn baseline_matches(info: &DeviceInfo, snap: &crate::driver::Snapshot) -> bool {
+    snap.unit_id == info.unit_id
+}
+
 /// 设备基线键：container id 在重插后仍稳定，型号能区分同一接收器下换过的
-/// 鼠标，两者组合后既不会跨设备串值，也不会因换鼠标误用别人的初始档位。
+/// 鼠标，实例编号再区分**同型号**的换配——只看型号时，换一只同型号鼠标
+/// 会沿用前一只的初始档位，把它当成自己的出厂值恢复回去。
+///
+/// 没有实例编号的驱动（雷柏，或固件不报编号的罗技）退回 `id|model`，
+/// 与旧版本已保存的基线保持兼容。
 fn dpi_baseline_key(info: &DeviceInfo) -> String {
-    format!("{}|{}", info.id.0, info.model)
+    match info.unit_id.as_deref() {
+        Some(unit) if !unit.is_empty() => format!("{}|{}|{}", info.id.0, info.model, unit),
+        _ => format!("{}|{}", info.id.0, info.model),
+    }
 }
 
 /// 窗口所在显示器的工作区（已扣掉任务栏）在 egui 坐标里的矩形（含原点）。
@@ -1724,9 +1859,7 @@ fn monitor_work_areas(scale: f32) -> Vec<egui::Rect> {
 
 /// 标题栏是否还有一段落在某块显示器的可用区域内。
 ///
-/// 外框四周的 `SHADOW_PAD` 是透明投影区，真正可见、可拖动的标题栏从卡片
-/// 顶部才开始；拿外框判断会把“只剩阴影在屏内”当成可达，也会把贴着屏幕
-/// 顶部的可见标题栏误判成不可达。
+/// 按可见标题栏判断，抗锯齿余量不能计入可拖动区域。
 fn is_reachable(ctx: &egui::Context, pos: egui::Pos2, size: Vec2) -> bool {
     const GRAB_W: f32 = 120.0;
     // 标题栏至少露出这么多高度才算抓得住；完全移出屏幕不算可达。
@@ -1736,8 +1869,7 @@ fn is_reachable(ctx: &egui::Context, pos: egui::Pos2, size: Vec2) -> bool {
     if areas.is_empty() {
         return true;
     }
-    // 保存的位置只出现在非最大化形态，两种外壳都留了同一圈投影边距。
-    let pad = mini::SHADOW_PAD;
+    let pad = chrome::WINDOW_PAD;
     let card = egui::Rect::from_min_size(
         pos + vec2(pad, pad),
         vec2((size.x - 2.0 * pad).max(0.0), (size.y - 2.0 * pad).max(0.0)),
@@ -1752,28 +1884,14 @@ fn is_reachable(ctx: &egui::Context, pos: egui::Pos2, size: Vec2) -> bool {
     })
 }
 
-/// Best-effort compositor setup for the frameless window.
-///
-/// 系统阴影一律不用，投影由 `crate::shadow` 的独立分层窗口画：
-/// - winit 的无边框阴影靠在窗口顶部留 1px 非客户区换 DWM 投影，那 1px 会被
-///   DWM 画成一条改不掉的缝线（Win10 没有 `DWMWA_BORDER_COLOR`）；
-/// - 而且它投的是"整块窗口矩形"，这个窗口比卡片大一圈 `SHADOW_PAD`，
-///   叠上自绘阴影就成了两圈错位的影子。
-/// - 更要紧的是：主窗口必须被 `SetWindowRgn` 裁成卡片形状，边距上的点击才能
-///   落到桌面/其他应用；裁剪同时裁掉绘制，所以影子只能换个窗口画。
-///
-/// 所以这里做三件事：关掉 winit 的阴影；在 Win11 上把 DWM 给透明窗口补的
-/// 那圈 1px 边框色关掉（Win10 没有该属性，调用会被静默拒绝）；接管窗口过程，
-/// 几何一变就同步卡片区域与投影窗口（见 `install_window_hooks`）。
-///
-/// 最大化时 `strip_window_frame` 继续兜底 caption/border 样式缝线。
+/// 初始化无边框外壳：关闭系统缝线，圆角由界面绘制，阴影独立向窗外扩展。
 fn window_shell(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
     if let Some(window) = cc.winit_window() {
         use winit::platform::windows::WindowExtWindows;
         // 始终关掉：它的 DWM 投影必须留 1px 非客户区，那 1px 是一条
-        // 按窗口改不掉颜色的缝线，投影交给 `shadow_card` 自绘。
+        // 按窗口改不掉颜色的缝线，投影交给独立分层窗口。
         window.set_undecorated_shadow(false);
     }
 
@@ -1798,8 +1916,7 @@ fn window_shell(cc: &eframe::CreationContext<'_>) -> Option<isize> {
     };
     // Win11（build >= 22000）：透明窗口仍会被 DWM 补一圈 1px 边框，关掉它，
     // 卡片的轮廓只由自绘的圆角和描边决定。Win10 拒绝该属性，无需处理。
-    // 圆角交给自绘：Win11 的 `DWMWCP_ROUND` 作用在窗口矩形上，比卡片大一圈
-    // `SHADOW_PAD`，切出来的是透明区域，等于没生效。
+    // DWM 圆角不支持逐像素透明窗口，继续使用界面自绘的抗锯齿轮廓。
     if is_win11() {
         set(
             windows_sys::Win32::Graphics::Dwm::DWMWA_BORDER_COLOR as u32,
@@ -1817,7 +1934,7 @@ fn window_shell(cc: &eframe::CreationContext<'_>) -> Option<isize> {
 
 /// 原窗口过程：`SetWindowLongPtrW` 换下来后，其余消息原样转发给它。
 static ORIGINAL_WNDPROC: std::sync::atomic::AtomicIsize = std::sync::atomic::AtomicIsize::new(0);
-/// 可见卡片到窗口边缘的距离（物理像素，f32 位模式）。0 表示不裁区域。
+/// 可见卡片到窗口边缘的抗锯齿余量（物理像素，f32 位模式）。
 static CARD_INSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
 /// 卡片圆角（物理像素，f32 位模式）。
 static CARD_RADIUS_PX: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -1879,21 +1996,34 @@ unsafe extern "system" fn window_hook(
     CallWindowProcW(old_proc, hwnd, msg, wparam, lparam)
 }
 
-/// 把主窗口裁成卡片形状：区域之外的像素不属于这个窗口，点击直接落到下面的
-/// 桌面或其他应用。
+/// 区域比可见卡片向外扩的物理像素：egui 的边缘羽化占 1px，取整最多再偏
+/// 0.5px，留 2px 才能保证边界一定落在卡片之外。
+const REGION_BLEED: f32 = 2.0;
+
+/// 窗口区域参数：`(到窗口边缘的 inset, 圆角半径)`，单位物理像素。
 ///
-/// 以前这里是在 `WM_NCHITTEST` 里返回 `HTTRANSPARENT`，但按 Win32 文档它只在
-/// **同线程**窗口之间继续查找，对桌面和别的进程无效——那圈 16px 边距依旧是
-/// 一块"隐形挡板"。区域没有这个限制，代价是它同样裁掉绘制，于是投影搬到了
-/// `crate::shadow` 的独立窗口里。
+/// 四边向外放宽，圆角随实际放宽量增加；向下取整避免二值掩码切入羽化。
+/// 余量较小时区域可以贴到窗口边缘，仍需保留圆角；最大化返回 `None`。
+fn region_geometry(card_inset: f32, card_radius: f32) -> Option<(i32, i32)> {
+    if card_radius <= 0.0 {
+        return None;
+    }
+    let inset = (card_inset - REGION_BLEED).max(0.0).floor() as i32;
+    let radius = (card_radius + card_inset - inset as f32).max(0.0).floor() as i32;
+    Some((inset, radius))
+}
+
+/// 把主窗口裁成卡片形状（比可见卡片向外扩 `REGION_BLEED`）：区域之外的像素
+/// 不属于这个窗口，点击直接落到下面的桌面或其他应用。
 ///
-/// 每帧调用是有意的：调用方只在参数变化时才真正设区域。
+/// 二值区域必须包住界面的羽化轮廓；阴影失败也保持区域，避免透明角挡住点击。
+/// 只有尺寸或轮廓变化时真正设置区域。
 fn apply_card_region(hwnd: windows_sys::Win32::Foundation::HWND) {
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Mutex;
     use windows_sys::Win32::Foundation::{POINT, RECT};
     use windows_sys::Win32::Graphics::Gdi::{ClientToScreen, CreateRoundRectRgn, SetWindowRgn};
-    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowRect, IsZoomed};
 
     /// 上一次设过的区域参数。
     type RegionKey = (i32, i32, i32, i32, i32, i32);
@@ -1901,10 +2031,15 @@ fn apply_card_region(hwnd: windows_sys::Win32::Foundation::HWND) {
     /// 是否已经设过区域。复位只需要发一次，每帧都发会一直触发重绘。
     static CLIPPED: AtomicBool = AtomicBool::new(false);
 
-    let inset = f32::from_bits(CARD_INSET.load(Ordering::Relaxed)).round() as i32;
-    let radius = f32::from_bits(CARD_RADIUS_PX.load(Ordering::Relaxed)).round() as i32;
-    // 投影窗口建不起来时不要裁：区域会把主窗口自绘的那圈影子一起裁掉。
-    let inset = if crate::shadow::attached() { inset } else { 0 };
+    let card_inset = f32::from_bits(CARD_INSET.load(Ordering::Relaxed));
+    let card_radius = f32::from_bits(CARD_RADIUS_PX.load(Ordering::Relaxed));
+    // 系统缩放处于模态循环时还没有新一帧，直接读取最大化状态。
+    let geometry = if unsafe { IsZoomed(hwnd) } != 0 {
+        None
+    } else {
+        region_geometry(card_inset, card_radius)
+    };
+    let (inset, radius) = geometry.unwrap_or((0, 0));
 
     let mut client = RECT {
         left: 0,
@@ -1955,15 +2090,15 @@ fn apply_card_region(hwnd: windows_sys::Win32::Foundation::HWND) {
     let mut ok = true;
     // SAFETY: 区域归系统所有（成功设置后由系统释放），不在这里删。
     unsafe {
-        if inset <= 0 && CLIPPED.swap(false, Ordering::Relaxed) {
+        if geometry.is_none() && CLIPPED.swap(false, Ordering::Relaxed) {
             if SetWindowRgn(hwnd, std::ptr::null_mut(), 1) == 0 {
                 // 区域还在：保留 CLIPPED，下一帧重新尝试移除。
                 CLIPPED.store(true, Ordering::Relaxed);
                 ok = false;
             }
-        } else if inset > 0 {
-            // 区域是客户区往里收 `inset` 后的圆角矩形（卡片本体）；右下角
-            // 是开区间，所以 +1。
+        } else if geometry.is_some() {
+            // 区域是客户区往里收 `inset` 后的圆角矩形（卡片本体外扩一圈）；
+            // GDI 圆角区域的右/下端点会再少一列，补 1 才能保持四边对称。
             let rgn = CreateRoundRectRgn(
                 dx + inset,
                 dy + inset,
@@ -2030,4 +2165,158 @@ fn is_win11() -> bool {
         .parse::<u32>()
         .map(|build| build >= 22000)
         .unwrap_or(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 区域边界必须落在卡片外面至少 1px：正好压在卡片上时，egui 那 1px 羽化
+    /// 会被单色掩码啃掉，圆角就露出一排台阶（beta.3 之前的实际症状）。常见
+    /// 缩放都要成立，非整数倍率是取整误差最大的地方。
+    #[test]
+    fn region_clears_the_card_edge_at_every_scale() {
+        for scale in [0.75f32, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0, 3.0] {
+            let card_inset = chrome::WINDOW_PAD * scale;
+            let card_radius = chrome::WINDOW_RADIUS as f32 * scale;
+            let (inset, radius) = region_geometry(card_inset, card_radius)
+                .unwrap_or_else(|| panic!("scale={scale} 应当有区域"));
+            let bleed = card_inset - inset as f32;
+            assert!(
+                bleed >= 1.0,
+                "scale={scale} 区域只外扩 {bleed}px，羽化仍会被切"
+            );
+            // 外扩多少，半径就得加多少：两者不同步时区域是另一条弧，角上会
+            // 反过来切进卡片。
+            let radius_bleed = radius as f32 - card_radius;
+            assert!(
+                (radius_bleed - bleed).abs() <= 1.0,
+                "scale={scale} 半径多出 {radius_bleed}px，位移却是 {bleed}px"
+            );
+        }
+    }
+
+    /// 最大化时窗口就是整块卡片：不裁区域，边距上的点击不必再让给桌面。
+    #[test]
+    fn maximized_windows_are_not_clipped() {
+        assert!(region_geometry(0.0, 0.0).is_none());
+    }
+
+    fn info(unit_id: Option<&str>) -> DeviceInfo {
+        DeviceInfo {
+            id: DeviceId(Arc::from("hid\\vid_046d&pid_c53f")),
+            brand: "Logitech".into(),
+            model: "G304 Lightspeed Wireless Gaming Mouse".into(),
+            unit_id: unit_id.map(str::to_string),
+            kind: crate::driver::DeviceType::Mouse,
+            connection: crate::hid::ConnectionType::Wireless24G,
+            has_config: true,
+            writable: true,
+            limits: crate::driver::Limits::default(),
+            reason: None,
+        }
+    }
+
+    /// 同一接收器换配**同型号**鼠标时，container id 和型号都不变，只有实例
+    /// 编号变。基线键必须跟着实例走，否则新鼠标的“恢复初始值”会用上一只
+    /// 的档位。
+    #[test]
+    fn baseline_key_follows_the_device_instance() {
+        let first = dpi_baseline_key(&info(Some("3412A70C")));
+        let second = dpi_baseline_key(&info(Some("AABBCCDD")));
+        assert_ne!(first, second, "换配后必须换基线键");
+        assert_eq!(
+            first,
+            dpi_baseline_key(&info(Some("3412A70C"))),
+            "同一实例的键必须稳定，重插后才能找回自己的基线"
+        );
+        // 读不到实例编号的驱动退回旧键，旧版本保存的基线继续有效。
+        assert_eq!(
+            dpi_baseline_key(&info(None)),
+            "hid\\vid_046d&pid_c53f|G304 Lightspeed Wireless Gaming Mouse"
+        );
+    }
+
+    /// 升级路径：旧版本按 `id|model` 存基线，读到实例编号后键变三段。旧值
+    /// 必须搬到新键下，否则会被当成“没有基线”重新采集当前（可能已被用户改过
+    /// 的）档位，“恢复初始值”就失效了。
+    #[test]
+    fn legacy_baseline_is_adopted_instead_of_recaptured() {
+        let mut map: BTreeMap<String, Vec<u16>> = BTreeMap::new();
+        map.insert("hid|G304".into(), vec![400, 800, 1600, 3200, 6400]);
+        let key = "hid|G304|3412A70C";
+
+        assert!(adopt_legacy_baseline(&mut map, "hid|G304", key, 5));
+        assert_eq!(map.get(key), Some(&vec![400, 800, 1600, 3200, 6400]));
+        assert!(!map.contains_key("hid|G304"), "旧键要删掉，不能继续串值");
+
+        // 已经搬过一次：没有旧值可搬，交给调用方采集当前值。
+        assert!(!adopt_legacy_baseline(&mut map, "hid|G304", key, 5));
+
+        // 键相同（没有实例编号的设备）不需要搬。
+        assert!(!adopt_legacy_baseline(&mut map, "hid|G502", "hid|G502", 5));
+
+        // 档位数对不上：不是同一型号的基线，宁可不搬。
+        map.insert("hid2|G304".into(), vec![400, 800]);
+        assert!(!adopt_legacy_baseline(
+            &mut map,
+            "hid2|G304",
+            "hid2|G304|AAAA",
+            5
+        ));
+        assert!(map.contains_key("hid2|G304"), "搬不动时旧键要留着");
+    }
+
+    /// 基线与快照必须属于同一实例：换配后、首帧快照到达之前，身份对不上
+    /// 就不该拿旧基线去配新设备的 DPI。
+    #[test]
+    fn baseline_requires_the_snapshot_to_match_the_identity() {
+        let mut snap = crate::driver::Snapshot::default();
+        let device = info(Some("3412A70C"));
+
+        snap.unit_id = Some("AABBCCDD".into());
+        assert!(!baseline_matches(&device, &snap), "换了实例不能沿用基线");
+
+        snap.unit_id = Some("3412A70C".into());
+        assert!(baseline_matches(&device, &snap));
+
+        // 两边都读不到编号：按 container + 型号 处理，旧路径仍然成立。
+        let no_id = info(None);
+        snap.unit_id = None;
+        assert!(baseline_matches(&no_id, &snap));
+        // 一边有、一边没有同样不算同一实例。
+        snap.unit_id = Some("3412A70C".into());
+        assert!(!baseline_matches(&no_id, &snap));
+    }
+
+    /// 100% 屏保存、换到任意缩放的屏上恢复：落回去的物理位置必须一样。
+    /// 旧实现存逻辑点、用当前缩放还原，150% 屏上会整体偏移 1.5 倍。
+    #[test]
+    fn restored_position_does_not_drift_across_scales() {
+        let saved = to_physical([200.0, 300.0], 1.0);
+        for scale in [1.0f32, 1.1, 1.25, 1.5, 1.75, 2.0] {
+            let points = to_points(saved, scale);
+            // egui 把点交给 winit 前会按当前缩放乘回去。
+            assert!(
+                (points.x * scale - saved[0]).abs() < 0.01
+                    && (points.y * scale - saved[1]).abs() < 0.01,
+                "scale={scale} 恢复后落点漂到了 ({}, {})",
+                points.x * scale,
+                points.y * scale
+            );
+        }
+    }
+
+    /// 同一块屏上保存再恢复必须原地：换算本身不能引入偏移（含负坐标的
+    /// 副屏，窗口放在主屏左侧时为负）。
+    #[test]
+    fn position_round_trips_on_the_same_screen() {
+        for scale in [1.0f32, 1.25, 1.5, 2.0] {
+            for start in [[200.0f32, 300.0], [-1288.0, -40.0]] {
+                let back = to_points(to_physical(start, scale), scale);
+                assert!((back.x - start[0]).abs() < 0.01, "scale={scale}");
+                assert!((back.y - start[1]).abs() < 0.01, "scale={scale}");
+            }
+        }
+    }
 }

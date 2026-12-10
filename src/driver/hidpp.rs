@@ -17,8 +17,10 @@
 //! until their layout has been checked on real hardware. Raw bytes, CRCs and
 //! the experiments behind them: `docs/logitech-g304.md`.
 
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use super::clock::{Clock, SystemClock};
 use super::transport::{HidTransport, OverlappedHid, SendError};
 use super::{
     hz_from_interval_ms, interval_ms_from_hz, Access, Caps, Cmd, ConfirmResult, Driver, Limits,
@@ -29,6 +31,12 @@ const REPORT_LEN: usize = 20;
 /// 错误帧里错误码的位置（`params[1]`）。短于这个位置的一截只是被截断的
 /// 应答：缺少错误码时不能拿 0 冒充设备的结论。
 const ERROR_CODE_AT: usize = 5;
+/// 一次请求至少要收到多长的应答才算数：4 字节头部 + 1 字节载荷。
+///
+/// 长通道上的应答固定 20 字节，短帧只可能是上一帧的残片或设备插进来的
+/// 异常帧；头部恰好匹配时也不能拿它当结论，否则后到的完整应答会被漏掉
+/// （见 `await_reply`）。需要读数据的请求各自声明更大的下限。
+const REPLY_MIN: usize = 5;
 const SW_ID: u8 = 0x0A;
 const TIMEOUT_MS: u32 = 600;
 /// 整扇区读的总预算。单块 600ms × 16 块会把采集线程拖住近 10 秒，
@@ -44,6 +52,9 @@ const IDENTITY_EVERY: Duration = Duration::from_secs(30);
 /// Feature ids this driver knows. The index is resolved at open time: a device
 /// reports a feature as "not present" by answering with index 0.
 const F_DEVICE_NAME: u16 = 0x0005;
+/// 设备固件信息。function 0 的返回里带 **Unit UUID**：每台设备自己的编号，
+/// 同一接收器换配另一只同型号鼠标时会变，是名称之外的实例身份。
+const F_DEVICE_FW_VERSION: u16 = 0x0003;
 const F_BATTERY_LEVEL_STATUS: u16 = 0x1000;
 const F_ADJUSTABLE_DPI: u16 = 0x2201;
 const F_ONBOARD_PROFILES: u16 = 0x8100;
@@ -156,6 +167,11 @@ pub struct Hidpp {
     name: String,
     /// Feature indexes, resolved once. `None` = the device does not have it.
     f_name: Option<u8>,
+    f_fw: Option<u8>,
+    /// 设备实例编号（`0x0003` function 0 的 Unit UUID，十六进制）。名称只
+    /// 说明型号：同一接收器换配另一只同型号鼠标时名字一模一样，靠它区分
+    /// 实例。读不到时为 `None`，身份复核退回按名字比较。
+    unit_id: Option<String>,
     f_battery: Option<u8>,
     f_dpi: Option<u8>,
     f_onboard: Option<u8>,
@@ -202,6 +218,9 @@ pub struct Hidpp {
     /// 请求编号（HID++ swid）。轮转而不是固定值，迟到的上一请求应答不会
     /// 被下一条同 feature/function 的请求吃成自己的数据。
     sw_id: u8,
+    /// 协议层的时间来源。生产是墙钟；回放测试注入与传输层共享的虚拟时钟，
+    /// 让“总预算耗尽”和应答到达用同一根时间轴（见 `driver::clock`）。
+    clock: Arc<dyn Clock>,
 }
 
 impl Hidpp {
@@ -235,7 +254,7 @@ impl Hidpp {
     ) -> Result<Hidpp, ReadFailure> {
         let io: Box<dyn HidTransport> =
             Box::new(OverlappedHid::open_strict(path, REPORT_LEN).map_err(ReadFailure::Failed)?);
-        Self::with_transport(io, layout, limits, true, false)
+        Self::with_transport(io, Arc::new(SystemClock), layout, limits, true, false)
     }
 
     fn open_with(
@@ -250,7 +269,15 @@ impl Hidpp {
         } else {
             Box::new(OverlappedHid::open(path, REPORT_LEN)?)
         };
-        Self::with_transport(io, layout, limits, read_only, writable).map_err(String::from)
+        Self::with_transport(
+            io,
+            Arc::new(SystemClock),
+            layout,
+            limits,
+            read_only,
+            writable,
+        )
+        .map_err(String::from)
     }
 
     /// 只读快照：不补写待落档位、不恢复 DPI（`prefer_pending = false`）。
@@ -366,6 +393,7 @@ impl Hidpp {
     /// 用任意传输实现构造驱动：生产走 `open`，测试注入假实现。
     fn with_transport(
         io: Box<dyn HidTransport>,
+        clock: Arc<dyn Clock>,
         layout: Option<&'static HidppLayout>,
         limits: Limits,
         read_only: bool,
@@ -373,9 +401,12 @@ impl Hidpp {
     ) -> Result<Hidpp, ReadFailure> {
         let mut dev = Hidpp {
             io,
+            clock: clock.clone(),
             dev_idx: 0,
             name: String::new(),
             f_name: None,
+            f_fw: None,
+            unit_id: None,
             f_battery: None,
             f_dpi: None,
             f_onboard: None,
@@ -391,7 +422,7 @@ impl Hidpp {
             save_failures: 0,
             save_retry_at: None,
             save_error: None,
-            identity_due: Instant::now(),
+            identity_due: clock.now(),
             identity_ok: true,
             identity_mismatch: false,
             read_only,
@@ -407,6 +438,28 @@ impl Hidpp {
         dev.f_battery = dev.feature(F_BATTERY_LEVEL_STATUS)?;
         dev.f_dpi = dev.feature(F_ADJUSTABLE_DPI)?;
         dev.f_onboard = dev.feature(F_ONBOARD_PROFILES)?;
+        // 身份锚点要在读名称、定布局**之前**取：名称和布局是型号相关的，
+        // 只在这之后才记编号的话，接收器在中间换配另一只鼠标就会留下
+        // “旧设备的布局 + 新设备的编号”这种组合，后续复核只比编号就再也
+        // 发现不了型号变化。收尾时用同一个编号再核对一次（见
+        // `confirm_identity_after_open`）。
+        match dev.feature(F_DEVICE_FW_VERSION) {
+            Ok(fi) => dev.f_fw = fi,
+            Err(e) => crate::log::line(
+                "WARN",
+                &format!(
+                    "查询设备实例编号功能失败，身份复核退回设备名：{}",
+                    e.message()
+                ),
+            ),
+        }
+        match dev.read_unit_id() {
+            Ok(id) => dev.unit_id = id,
+            Err(e) => crate::log::line(
+                "WARN",
+                &format!("读取设备实例编号失败，身份复核退回设备名：{}", e.message()),
+            ),
+        }
         if let Some(fi) = dev.f_name {
             dev.name = dev.read_name(fi)?;
         }
@@ -462,19 +515,25 @@ impl Hidpp {
                 );
             }
         }
+        // 名称与布局都读完了：用同一个实例编号再核对一次，确认这中间没有
+        // 换配过设备。
+        dev.confirm_identity_after_open()?;
         Ok(dev)
     }
 
     /// Sends one request and waits for the answer with the same header.
+    ///
+    /// `need` 是这次请求要用的最小应答长度：短于此的帧一律不算应答。
     fn xfer(
         &mut self,
         frame: &[u8; REPORT_LEN],
         want_feature: u8,
+        need: usize,
         ms: u32,
     ) -> Result<Option<Vec<u8>>, String> {
         self.send_request(frame)
             .map_err(|e| e.message().to_string())?;
-        self.await_reply(frame, want_feature, ms)
+        self.await_reply(frame, want_feature, need, ms)
     }
 
     /// 只负责把请求交给传输层。发送与等待应答拆开后，调用方才能区分
@@ -484,18 +543,31 @@ impl Hidpp {
     }
 
     /// 等待与请求头匹配的应答；预算按整个请求计算。
+    ///
+    /// `need` 之外的帧不算应答：长通道上应答是定长 20 字节，比请求需要的
+    /// 长度还短的帧是残片，即使设备索引/功能号恰好对得上也要继续等——否则
+    /// 先到的 4 字节残片会让紧随其后的完整应答被丢在队列里，查询白白超时。
+    /// 真的只见到短帧时，返回“应答过短”而不是超时：那是协议异常，不是设备
+    /// 没反应。
     fn await_reply(
         &mut self,
         frame: &[u8; REPORT_LEN],
         want_feature: u8,
+        need: usize,
         ms: u32,
     ) -> Result<Option<Vec<u8>>, String> {
         let budget = Duration::from_millis(ms as u64);
-        let start = Instant::now();
+        let start = self.clock.now();
+        // 是否见到过“头部匹配但长度不够”的帧：超时时据此把结论从“没应答”
+        // 改成“应答被截断”，两种故障的排查方向完全不同。
+        let mut saw_short = false;
         loop {
             // 预算按"整个请求"算，而不是每次读都从头等一遍。只有预算真的用光
             // 才取消这次读：取消会让驱动丢掉已经到达的那一帧，能不用就不用。
-            let left = budget.saturating_sub(start.elapsed());
+            // 剩余预算必须用**注入的时钟**算。`start.elapsed()` 走的是真实
+            // 单调时钟：回放推进的是虚拟时间，收下一条陈旧帧后真实时间几乎
+            // 没走，预算原封不动，迟到的应答就被当成预算内到达。
+            let left = budget.saturating_sub(self.clock.now().saturating_duration_since(start));
             if left.is_zero() {
                 break;
             }
@@ -514,7 +586,7 @@ impl Hidpp {
             // SW_ID 是请求方自己的编号：接收器上可能同时有别家软件在说话，
             // 用它再把别人的应答挡掉一层。`zeroed_reply_swid` 的型号（G304）
             // 实测应答 swid 被清零，沿用 `match_swid=false` 的兼容策略。
-            let short = buf.len() < REPORT_LEN;
+            let short = buf.len() < need;
             let same_device = buf.get(1) == frame.get(1);
             let is_error = buf.get(2) == Some(&0xFF);
             // 截断的错误帧只有半个头部：错误码还没到，不能当成设备已经
@@ -528,7 +600,7 @@ impl Hidpp {
                 && buf.get(4).map(|b| b & 0xF0) == Some(frame[3] & 0xF0)
                 && (!self.match_swid || buf.get(4).map(|b| b & 0x0F) == Some(frame[3] & 0x0F));
             let accept = same_device
-                && (error_echoes || (!is_error && same_feature && same_func && same_sw));
+                && (error_echoes || (!is_error && same_feature && same_func && same_sw && !short));
             // 在过滤前记录并标注结果：短帧、迟到帧和错误帧本身就是排查
             // “设备没反应/值不对”的证据，只留最终接受的应答会丢掉现场。
             let outcome = if !same_device {
@@ -538,7 +610,7 @@ impl Hidpp {
             } else if is_error && !complete_error {
                 // 被截断的错误帧按 short 记：它既不是完整错误，也不是应答。
                 "short"
-            } else if short {
+            } else if short && !is_error {
                 // 长度不足的普通帧即使头部匹配也不能当成完整应答。
                 "short"
             } else if accept {
@@ -548,10 +620,18 @@ impl Hidpp {
             } else {
                 "stale"
             };
+            // 只有“像是本次请求的应答、只是被截断”才值得在超时后改报协议
+            // 异常；别家设备的短帧、别人的迟到帧都只是噪声。
+            saw_short |= short && !is_error && same_device && same_feature && same_func && same_sw;
             crate::driver::trace::push_in(&buf, outcome);
             if accept {
                 return Ok(Some(buf));
             }
+        }
+        if saw_short {
+            // 设备确实回了、只是短得不完整：和“没应答”分开报，否则排查会
+            // 一直往休眠/线缆方向找。
+            return Err(format!("应答过短（不足 {need} 字节，无法解析）"));
         }
         Ok(None)
     }
@@ -565,6 +645,7 @@ impl Hidpp {
         self.sw_id
     }
 
+    /// 普通请求：只要头部完整就算应答。
     fn call_within(
         &mut self,
         feature: u8,
@@ -572,11 +653,23 @@ impl Hidpp {
         params: &[u8],
         ms: u32,
     ) -> Result<Option<Vec<u8>>, String> {
+        self.call_within_need(feature, func, params, REPLY_MIN, ms)
+    }
+
+    /// 要读数据的请求：明确声明需要的最小应答长度，短帧不会被当成结果。
+    fn call_within_need(
+        &mut self,
+        feature: u8,
+        func: u8,
+        params: &[u8],
+        need: usize,
+        ms: u32,
+    ) -> Result<Option<Vec<u8>>, String> {
         let swid = self.next_swid();
         let f = build_frame(self.dev_idx, feature, func, swid, params);
         // 诊断会话才收集：普通采集线程在这里只多一次 thread_local 判断。
         crate::driver::trace::push("out", &f);
-        let r = self.xfer(&f, feature, ms)?;
+        let r = self.xfer(&f, feature, need, ms)?;
         match r {
             Some(r) if r.get(2) == Some(&0xFF) => Err(error_message(&r)),
             other => Ok(other),
@@ -609,7 +702,7 @@ impl Hidpp {
                 }
             })?;
             match self
-                .await_reply(&frame, 0x00, 250)
+                .await_reply(&frame, 0x00, 4, 250)
                 .map_err(ReadFailure::Failed)?
             {
                 // 错误帧 = 空槽或未配对：这个索引没有可用设备。
@@ -645,7 +738,8 @@ impl Hidpp {
         let Some(fi) = self.f_onboard else {
             return Ok(None);
         };
-        let Some(r) = self.call(fi, 0, &[])? else {
+        // 扇区大小在信息页尾部，至少要 13 字节才读得到。
+        let Some(r) = self.call_within_need(fi, 0, &[], 13, TIMEOUT_MS)? else {
             return Err(ReadFailure::NoResponse("读取板载配置信息超时".into()));
         };
         if r.len() < 13 {
@@ -660,16 +754,14 @@ impl Hidpp {
     /// 短帧在这里是**协议异常**，不是“名字到此为止”：设备偶尔会在上一帧
     /// 还没发完时插进来一帧。静默当作结束会返回空名或截断名，而名字是布局
     /// 验证的唯一依据——验证不过就悄悄降级成“只能改当前 DPI”，一次通信
-    /// 抖动换来整个会话不能写扇区。所以先立刻重试一次（偶发情况很便宜地
-    /// 就能救回来），仍然短就按 `feature()` 的口径向上报错。
+    /// 抖动换来整个会话不能写扇区。所以每个分片都声明自己需要的长度
+    /// （头 5 字节、分片 7 字节），短帧由 `await_reply` 继续等下一帧；
+    /// 真的只有短帧时按 `feature()` 的口径向上报错，不静默截断。
     fn read_name(&mut self, feature: u8) -> Result<String, ReadFailure> {
         // 整个名字共用一个预算：长度字节由设备给出，不能让它把 open/复核
         // 拖上几十秒。
-        let deadline = Instant::now() + Duration::from_millis(NAME_BUDGET_MS);
-        let mut head = self.name_call(feature, 0, &[], deadline)?;
-        if head.as_ref().is_some_and(|r| r.get(4).is_none()) {
-            head = self.name_call(feature, 0, &[], deadline)?;
-        }
+        let deadline = self.clock.now() + Duration::from_millis(NAME_BUDGET_MS);
+        let head = self.name_call(feature, 0, &[], REPLY_MIN, deadline)?;
         let Some(head) = head else {
             return Err(ReadFailure::NoResponse("读取设备名超时".into()));
         };
@@ -685,10 +777,7 @@ impl Hidpp {
         let mut bytes = Vec::with_capacity(len);
         let mut off = 0usize;
         while off < len {
-            let mut r = self.name_call(feature, 1, &[off as u8], deadline)?;
-            if r.as_ref().is_some_and(|r| r.get(4..7).is_none()) {
-                r = self.name_call(feature, 1, &[off as u8], deadline)?;
-            }
+            let r = self.name_call(feature, 1, &[off as u8], 7, deadline)?;
             let Some(r) = r else {
                 return Err(ReadFailure::NoResponse("读取设备名超时".into()));
             };
@@ -704,69 +793,194 @@ impl Hidpp {
         Ok(String::from_utf8_lossy(&bytes[..end]).trim().to_string())
     }
 
-    /// 受总预算约束的一次名字分片请求。
+    /// 受总预算约束的一次名字分片请求。`need` 是该分片的有效长度：
+    /// 头请求要 1 个长度字节（5），分片请求要 3 个名字字节（7）。
     fn name_call(
         &mut self,
         feature: u8,
         func: u8,
         params: &[u8],
+        need: usize,
         deadline: Instant,
     ) -> Result<Option<Vec<u8>>, ReadFailure> {
-        let left = deadline.saturating_duration_since(Instant::now());
+        let left = deadline.saturating_duration_since(self.clock.now());
         if left.is_zero() {
             return Err(ReadFailure::NoResponse("读取设备名超时".into()));
         }
         let ms = (left.as_millis() as u32).clamp(1, TIMEOUT_MS);
-        Ok(self.call_within(feature, func, params, ms)?)
+        Ok(self.call_within_need(feature, func, params, need, ms)?)
     }
 
-    /// 周期性核对接收器上报的设备名。
+    /// 读设备实例编号：`0x0003` function 0 的 `[实体数, Unit UUID(4), 协议支持(2)]`。
+    ///
+    /// 规范里 Unit UUID 是设备自己的编号，换配另一只鼠标就会变；全零表示
+    /// 固件没写入编号，不能当凭证。读不到时返回 `None`，由调用方退回按
+    /// 名字复核——身份增强不能把可写设备整体禁掉。
+    fn read_unit_id(&mut self) -> Result<Option<String>, ReadFailure> {
+        let Some(fi) = self.f_fw else {
+            return Ok(None);
+        };
+        let Some(r) = self.call_within_need(fi, 0, &[], 9, TIMEOUT_MS)? else {
+            return Err(ReadFailure::NoResponse("读取设备实例编号超时".into()));
+        };
+        let Some(uuid) = r.get(5..9) else {
+            return Err(ReadFailure::Failed("设备实例编号应答过短".into()));
+        };
+        if uuid.iter().all(|&b| b == 0) {
+            return Ok(None);
+        }
+        Ok(Some(uuid.iter().map(|b| format!("{b:02X}")).collect()))
+    }
+
+    /// 周期性核对接收器上的设备身份。
     ///
     /// 布局（扇区偏移、CRC、档位地址）是按型号验证的；接收器换配另一只
     /// 鼠标后，USB 句柄和 feature 索引仍可能可用，但布局已经不能代表它。
-    /// 读名字失败只让写入暂时失效（可能是休眠），名字真的变了才终止会话。
+    /// 名称只能区分型号——换配同型号时完全一样——所以优先比 Unit UUID
+    /// （一次往返），读不到编号的型号退回名字。读失败只让写入暂时失效
+    /// （可能是休眠），身份真的变了才终止会话。
     fn check_identity(&mut self, force: bool) {
         if self.identity_mismatch {
             return;
         }
-        let Some(fi) = self.f_name else {
-            return;
-        };
-        // 没有名字的设备无从复核；不能因此把可写设备全部禁掉。
-        if self.name.is_empty() {
+        // 没有名字也没有实例编号的设备无从复核；不能因此把可写设备全禁掉。
+        if self.name.is_empty() && self.unit_id.is_none() {
             return;
         }
-        let now = Instant::now();
+        let now = self.clock.now();
         if !force && now < self.identity_due {
             return;
         }
         self.identity_due = now + IDENTITY_EVERY;
+        if self.unit_id.is_some() {
+            match self.read_unit_id() {
+                Ok(Some(id)) => {
+                    if Some(&id) == self.unit_id.as_ref() {
+                        self.identity_ok = true;
+                    } else {
+                        self.on_identity_changed(&format!("实例编号 {id}"));
+                    }
+                }
+                // 设备这次没报编号：退回名字复核，不能把“读不到编号”当成换配。
+                Ok(None) => self.check_identity_by_name(),
+                // 休眠/超时：不能据此断定换了设备，但下次写入前必须复核成功。
+                Err(_) => self.identity_ok = false,
+            }
+            return;
+        }
+        self.check_identity_by_name();
+    }
+
+    /// 没有实例编号时的复核：名字变了才算换配（区分不了同型号）。
+    fn check_identity_by_name(&mut self) {
+        let Some(fi) = self.f_name else {
+            return;
+        };
+        if self.name.is_empty() {
+            return;
+        }
         match self.read_name(fi) {
             Ok(name) if name.eq_ignore_ascii_case(&self.name) => self.identity_ok = true,
-            Ok(name) => {
-                self.identity_mismatch = true;
-                self.identity_ok = false;
-                // 旧设备的布局和待落盘状态都不能套到新设备上。
-                self.layout = None;
-                self.profile_sector = None;
-                self.pending_default = None;
-                self.pending_restore = None;
-                self.save_failures = 0;
-                self.save_retry_at = None;
-                self.save_error = None;
-                self.limits.dpi = (GENERIC_DPI_MIN, GENERIC_DPI_MAX);
-                crate::log::line(
-                    "WARN",
-                    &format!(
-                        "接收器上的设备已从「{}」变为「{}」，已停止读写；请重新插拔接收器",
-                        self.name, name
-                    ),
-                );
-                self.name = name;
-            }
-            // 休眠/超时：不能据此断定换了设备，但下次写入前必须复核成功。
+            Ok(name) => self.on_identity_changed(&format!("设备名「{name}」")),
             Err(_) => self.identity_ok = false,
         }
+    }
+
+    /// 打开会话收尾：确认名称与布局属于**同一台**设备。
+    ///
+    /// 名称、扇区大小和布局都是型号相关的，实例编号在打开开始时已经取过；
+    /// 接收器可能在两者之间换配另一只鼠标。这里再取一次身份，和锚点对不上
+    /// 就直接让会话失败——后续周期复核只比编号，发现不了“旧布局配新设备”
+    /// 这种组合，真按旧布局写进去就是改错设备。
+    fn confirm_identity_after_open(&mut self) -> Result<(), ReadFailure> {
+        let same = if self.unit_id.is_some() {
+            match self.read_unit_id() {
+                Ok(Some(id)) => Some(&id) == self.unit_id.as_ref(),
+                // 没有回报编号：确认不了同一台，但也不能据此判定换了设备。
+                Ok(None) => {
+                    self.mark_identity_unconfirmed("初始化后设备没有回报实例编号");
+                    return Ok(());
+                }
+                Err(e) => {
+                    self.mark_identity_unconfirmed(&format!(
+                        "初始化后读取设备实例编号失败：{}",
+                        e.message()
+                    ));
+                    return Ok(());
+                }
+            }
+        } else if let Some(fi) = self.f_name {
+            // 没有实例编号的型号退回设备名：至少挡住换型号的换配。
+            if self.name.is_empty() {
+                return Ok(());
+            }
+            match self.read_name(fi) {
+                Ok(name) => name.eq_ignore_ascii_case(&self.name),
+                Err(e) => {
+                    self.mark_identity_unconfirmed(&format!(
+                        "初始化后重读设备名失败：{}",
+                        e.message()
+                    ));
+                    return Ok(());
+                }
+            }
+        } else {
+            return Ok(());
+        };
+        if !same {
+            return Err(self.identity_changed_during_open());
+        }
+        self.identity_ok = true;
+        // 刚核对过，首个快照不必再读一遍。
+        self.identity_due = self.clock.now() + IDENTITY_EVERY;
+        Ok(())
+    }
+
+    /// 收尾没能确认身份：暂禁止写入，交给周期复核。读失败不等于换了设备，
+    /// 不能让一次超时把整个会话判死。
+    fn mark_identity_unconfirmed(&mut self, reason: &str) {
+        self.identity_ok = false;
+        crate::log::line("WARN", &format!("{reason}，写入暂停到下一次复核"));
+    }
+
+    /// 初始化期间换了设备：清掉旧设备的布局与待写状态，并给出可上报的原因。
+    fn identity_changed_during_open(&mut self) -> ReadFailure {
+        self.invalidate_device_state();
+        crate::log::line(
+            "WARN",
+            "接收器上的设备在初始化期间更换，已停止读写；请重新插拔接收器",
+        );
+        ReadFailure::Failed("接收器上的设备在初始化期间更换，已停止读写；请重新插拔接收器".into())
+    }
+
+    /// 确认换了另一台设备：旧布局、待落盘状态和实例编号全部作废，本会话
+    /// 停止读写，等重新插拔重建 worker。
+    fn on_identity_changed(&mut self, seen: &str) {
+        self.invalidate_device_state();
+        crate::log::line(
+            "WARN",
+            &format!(
+                "接收器上的设备已从「{}」变为{seen}，已停止读写；请重新插拔接收器",
+                self.name
+            ),
+        );
+    }
+
+    /// 作废旧设备的一切：布局、待落盘档位、DPI 补偿、能力位和实例编号。
+    ///
+    /// 身份变化和“初始化期间换配”共用这一段，避免两处漏清同一批字段。
+    fn invalidate_device_state(&mut self) {
+        self.identity_mismatch = true;
+        self.identity_ok = false;
+        self.layout = None;
+        self.profile_sector = None;
+        self.pending_default = None;
+        self.pending_restore = None;
+        self.save_failures = 0;
+        self.save_retry_at = None;
+        self.save_error = None;
+        self.limits.dpi = (GENERIC_DPI_MIN, GENERIC_DPI_MAX);
+        self.unit_id = None;
     }
 
     /// 后台周期读取前的身份复核：没有待补写时沿用缓存；有待补写时必须
@@ -777,8 +991,9 @@ impl Hidpp {
     }
 
     fn read_dpi(&mut self, feature: u8) -> Result<u16, ReadFailure> {
+        // DPI 在高字节，至少要 7 字节才能解析；更短的帧继续等，不当成结果。
         let r = self
-            .call(feature, 2, &[0])?
+            .call_within_need(feature, 2, &[0], 7, TIMEOUT_MS)?
             .ok_or_else(|| ReadFailure::NoResponse("读取 DPI 超时".into()))?;
         if r.len() < 7 {
             return Err(ReadFailure::Failed("DPI 应答过短".into()));
@@ -817,7 +1032,7 @@ impl Hidpp {
         sector: u16,
     ) -> Result<Vec<u8>, ReadFailure> {
         let mut out = Vec::with_capacity(layout.sector_len);
-        let deadline = Instant::now() + Duration::from_millis(SECTOR_BUDGET_MS);
+        let deadline = self.clock.now() + Duration::from_millis(SECTOR_BUDGET_MS);
         for off in sector_read_offsets(layout) {
             let tail = off == layout.tail_read_at;
             let timeout = if tail {
@@ -825,16 +1040,17 @@ impl Hidpp {
             } else {
                 "读取配置扇区超时"
             };
-            let left = deadline.saturating_duration_since(Instant::now());
+            let left = deadline.saturating_duration_since(self.clock.now());
             if left.is_zero() {
                 return Err(ReadFailure::NoResponse("读取配置扇区超时".into()));
             }
             let ms = (left.as_millis() as u32).clamp(1, TIMEOUT_MS);
             let r = self
-                .call_within(
+                .call_within_need(
                     fi,
                     5,
                     &[hi(sector), lo(sector), hi(off as u16), lo(off as u16)],
+                    REPORT_LEN,
                     ms,
                 )?
                 .ok_or_else(|| ReadFailure::NoResponse(timeout.to_string()))?;
@@ -869,7 +1085,7 @@ impl Hidpp {
             });
         }
         match self
-            .await_reply(&f, feature, TIMEOUT_MS)
+            .await_reply(&f, feature, REPLY_MIN, TIMEOUT_MS)
             .map_err(WriteError::Unconfirmed)?
         {
             Some(r) if r.get(2) == Some(&0xFF) => Err(WriteError::Rejected(error_message(&r))),
@@ -1233,7 +1449,7 @@ impl Hidpp {
         if self.pending_default.is_none() {
             return;
         }
-        if self.save_retry_at.is_some_and(|at| Instant::now() < at) {
+        if self.save_retry_at.is_some_and(|at| self.clock.now() < at) {
             return;
         }
         if let Err(e) = self.flush_default_stage(layout) {
@@ -1247,7 +1463,7 @@ impl Hidpp {
             // 5s、10s、20s、40s，之后每分钟一次；设备休眠时不要每轮都写 EEPROM。
             let shift = self.save_failures.saturating_sub(1).min(4);
             let delay = Duration::from_secs((5u64 << shift).min(60));
-            self.save_retry_at = Some(Instant::now() + delay);
+            self.save_retry_at = Some(self.clock.now() + delay);
             if self.save_error.as_deref() != Some(e.as_str()) {
                 crate::log::line("WARN", &format!("保存默认档位失败：{e}"));
             }
@@ -1475,6 +1691,7 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Read
 
     Ok(Snapshot {
         model: dev.name.clone(),
+        unit_id: dev.unit_id.clone(),
         caps,
         polling_hz: dev.polling_hz,
         lod: 0,
@@ -2256,6 +2473,10 @@ mod tests {
             dev_idx: 1,
             name: "G304".into(),
             f_name: None,
+            // 默认会话不启用实例编号：绝大多数用例覆盖的是按名字复核的
+            // 后退路径；要测编号的用例自己填这两个字段。
+            f_fw: None,
+            unit_id: None,
             f_battery: None,
             f_dpi: Some(3),
             f_onboard: Some(7),
@@ -2280,7 +2501,15 @@ mod tests {
             read_only: false,
             writable: true,
             sw_id: SW_ID,
+            clock: Arc::new(crate::driver::clock::SystemClock),
         }
+    }
+
+    /// 注入时钟的构造器：回放测试用同一根虚拟时间轴。
+    fn hidpp_with_clock(io: Box<dyn HidTransport>, clock: Arc<dyn Clock>) -> Hidpp {
+        let mut dev = hidpp_with(io);
+        dev.clock = clock;
+        dev
     }
 
     /// 按队列逐帧回放的传输：用来精确模拟“这一帧是短帧”这类时序异常，
@@ -2320,6 +2549,8 @@ mod tests {
     }
 
     const F_NAME: u8 = 0x0A;
+    /// 假设备上 `0x0003` 解析出来的 feature 索引。
+    const F_FW: u8 = 0x02;
 
     /// 组装一帧设备名应答；`payload` 从第 4 字节开始铺。
     fn name_frame(func: u8, payload: &[u8]) -> Vec<u8> {
@@ -2347,6 +2578,19 @@ mod tests {
         f[3] = feature;
         f[4] = (func << 4) | swid;
         f[5] = code;
+        f
+    }
+
+    /// `0x0003` function 0 的应答：`[实体数, Unit UUID(4), 协议支持(2)]`。
+    fn fw_frame(uuid: [u8; 4]) -> Vec<u8> {
+        let mut f = vec![0u8; REPORT_LEN];
+        f[0] = 0x11;
+        f[1] = 1;
+        f[2] = F_FW;
+        f[3] = 0;
+        f[4] = 2;
+        f[5..9].copy_from_slice(&uuid);
+        f[11] = 0x03;
         f
     }
 
@@ -2421,9 +2665,10 @@ mod tests {
         assert!(matches!(dev.find_device(), Err(ReadFailure::NoResponse(_))));
     }
 
-    /// 头帧缺失长度字节时先重试一次：偶发短帧能被救回来，不能让会话降级。
+    /// 头帧缺失长度字节时不能提前结束查询：短帧继续等待，同一请求后面
+    /// 的完整应答必须被用上，且不需要重发请求。
     #[test]
-    fn short_name_head_is_retried_once() {
+    fn short_name_head_keeps_waiting_for_the_full_frame() {
         let (io, sends) = ScriptIo::script(vec![
             Some(stub_frame()),
             Some(name_frame(0, &[4])),
@@ -2432,7 +2677,11 @@ mod tests {
         ]);
         let mut dev = hidpp_with(io);
         assert_eq!(dev.read_name(F_NAME).unwrap(), "G304");
-        assert_eq!(*sends.lock().unwrap(), 4, "短帧后应重发一次头帧");
+        assert_eq!(
+            *sends.lock().unwrap(),
+            3,
+            "短帧只是插进来的残片，不该触发重发"
+        );
     }
 
     /// 短帧也要进诊断轨迹并标注 `short`；最终接受的应答标 `accepted`。
@@ -2536,6 +2785,35 @@ mod tests {
         assert_eq!(r[2], F_NAME);
     }
 
+    /// 跨请求迟到：上一个请求的**普通**应答（同 feature、同 function、不同
+    /// swid）不能被下一个请求当成自己的结果。swid 正是为这件事轮转的，
+    /// 只有 G304 那种把 swid 清零的固件才要靠别的证据分辨。
+    #[test]
+    fn late_reply_from_the_previous_request_is_not_reused() {
+        crate::driver::trace::begin();
+        let mut stale = name_frame(0, &[37]);
+        stale[3] = 0x0A; // 上一轮请求的编号
+        let mut current = name_frame(0, &[4]);
+        current[3] = 0x0B; // 本次请求的编号
+        let (io, _) = ScriptIo::script(vec![Some(stale), Some(current)]);
+        let mut dev = hidpp_with(io);
+        dev.match_swid = true;
+
+        let r = dev
+            .call_within(F_NAME, 0, &[], 100)
+            .expect("查询不能失败")
+            .expect("必须等到本次请求的应答");
+        assert_eq!(r[4], 4, "接受的是本次请求的长度字节");
+
+        let (frames, _) = crate::driver::trace::take();
+        let outcomes: Vec<_> = frames
+            .iter()
+            .filter(|f| f.dir == "in")
+            .map(|f| f.outcome)
+            .collect();
+        assert_eq!(outcomes, [Some("late"), Some("accepted")]);
+    }
+
     /// 只有截断错误帧时应按无应答处理，而不是报“错误 0x00”。
     #[test]
     fn truncated_error_frame_alone_is_not_an_error_reply() {
@@ -2573,13 +2851,13 @@ mod tests {
         }
     }
 
-    /// 分片短帧也不能当成“名字到此结束”：截断名（这里是 "G30"）过不了
-    /// `supports_name`，后果和空名一样。
+    /// 分片短帧也不能当成“名字到此结束”：短帧跳过，紧跟的完整分片照常
+    /// 使用；整段只有短帧时报“应答过短”，不能返回截断的 "G30"。
     #[test]
-    fn short_name_chunk_is_retried_then_errors() {
+    fn short_name_chunk_waits_for_the_full_one() {
         let short_chunk = || vec![0x11, 1, F_NAME, 0x10];
 
-        // 重试一次成功：名字完整
+        // 短分片之后紧跟完整分片：名字完整。
         let (io, _) = ScriptIo::script(vec![
             Some(name_frame(0, &[4])),
             Some(short_chunk()),
@@ -2589,7 +2867,7 @@ mod tests {
         let mut dev = hidpp_with(io);
         assert_eq!(dev.read_name(F_NAME).unwrap(), "G304");
 
-        // 重试后仍短：报错，而不是返回 "G30"
+        // 只有短分片：报协议异常，而不是返回 "G30"
         let (io, _) = ScriptIo::script(vec![
             Some(name_frame(0, &[4])),
             Some(short_chunk()),
@@ -2597,7 +2875,29 @@ mod tests {
         ]);
         let mut dev = hidpp_with(io);
         let err = dev.read_name(F_NAME).unwrap_err();
-        assert!(err.message().contains("分片"), "{err:?}");
+        assert!(err.message().contains("过短"), "{err:?}");
+    }
+
+    /// 评审现场：DPI 查询先收到 4 字节短帧（头部完全匹配），随后才是完整
+    /// 应答。短帧不能提前结束查询，否则这次同步会白白报“过短/失败”。
+    #[test]
+    fn short_dpi_reply_does_not_short_circuit_the_query() {
+        let mut short = vec![0u8; 4];
+        short[0] = 0x11;
+        short[1] = 1;
+        short[2] = 3;
+        short[3] = 0x20;
+        let mut full = vec![0u8; REPORT_LEN];
+        full[0] = 0x11;
+        full[1] = 1;
+        full[2] = 3;
+        full[3] = 0x20;
+        full[5..7].copy_from_slice(&1600u16.to_be_bytes());
+
+        let (io, sends) = ScriptIo::script(vec![Some(short), Some(full)]);
+        let mut dev = hidpp_with(io);
+        assert_eq!(dev.read_dpi(3).unwrap(), 1600);
+        assert_eq!(*sends.lock().unwrap(), 1, "短帧不该触发重发");
     }
 
     /// 长度 0 是设备明确答复“没有名字”（等同于没有该功能），是有效结果，
@@ -3048,6 +3348,75 @@ mod tests {
         log.assert_hidpp_read_only();
     }
 
+    /// 回放用的单交换会话。`responses` 是 JSON 片段：裸帧字符串沿用交换级
+    /// 时延，对象形式可以单独指定到达时延。
+    fn one_exchange(delay_ms: u32, responses: &str) -> String {
+        let request = build_frame(1, 5, 0, 0x0B, &[]);
+        let request: Vec<String> = request.iter().map(|b| format!("{b:02X}")).collect();
+        format!(
+            r#"{{
+              "schema": 1,
+              "device": {{"brand":"Test","model":"Replay","vid":"046D","pid":"C53F","connection":"receiver"}},
+              "source": {{"kind":"synthetic","ref":"总预算与虚拟时钟用例"}},
+              "session": "budget",
+              "exchanges":[{{
+                "request":"{}",
+                "responses":[{responses}],
+                "delay_ms":{delay_ms},
+                "note":"预算用例"
+              }}]
+            }}"#,
+            request.join(" ")
+        )
+    }
+
+    const BATTERY_FRAME: &str = r#""11 01 05 0A 1E 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00""#;
+    /// 另一条请求的应答（feature 不同），只会被记成 stale。
+    const STALE_FRAME: &str = r#""11 01 07 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00""#;
+
+    /// 总预算必须按协议层自己的时钟算：陈旧帧 40ms 到了、真正的应答 140ms
+    /// 才到，100ms 的预算已经耗尽，这次查询只能按超时返回。
+    ///
+    /// 以前协议层用 `Instant::now()`（真实时间）算剩余预算，而回放推进的是
+    /// 虚拟时间：收下陈旧帧之后真实时间几乎没走，剩余预算原封不动，迟到的
+    /// 应答就被当成“预算内到达”，这条用例会假通过。
+    #[test]
+    fn replay_late_reply_runs_out_the_total_budget() {
+        let responses = format!(
+            r#"{{"frame":{STALE_FRAME},"delay_ms":40}},{{"frame":{BATTERY_FRAME},"delay_ms":120}}"#
+        );
+        let json = one_exchange(0, &responses);
+        let (transport, log) = crate::driver::replay::ReplayTransport::from_json(&json);
+        let clock = transport.clock();
+        let mut dev = hidpp_with_clock(Box::new(transport), clock);
+
+        assert_eq!(
+            dev.call_within(5, 0, &[], 100).unwrap(),
+            None,
+            "120ms 才到的应答超出 100ms 总预算，不能被接受"
+        );
+        assert_eq!(log.sent().len(), 1, "超时不该重发请求");
+    }
+
+    /// 同一条会话、预算放宽到 200ms：陈旧帧之后的那条应答必须被接受。
+    /// 用来证明上一条用例卡的是预算，不是“陈旧帧把它带坏了”。
+    #[test]
+    fn replay_same_session_passes_with_a_wide_enough_budget() {
+        let responses = format!(
+            r#"{{"frame":{STALE_FRAME},"delay_ms":40}},{{"frame":{BATTERY_FRAME},"delay_ms":120}}"#
+        );
+        let json = one_exchange(0, &responses);
+        let (transport, _log) = crate::driver::replay::ReplayTransport::from_json(&json);
+        let clock = transport.clock();
+        let mut dev = hidpp_with_clock(Box::new(transport), clock);
+
+        let r = dev
+            .call_within(5, 0, &[], 200)
+            .expect("回放不能失败")
+            .expect("预算内到达的应答必须被接受");
+        assert_eq!(r.get(4), Some(&0x1E), "电量 30%");
+    }
+
     /// 错误帧不能被吞成“没有电量”：驱动把它原样报成错误，错误码来自
     /// 帧里的 params[1]。
     #[test]
@@ -3076,8 +3445,10 @@ mod tests {
             .and_then(|p| p.driver)
             .expect("Lightspeed 注册项必须带驱动")
             .limits;
-        let mut dev = Hidpp::with_transport(Box::new(transport), Some(&G304), limits, true, false)
-            .expect("回放完整只读会话");
+        let clock = transport.clock();
+        let mut dev =
+            Hidpp::with_transport(Box::new(transport), clock, Some(&G304), limits, true, false)
+                .expect("回放完整只读会话");
         let _ = dev.read_only_snapshot().expect("回放只读快照");
         let (frames, dropped) = crate::driver::trace::take();
 
@@ -3111,8 +3482,10 @@ mod tests {
             .and_then(|p| p.driver)
             .expect("Lightspeed 注册项必须带驱动")
             .limits;
-        let mut dev = Hidpp::with_transport(Box::new(transport), Some(&G304), limits, true, false)
-            .expect("回放完整只读会话");
+        let clock = transport.clock();
+        let mut dev =
+            Hidpp::with_transport(Box::new(transport), clock, Some(&G304), limits, true, false)
+                .expect("回放完整只读会话");
 
         let snap = dev.read_only_snapshot().expect("回放只读快照");
         assert_eq!(snap.model, "G304 Lightspeed Wireless Gaming Mouse");
@@ -3348,6 +3721,155 @@ mod tests {
             writes_before,
             "不能用旧布局写换配后的设备"
         );
+    }
+
+    /// 同一接收器换配**同型号**鼠标：名字一模一样，只有 Unit UUID 变了。
+    /// 只看名字时这种情况完全隐形，旧布局和待落盘档位会写进新设备。
+    #[test]
+    fn same_model_swap_is_caught_by_the_unit_id() {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        dev.f_fw = Some(F_FW);
+        dev.unit_id = Some("3412A70C".into());
+        dev.pending_default = Some(2);
+        dev.pending_restore = Some(800);
+        let writes_before = state.lock().unwrap().sector_writes;
+
+        // 换上去的另一只同型号：名字不变，编号不同。
+        let (io, _) = ScriptIo::script(vec![Some(fw_frame([0xAA, 0xBB, 0xCC, 0xDD]))]);
+        dev.io = io;
+        dev.check_identity(true);
+
+        assert!(dev.identity_mismatch, "同型号换配必须被识别");
+        assert_eq!(dev.pending_default, None, "旧设备的待落盘档位必须清掉");
+        assert_eq!(dev.pending_restore, None);
+        assert_eq!(dev.unit_id, None, "旧编号不能留给新设备");
+        assert_eq!(
+            state.lock().unwrap().sector_writes,
+            writes_before,
+            "身份未确认前不能写扇区"
+        );
+    }
+
+    /// 初始化前后必须核对同一台设备：名称与布局先读、编号后读时，接收器可能
+    /// 在中间换配。旧布局配新编号的组合一旦成立，周期复核就再也发现不了。
+    #[test]
+    fn open_rejects_a_device_that_changed_during_initialization() {
+        let (io, _) = ScriptIo::script(vec![Some(fw_frame([0xAA, 0xBB, 0xCC, 0xDD]))]);
+        let mut dev = hidpp_with(io);
+        dev.f_fw = Some(F_FW);
+        dev.unit_id = Some("3412A70C".into());
+        dev.layout = Some(&G304);
+        dev.profile_sector = Some(1);
+
+        let err = dev.confirm_identity_after_open().unwrap_err();
+        assert!(err.message().contains("初始化期间"), "{err:?}");
+        assert!(dev.identity_mismatch);
+        assert!(dev.layout.is_none(), "旧型号的布局必须作废");
+        assert_eq!(dev.profile_sector, None);
+        assert_eq!(dev.unit_id, None);
+    }
+
+    /// 同一台设备：收尾核对通过，并把下一次周期复核顺延——刚校验过，
+    /// 首个快照不该再读一遍。
+    #[test]
+    fn open_confirm_reschedules_the_periodic_check() {
+        let (io, _) = ScriptIo::script(vec![Some(fw_frame([0x34, 0x12, 0xA7, 0x0C]))]);
+        let mut dev = hidpp_with(io);
+        dev.f_fw = Some(F_FW);
+        dev.unit_id = Some("3412A70C".into());
+        dev.identity_due = dev.clock.now();
+
+        dev.confirm_identity_after_open().unwrap();
+        assert!(dev.identity_ok && !dev.identity_mismatch);
+        assert!(
+            dev.identity_due >= dev.clock.now() + IDENTITY_EVERY / 2,
+            "核对过就要顺延"
+        );
+    }
+
+    /// 收尾读不到编号：确认不了同一台，但也不能判定换了设备——先禁止写入，
+    /// 等周期复核。
+    #[test]
+    fn open_without_a_readable_unit_id_only_blocks_writes() {
+        let (io, _) = ScriptIo::script(vec![Some(fw_frame([0; 4]))]);
+        let mut dev = hidpp_with(io);
+        dev.f_fw = Some(F_FW);
+        dev.unit_id = Some("3412A70C".into());
+
+        dev.confirm_identity_after_open().unwrap();
+        assert!(!dev.identity_mismatch, "读不到编号不等于换了设备");
+        assert!(!dev.identity_ok, "确认不了身份时禁止写入");
+    }
+
+    /// 收尾读取超时也不能判成“换了设备”：可能是休眠或干扰，先暂停写入，
+    /// 让周期复核去确认。
+    #[test]
+    fn open_confirm_timeout_is_not_a_device_change() {
+        let (io, _) = ScriptIo::script(vec![None]);
+        let mut dev = hidpp_with(io);
+        dev.f_fw = Some(F_FW);
+        dev.unit_id = Some("3412A70C".into());
+
+        dev.confirm_identity_after_open().unwrap();
+        assert!(!dev.identity_mismatch, "一次超时不能把会话判死");
+        assert!(!dev.identity_ok, "未确认身份时禁止写入");
+    }
+
+    /// 没有实例编号的型号退回设备名：初始化期间换成别的型号同样要拦下。
+    #[test]
+    fn open_rejects_a_name_change_when_the_device_has_no_unit_id() {
+        let (io, _) = ScriptIo::script(vec![
+            Some(name_frame(0, &[4])),
+            Some(name_frame(1, b"G50")),
+            Some(name_frame(1, b"2\0\0")),
+        ]);
+        let mut dev = hidpp_with(io);
+        dev.f_name = Some(F_NAME);
+        dev.unit_id = None;
+
+        let err = dev.confirm_identity_after_open().unwrap_err();
+        assert!(err.message().contains("初始化期间"), "{err:?}");
+        assert!(dev.identity_mismatch);
+    }
+
+    /// 编号没变就是同一台设备：待落盘状态保留，不能因为一次复核就把用户的
+    /// 选择丢掉。
+    #[test]
+    fn same_unit_id_keeps_pending_state() {
+        let (io, _) = ScriptIo::script(vec![Some(fw_frame([0x34, 0x12, 0xA7, 0x0C]))]);
+        let mut dev = hidpp_with(io);
+        dev.f_fw = Some(F_FW);
+        dev.unit_id = Some("3412A70C".into());
+        dev.pending_default = Some(3);
+        dev.check_identity(true);
+        assert!(!dev.identity_mismatch);
+        assert!(dev.identity_ok);
+        assert_eq!(dev.pending_default, Some(3));
+    }
+
+    /// 编号暂时读不到（休眠/超时）只让写入失效，不能断言换了设备：待落盘
+    /// 状态留着，复核成功后继续补写。
+    #[test]
+    fn unreadable_unit_id_only_blocks_writes() {
+        let (io, _) = ScriptIo::script(vec![None]);
+        let mut dev = hidpp_with(io);
+        dev.f_fw = Some(F_FW);
+        dev.unit_id = Some("3412A70C".into());
+        dev.pending_default = Some(3);
+        dev.check_identity(true);
+        assert!(!dev.identity_mismatch, "读不到不等于换了设备");
+        assert!(!dev.identity_ok, "未确认身份时必须禁止写入");
+        assert_eq!(dev.pending_default, Some(3));
+    }
+
+    /// 全零编号是固件没写入编号，不能当成“同一台设备”的凭证。
+    #[test]
+    fn zero_unit_id_is_not_an_identity() {
+        let (io, _) = ScriptIo::script(vec![Some(fw_frame([0; 4]))]);
+        let mut dev = hidpp_with(io);
+        dev.f_fw = Some(F_FW);
+        assert_eq!(dev.read_unit_id().unwrap(), None);
     }
 
     /// 切档已经改变传感器后，后续扇区写入即使被明确拒绝，整批也不能报告
