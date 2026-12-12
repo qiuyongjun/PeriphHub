@@ -221,3 +221,23 @@ PeriphHubDiagnose -- inspect --device 1`。
 
 Release 构建预计耗时较长，按项目规则跳过。未生成 beta.5 可执行程序或安装包；
 现有 beta.4 二进制未重包装为新版本。本轮交付本地 Git 基线与对应源码归档。
+
+## 2026-12-12：0.3.0-beta.5 Release 构建与启动检查
+
+取得构建授权后执行 `cargo build --release --locked --offline`，一次成功，
+耗时 2 分 52 秒。两份程序的 FileVersion / ProductVersion 均为 `0.3.0-beta.5`。
+
+- `PeriphHubDiagnose --help`：正常输出，退出码 0。
+- `PeriphHubDiagnose list --json --output ...`：只读元数据报告生成成功，
+  报告版本为 `0.3.0-beta.5`；本项不发送厂商设置命令。
+- 主程序以 `PERIPHHUB_DEMO=1` 启动：浮窗正常显示四台演示设备，能展开主界面、
+  切回浮窗并正常退出。演示配置保存到独立测试目录，原自启动值已恢复。
+- 这次窗口检查属于演示模式启动验证，不计入真机读写或持久化验证。
+
+打包携带完整 `docs` 目录，包含 README 界面图片、支持矩阵说明和下一批 GPW 计划。
+
+产物：`PeriphHub-v0.3.0-beta.5-win-x64.zip` 与
+`PeriphHub-v0.3.0-beta.5-win-x64-setup.exe`。便携包文件齐全，包内两份程序
+SHA256 与已检查的 Release 程序一致；两份产物的 SHA256SUMS 均核对通过。
+安装器的数字资源版本为 `0.3.0.0`，产品版本为 `0.3.0-beta.5`。
+未执行实际安装或真机读写；本地构建与打包完成，未推送或创建 GitHub Release。

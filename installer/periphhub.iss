@@ -59,10 +59,7 @@ Source: "..\README.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\LICENSE"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CONTRIBUTING.md"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\CHANGELOG.md"; DestDir: "{app}"; Flags: ignoreversion
-Source: "..\docs\RUN.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "..\docs\devices.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "..\docs\version-baseline.md"; DestDir: "{app}\docs"; Flags: ignoreversion
-Source: "..\docs\verification.md"; DestDir: "{app}\docs"; Flags: ignoreversion
+Source: "..\docs\*"; DestDir: "{app}\docs"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"
