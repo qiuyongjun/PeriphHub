@@ -1,6 +1,9 @@
-# 下一批：Logitech G Pro Wireless
+# Logitech G Pro Wireless 上游适配
 
-状态：上游调研完成，实现尚未开始。前置交付：beta.5 可运行预览包。
+状态：beta.6 代码侧适配完成；本项目未执行 GPW 真机验证。beta.5 冻结基线与可运行包保留。
+
+代码侧检查已通过：全量测试 310 项通过、1 项真机枚举忽略，GPW 专项 13 项通过；
+格式检查与全目标 Clippy 通过。
 
 ## 本批目标
 
@@ -19,7 +22,7 @@
 - [HID++ DPI 与回报率实现](https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/src/hidpp20.c)。
 - [通用驱动](https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/src/driver-hidpp20.c)。
 
-移植时保留 MIT 来源与署名。上游型号定义没有逐固件的真机报文，不能据此
+MIT 来源与署名见 [third-party-notices.md](third-party-notices.md)。上游型号定义没有逐固件的真机报文，不能据此
 宣称本项目已完成真机验证。
 
 ## 实现范围

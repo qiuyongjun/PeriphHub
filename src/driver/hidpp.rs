@@ -21,6 +21,8 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+pub mod runtime;
+
 use super::clock::{Clock, SystemClock};
 use super::transport::{HidTransport, OverlappedHid, SendError};
 use super::{
@@ -1705,6 +1707,9 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Read
         dpi: stages,
         dpi_min: dev.limits.dpi.0,
         dpi_max: dev.limits.dpi.1,
+        dpi_step: 0,
+        dpi_values: Vec::new(),
+        polling_rates: Vec::new(),
         debounce_press: 0,
         debounce_release: 0,
         sleep_min: 0,

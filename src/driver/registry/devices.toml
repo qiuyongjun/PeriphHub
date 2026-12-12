@@ -14,11 +14,13 @@
 #   * 写了 protocol 就必须写 limits 与 caps；没写 protocol 就是只读设备，必须写 reason；
 #   * limits 里的项可以省略，但 caps 声明了可写的那一项必须给范围：
 #     只支持 DPI 的鼠标不必编造回报率/防抖/休眠/LOD 的范围；
-#   * caps 只认 "r" / "rw"，缺省表示没有这项能力；声明 "rw" 必须 evidence 也允许写；
+#   * caps 只认 "r" / "rw"，缺省表示没有这项能力；声明 "rw" 必须有对应写入授权；
 #   * 键盘必须只读（没有 protocol）—— 配置域目前只覆盖鼠标；
 #   * persist_verified 必须引用已验证的布局（hidpp 不能用 none）：
 #     没有布局只能改运行态，无法兑现“持久化已验证”；
-#   * 是否允许写入由 evidence 决定，不单独配置。五档是一条只向上的证据链：
+#   * 缺省写入由 evidence 决定；上游运行态适配单独声明 write_policy，
+#     只允许具体有线鼠标的 DPI / 回报率，不开放板载档位与传感器配置。
+#     五档保留原证据含义：
 #       identified       只读：实机元数据匹配
 #       imported         只读：协议来自上游资料，本机没验证过
 #       read_verified    只读：本机真机核对了读取值
@@ -29,7 +31,7 @@
 # docs/protocol-onboarding.md；实测记录见 docs/protocol.md、
 # docs/logitech-g304.md。
 
-schema = 3
+schema = 4
 
 # ---------------------------------------------------------------------------
 # 雷柏 VT1 Pro 的 EEPROM 布局
@@ -236,6 +238,37 @@ wired = true
 evidence = "identified"
 reason = "设备以通用控制器模式接入，未上报具体型号，也没有发现可写的配置通道；仅显示连接状态。"
 source = "examples/probe.rs 枚举与只读探测（F87 / RK98 插线后）"
+
+# ---------------------------------------------------------------------------
+# Logitech G Pro Wireless：按上游实现接入有线运行态功能，本项目未实测
+# ---------------------------------------------------------------------------
+
+[[hidpp_runtime_layout]]
+name = "gpw-runtime"
+name_contains = "pro wireless"
+
+[[device]]
+vid = 0x046D
+pid = 0xC088
+brand = "Logitech"
+model = "G Pro Wireless"
+kind = "mouse"
+wired = true
+protocol = "hidpp"
+layout = "gpw-runtime"
+evidence = "imported"
+write_policy = "upstream_runtime"
+source = "libratbag（MIT），提交 f77322f9c8fa3d6ef27685628a5bed8080954ac9：https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/src/hidpp20.c；型号定义 data/devices/logitech-g-pro-wireless.device；本项目未实测"
+
+[device.limits]
+# 仅用于初始化；可写范围、步进及回报率列表必须由设备特性读取确认。
+dpi = [100, 25600]
+polling_hz = [125, 250, 500, 1000]
+
+[device.caps]
+dpi = "rw"
+polling = "rw"
+battery = "r"
 
 # ---------------------------------------------------------------------------
 # 厂商级回退：未登记型号按通用协议只读接入

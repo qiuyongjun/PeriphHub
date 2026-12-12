@@ -1,0 +1,226 @@
+{
+  "schema": 1,
+  "source": {
+    "kind": "synthetic",
+    "ref": "libratbag f77322f9c8fa3d6ef27685628a5bed8080954ac9 src/hidpp20.c; all identities, feature indexes and response values are constructed, not captured hardware"
+  },
+  "exchanges": [
+    {
+      "responses": [
+        "11 01 00 0B 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 00 0B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "root ping; synthetic device index 1",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 00 0C 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 00 0C 00 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getFeature DEVICE_NAME",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 00 0D 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 00 0D 10 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getFeature BATTERY_LEVEL_STATUS",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 00 0E 04 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 00 0E 22 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getFeature ADJUSTABLE_DPI",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 00 0F 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 00 0F 81 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getFeature ONBOARD_PROFILES; discovered but never used",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 00 01 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 00 01 00 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getFeature DEVICE_FW_VERSION",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 02 02 01 34 12 A7 0C 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 02 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "synthetic Unit UUID before model discovery",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 03 19 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getCount",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 14 50 52 4F 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 14 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getString offset 0",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 15 20 57 69 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 15 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getString offset 3",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 16 72 65 6C 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 16 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getString offset 6",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 17 65 73 73 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 17 09 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getString offset 9",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 18 20 47 61 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 18 0C 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getString offset 12",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 19 6D 69 6E 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 19 0F 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getString offset 15",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 1A 67 20 4D 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 1A 12 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getString offset 18",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 1B 6F 75 73 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 1B 15 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getString offset 21",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 01 1C 65 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 01 1C 18 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "DEVICE_NAME getString offset 24",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 02 0D 01 34 12 A7 0C 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 02 0D 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "synthetic Unit UUID after model discovery",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 04 0E 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 04 0E 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "ADJUSTABLE_DPI getSensorCount",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 04 1F 00 00 64 E0 32 64 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 04 1F 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getSensorDpiList; synthetic 100..25600 by 50",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 00 01 05 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 00 01 80 60 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getFeature ADJUSTABLE_REPORT_RATE",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 05 02 8B 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 05 02 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getReportRateList; synthetic 125/250/500/1000 Hz",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 02 03 01 34 12 A7 0C 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 02 03 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "synthetic Unit UUID after runtime discovery",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 04 24 00 03 20 03 20 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 04 24 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getSensorDpi; synthetic current 800 DPI",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 05 15 01 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 05 15 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "getReportRate; synthetic 1 ms",
+      "delay_ms": 1
+    },
+    {
+      "responses": [
+        "11 01 03 06 2A 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00"
+      ],
+      "request": "11 01 03 06 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00 00",
+      "note": "battery read; synthetic 42 percent",
+      "delay_ms": 1
+    }
+  ],
+  "device": {
+    "model": "G Pro Wireless",
+    "connection": "wired",
+    "vid": "046D",
+    "firmware": null,
+    "pid": "C088",
+    "brand": "Logitech"
+  },
+  "session": "GPW wired read-only runtime session"
+}

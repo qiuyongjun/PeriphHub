@@ -1,10 +1,13 @@
 # 接一个新协议族的落地流程
 
-制定日期：2026-12-12。适用：`0.3.0-beta.5` 工作树、Windows 10/11 x64、Rust stable。
+制定日期：2026-12-12。适用：`0.3.0-beta.6` 工作树、Windows 10/11 x64、Rust stable。
 
 本文把「新增一个协议族」拆成可单独评审的七步，与 [设备适配执行方案](open-source-adaptation-plan.md)
 的 P8 对应。型号准入的证据门槛见同文档第 6 节，用户可读的支持状态见
 [设备支持矩阵](devices.md)。
+
+GPW 的本批上游运行态适配复用现有 HID++ 协议族，使用 schema 4 的运行态布局
+与独立写入策略；不新增协议族或板载布局，范围见 [gpw-adaptation.md](gpw-adaptation.md)。
 
 ## 1. 先决条件：A 组地基
 

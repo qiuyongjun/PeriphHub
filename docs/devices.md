@@ -3,28 +3,31 @@
 本文件是用户可读的支持矩阵，与注册表数据（`src/driver/registry/devices.toml`）
 一一对应：加型号改那个文件，本文件只记录人读的状态与证据。
 状态按**证据来源**分级记录：真机验证、上游协议资料、仅识别。型号名、VID/PID
-或同系列名称不能单独作为开放**写入**的依据；只读能力可以来自上游协议资料，
-但必须标明未验证。
+或同系列名称不能单独作为开放写入的依据。上游运行态适配必须引用明确实现，
+精确匹配设备并按实际特性开放能力，同时标明“本项目未实测”。
 
 注册表 schema 3 起，型号差异全部在数据文件里：能力位写在 `[device.caps]`
 （只认 `"r"` / `"rw"`），寄存器/扇区结构写在命名布局表 `[[rapoo_layout]]` /
-`[[hidpp_layout]]` 里（纯数值，同一个型号的接收器与插线共用一份）。
+`[[hidpp_layout]]` 里（纯数值，同一个型号的接收器与插线共用一份）。schema 4
+增加 `[[hidpp_runtime_layout]]` 与独立的 `write_policy = "upstream_runtime"`，
+用于只修改运行态的上游适配；通用回退仍不允许写入。
 新增同协议型号不需要写 Rust；接新协议族的步骤见
 [protocol-onboarding.md](protocol-onboarding.md)。
 
 执行批次、首批型号与验收标准见 [设备适配执行方案](open-source-adaptation-plan.md)。
 
-> 当前冻结预览基线为 `0.3.0-beta.5`：保留现有功能和设备范围，修复控制端点短帧、
-> 失败写入残留与重扫接管；本轮修复未执行真机验证。GPW/GPX 仍是候选型号。
-> 后续开源适配单独推进，基线范围与验证状态见 [version-baseline.md](version-baseline.md)。
+> 当前预览为 `0.3.0-beta.6`：新增 GPW 有线运行态适配，本项目未实测；
+> beta.5 冻结基线保留。GPW 的无线模式、板载档位和持久化仍在后续范围，
+> 详情见 [gpw-adaptation.md](gpw-adaptation.md)。
 
 ## 状态定义
 
 状态按 **型号 × 固件/已验证固件范围 × 连接方式 × 功能** 分别记录。一个连接
 方式通过，不自动推广到另一个；一个字段通过，不开放整组参数。
 
-注册表里的 `evidence` 取值与下表一一对应；「待调研」不进注册表——没有实机
-证据的型号只出现在候选表里，不会因为加了条目就宣称支持。
+注册表里的 `evidence` 取值与下表一一对应。`imported` 表示证据来自上游，
+不表示本项目已实测；缺省只读。明确设置 `upstream_runtime` 策略的具体有线鼠标
+可开放有依据的运行态功能，不能借此开放板载档位或持久化写入。
 
 `write_verified` 与 `persist_verified` 的区别只在**有没有断电证据**：两者都
 允许写入，配置页会在前者的页首多一句"保存未验证"提示（重启后可能回到旧值），
@@ -34,7 +37,7 @@
 | --- | --- | --- | --- |
 | 待调研 | （不进注册表） | 上游条目或用户设备申请 | 型号候选，不声明功能支持 |
 | 已识别 | `identified` | 实机元数据与准确匹配 | 身份、连接方式；参数只读/未知 |
-| 上游导入 | `imported` | 上游开源项目的型号定义或协议资料，本机无真机 | 只读：电量、当前 DPI 等由特性发现决定的通用字段 |
+| 上游导入 | `imported` | 上游开源项目的明确实现，本项目未实测 | 缺省只读；独立运行态策略可开放明确实现的功能，始终标明未实测 |
 | 读取已验证 | `read_verified` | 实机报告、原始应答、值对照 | 只读：已验证的读取字段，写入仍关闭 |
 | 写入已验证 | `write_verified` | 单项写入、回读与原值恢复记录 | 仅开放通过验证的字段；不宣称持久化 |
 | 持久化已验证 | `persist_verified` | 按协议完成保存，断电/重连后值仍正确 | 标明已验证的板载保存功能 |
@@ -66,6 +69,15 @@
   只显示身份；罗技设备若能应答 HID++，还会只读显示电量与当前 DPI（见下一节）。
   耳机、手柄等其它 HID 类型不会出现在列表里。
 
+## 上游运行态适配（本项目未实测）
+
+| 设备 | 连接方式 | VID:PID | 开放范围 | 来源 |
+| --- | --- | --- | --- | --- |
+| Logitech G Pro Wireless | 有线 | `046D:C088` | 当前 DPI 读取与调整；`0x8060` 存在时按支持列表读取和调整回报率；电量按实际特性提供 | [固定上游来源与验收范围](gpw-adaptation.md) |
+
+DPI 范围、步进或离散值由设备声明。该路径不编辑板载档位，不承诺断电保存，
+也不套用 G304 扇区布局。上游无线逻辑身份 `046D:4079` 未作为接收器 USB PID 登记。
+
 ## 通用 HID++ 回退（只读）
 
 未登记的罗技设备不再一律显示“未适配”。只要它同时满足三条，就用 HID++
@@ -78,7 +90,7 @@
 能读到什么由设备自己声明的特性号决定：`0x1000` 电量、`0x2201` 当前 DPI。
 **写入全部关闭**——能力位在驱动层降级为只读，配置页只显示当前值，卡片和
 配置页都标“未验证”。这条通道不做型号匹配，因此不会覆盖本文件里任何一条
-已验证记录，也不会让 GPW/GPX 提前进入支持列表。
+已验证记录；GPW 的明确有线注册项由上节独立处理。
 
 读到错误数值属于只读缺陷：可以在 issue 里附诊断报告修正，不会影响设备设置。
 
@@ -93,7 +105,7 @@
 
 | 型号 | 目标 | 参考 | 需要什么 |
 | --- | --- | --- | --- |
-| Logitech G Pro Wireless | 首个新罗技型号：先验证身份/电量/DPI 读取，再逐项验证写入与持久化 | [libratbag 型号定义](https://github.com/libratbag/libratbag/blob/master/data/devices/logitech-g-pro-wireless.device)、[HID++ 驱动](https://github.com/libratbag/libratbag/blob/master/src/driver-hidpp20.c) | 一名拥有该型号的测试者（GPX 一代可替换目标） |
+| Logitech G Pro Wireless 无线模式 / GPX 一代 | 后续扩展无线身份匹配与板载能力；GPW 有线运行态适配见上节 | [libratbag 型号定义](https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/data/devices/logitech-g-pro-wireless.device) | 后续用户的准确身份、固件和连接方式反馈 |
 | SteelSeries Aerox 3 Wireless | 第二个协议族 | [rivalcfg](https://github.com/flozz/rivalcfg)、[Aerox 3 Wireless 文档](https://flozz.github.io/rivalcfg/devices/aerox3_wireless.html) | 同上 |
 | VXE R1 SE+ | Aerox 3 的替换候选（社区先提供真机与报文时） | [R1 SE+ 协议与工具](https://github.com/mAbhishek0/vxe-r1se-plus-driver-decomp) | 同上；一次只推进一个新协议族 |
 

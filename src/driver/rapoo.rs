@@ -572,6 +572,7 @@ impl Rapoo {
                     self.caps.read_only()
                 },
                 polling_hz: hz_from_interval_ms(p[0]),
+                polling_rates: Vec::new(),
                 lod: lm[0],
                 motion: lm[1] != 0,
                 stage_count,
@@ -580,6 +581,8 @@ impl Rapoo {
                 dpi,
                 dpi_min: self.limits.dpi.0,
                 dpi_max: self.limits.dpi.1,
+                dpi_step: 0,
+                dpi_values: Vec::new(),
                 debounce_press: d[self.layout.debounce_press_at],
                 debounce_release: d[self.layout.debounce_release_at],
                 sleep_min: d[self.layout.sleep_at],

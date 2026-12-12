@@ -6,8 +6,8 @@
 [![License](https://img.shields.io/github/license/qiuyongjun/PeriphHub)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 
-> **v0.3.0-beta.5 冻结预览基线**：修复控制端点短应答、失败写入残留和重扫线程接管，诊断报告隐藏设备实例编号。
-> 保留现有功能与设备范围。本轮可靠性修复**未执行真机验证**，已有记录见 [docs/verification.md](docs/verification.md)；冻结范围与收尾状态见 [版本基线](docs/version-baseline.md)。
+> **v0.3.0-beta.6 预览**：新增 Logitech G Pro Wireless 有线模式的上游适配，读取设备声明的 DPI 范围，调整运行态 DPI；回报率按实际特性开放。
+> GPW **本项目未实测**，不承诺断电保存；来源与范围见 [GPW 适配说明](docs/gpw-adaptation.md)。原有 beta.5 冻结基线保留，见 [版本基线](docs/version-baseline.md)。
 > 变更明细见 [CHANGELOG.md](CHANGELOG.md)。
 
 <p align="center">
@@ -54,6 +54,7 @@
 | --- | --- | --- |
 | 雷柏 VT1 Pro（接收器 / 有线） | `24AE:1214` / `24AE:4414` | 完整读写：DPI 档位、回报率、静默高度、移动同步、防抖、休眠、直线 / 波纹修正、电量 |
 | 罗技 G304（Lightspeed 接收器） | `046D:C53F` | 5 档 DPI、回报率、电量、设备名 |
+| 罗技 G Pro Wireless（有线） | `046D:C088` | 上游适配，本项目未实测：运行态 DPI；回报率与电量按设备声明开放，不承诺断电保存 |
 | 狼蛛 F87（含 2.4G 接收器） | `3554:FA09` | 只读：显示设备与连接方式 |
 | RK98（含 2.4G 接收器） | `25A7:FA70` | 只读：显示设备 |
 | 通用有线键盘（F87 / RK98 插线后） | `258A:010C` | 只读：显示设备 |
@@ -118,14 +119,14 @@ cargo build --release        # 产物：PeriphHub.exe 与 PeriphHubDiagnose.exe
 版本号只在 `Cargo.toml` 维护。改完版本号提交，然后打 tag：
 
 ```powershell
-git tag v0.3.0-beta.5
-git push origin v0.3.0-beta.5
+git tag v0.3.0-beta.6
+git push origin v0.3.0-beta.6
 ```
 
 推送 `v*` tag 后，GitHub Actions 会跑测试、构建、生成带校验和的 zip 并创建 Release。
 本地手动打包：`pwsh scripts/package.ps1`（产物在 `dist\`，加 `-SkipBuild` 可复用已有构建）。
 
-> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.5` ↔ `version = "0.3.0-beta.5"`），否则工作流会失败。
+> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.6` ↔ `version = "0.3.0-beta.6"`），否则工作流会失败。
 
 ## 许可证
 

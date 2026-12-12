@@ -24,7 +24,8 @@ use super::{
 /// 2：`caps` 从布局常量搬到 `[device.caps]`；HID++ 布局改为数据。
 /// 3：布局改成命名表（`[[rapoo_layout]]` / `[[hidpp_layout]]`），接收器与
 ///    插线两条注册项引用同一份，雷柏布局也不再是 Rust 常量。
-const SCHEMA: u32 = 3;
+/// 4：运行态 HID++ 布局与上游写入策略独立声明，不提升真机证据等级。
+const SCHEMA: u32 = 4;
 
 /// 编译期嵌入的注册表；改这里也要同步 `docs/devices.md`。
 const DEVICES_TOML: &str = include_str!("devices.toml");
@@ -32,8 +33,8 @@ const DEVICES_TOML: &str = include_str!("devices.toml");
 /// 一条型号/模式达到的验证等级（执行方案 §6）。
 ///
 /// 允许写入哪些字段由布局和能力位决定；这里记录该条目整体达到的最高等级，
-/// 逐功能的证据见 `docs/devices.md`。计划里的「待调研」不进入注册表：没有
-/// 实机证据的型号只出现在支持矩阵的候选表里，不会因为加了条目就宣称支持。
+/// 逐功能的证据见 `docs/devices.md`。上游适配仍标为 Imported，运行态写入
+/// 通过独立策略授权；加入注册表不能提升本项目的真机验证等级。
 ///
 /// 五个等级构成一条只能向上走的证据链：识别 → 上游导入 → 读取已验证 →
 /// 写入已验证 → 持久化已验证。每上一级都要新的证据，不能靠型号名或同系列
@@ -44,9 +45,8 @@ pub enum Verification {
     Identified,
     /// 协议来自其他开源项目或厂商资料，本机没有真机验证。
     ///
-    /// 这类条目允许读取：电量、当前 DPI 等在协议层是通用的，读错了只是
-    /// 数字不对。写入一律关闭——未验证的布局写到用户设备上，可能静默改掉
-    /// 他原来的档位或传感器参数，代价远大于收益。
+    /// 默认只读；精确型号的运行态功能可单独声明上游写入策略，但不因此
+    /// 获得本项目真机验证或板载保存证据。
     Imported,
     /// 读取已验证：真机上核对了字段值（或跨工具对照），写入仍关闭。
     ///
@@ -215,6 +215,8 @@ struct File {
     rapoo_layouts: Vec<RapooLayoutEntry>,
     #[serde(default, rename = "hidpp_layout")]
     hidpp_layouts: Vec<HidppLayoutEntry>,
+    #[serde(default, rename = "hidpp_runtime_layout")]
+    hidpp_runtime_layouts: Vec<HidppRuntimeLayoutEntry>,
     #[serde(default)]
     device: Vec<DeviceEntry>,
     #[serde(default)]
@@ -237,9 +239,18 @@ struct DeviceEntry {
     /// 该型号真正暴露的能力块。写了 protocol 就必须写。
     caps: Option<CapsEntry>,
     evidence: String,
+    /// 写入授权独立于证据来源；缺省沿用已有真机验证策略。
+    write_policy: Option<WritePolicy>,
     source: String,
     reason: Option<String>,
     limits: Option<LimitsEntry>,
+}
+
+/// 上游适配只开放运行态命令，不借此开放未经验证的板载布局。
+#[derive(Clone, Copy, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+enum WritePolicy {
+    UpstreamRuntime,
 }
 
 #[derive(Deserialize)]
@@ -299,6 +310,14 @@ struct HidppLayoutEntry {
     stages: usize,
     #[serde(default)]
     zeroed_reply_swid: bool,
+}
+
+/// 运行态布局只记录型号身份，不包含板载扇区地址。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HidppRuntimeLayoutEntry {
+    name: String,
+    name_contains: String,
 }
 
 /// 能力位的数据写法：只认 `"r"` / `"rw"`，缺省表示没有这项能力。
@@ -377,6 +396,22 @@ fn parse(text: &str) -> Result<Registry, String> {
             return Err(format!("布局名 {name:?} 重复"));
         }
     }
+    for (i, entry) in file.hidpp_runtime_layouts.iter().enumerate() {
+        let name = entry.name.trim();
+        if name.is_empty() || entry.name_contains.trim().is_empty() {
+            return Err(format!(
+                "第 {} 条 hidpp_runtime_layout：name / name_contains 不能为空",
+                i + 1
+            ));
+        }
+        let built = Box::leak(Box::new(hidpp::runtime::RuntimeLayout {
+            name: leak(name),
+            name_contains: leak(&entry.name_contains.trim().to_ascii_lowercase()),
+        }));
+        if layouts.insert(name, Layout::HidppRuntime(built)).is_some() {
+            return Err(format!("布局名 {name:?} 重复"));
+        }
+    }
 
     let mut devices = Vec::with_capacity(file.device.len());
     let mut seen: BTreeSet<(u16, u16)> = BTreeSet::new();
@@ -436,7 +471,9 @@ fn build_device(
                 .as_ref()
                 .ok_or("写了 protocol 就必须写 [device.caps]")?
                 .build()?;
-            check_caps_usable(caps, evidence)?;
+            let upstream_runtime = permits_upstream_runtime(entry, evidence, kind, protocol, caps)?;
+            let writable = evidence.allows_writes() || upstream_runtime;
+            check_caps_usable(caps, evidence, writable)?;
             let limits = entry
                 .limits
                 .as_ref()
@@ -446,12 +483,12 @@ fn build_device(
                 protocol,
                 limits,
                 caps,
-                writable: evidence.allows_writes(),
+                writable,
             })
         }
         None => {
-            if entry.layout.is_some() || entry.caps.is_some() {
-                return Err("没有 protocol 却写了 layout / caps".into());
+            if entry.layout.is_some() || entry.caps.is_some() || entry.write_policy.is_some() {
+                return Err("没有 protocol 却写了 layout / caps / write_policy".into());
             }
             None
         }
@@ -495,6 +532,45 @@ fn build_device(
     })
 }
 
+/// 限定上游授权的身份与命令范围，避免它成为板载写入或通用回退的旁路。
+fn permits_upstream_runtime(
+    entry: &DeviceEntry,
+    evidence: Verification,
+    kind: DeviceType,
+    protocol: Protocol,
+    caps: Caps,
+) -> Result<bool, String> {
+    if entry.write_policy != Some(WritePolicy::UpstreamRuntime) {
+        return Ok(false);
+    }
+    if evidence != Verification::Imported {
+        return Err("upstream_runtime 必须保留 evidence = imported，不代表本项目真机验证".into());
+    }
+    if !matches!(protocol.layout(), Layout::HidppRuntime(_)) {
+        return Err(
+            "upstream_runtime 必须引用 hidpp_runtime_layout，不能使用板载或通用布局".into(),
+        );
+    }
+    if kind != DeviceType::Mouse || !entry.wired || entry.vid == 0 || entry.pid == 0 {
+        return Err("upstream_runtime 只允许明确 VID:PID 的有线鼠标".into());
+    }
+    if !entry.source.contains("https://") {
+        return Err("upstream_runtime 的 source 必须包含可追溯的 HTTPS 上游链接".into());
+    }
+    let permitted = Caps {
+        dpi: caps.dpi,
+        polling: caps.polling,
+        battery: caps.battery,
+        ..Caps::default()
+    };
+    if caps != permitted || caps.battery.write {
+        return Err(
+            "upstream_runtime 只允许 DPI / 回报率调整和电量读取，不允许档位或传感器设置".into(),
+        );
+    }
+    Ok(true)
+}
+
 fn build_fallback(
     entry: &FallbackEntry,
     layouts: &BTreeMap<&str, Layout>,
@@ -522,10 +598,14 @@ fn build_fallback(
     if !caps.has_any_read() {
         return Err("回退条目的 caps 至少要有一项可读，否则这条回退没有意义".into());
     }
+    let protocol = resolve_layout(&entry.protocol, entry.layout.as_deref(), layouts)?;
+    if matches!(protocol.layout(), Layout::HidppRuntime(_)) {
+        return Err("回退条目不能引用运行态型号布局；未登记设备必须保持通用只读".into());
+    }
     Ok(VendorFallback {
         vid: entry.vid,
         spec: DriverSpec {
-            protocol: resolve_layout(&entry.protocol, entry.layout.as_deref(), layouts)?,
+            protocol,
             limits: entry.limits.build(caps)?,
             caps,
             // 未验证型号一律只读：这条是硬边界，不从数据文件读。
@@ -575,7 +655,7 @@ fn resolve_layout(
         })?,
         Some(name) => {
             let found = *layouts.get(name).ok_or_else(|| {
-                format!("布局 {name:?} 不存在；先写一条 [[rapoo_layout]] 或 [[hidpp_layout]]")
+                format!("布局 {name:?} 不存在；先写一条 [[rapoo_layout]]、[[hidpp_layout]] 或 [[hidpp_runtime_layout]]")
             })?;
             if found.family() != family.name {
                 return Err(format!(
@@ -750,24 +830,24 @@ fn has_write(caps: Caps) -> bool {
     .any(|a| a.write)
 }
 
-/// 能力位必须与验证等级一致：数据文件不能只靠 `caps` 单方面开放写入，
+/// 能力位必须与有效写入授权一致：数据文件不能只靠 `caps` 单方面开放写入，
 /// 也不能声称"读取已验证"却一项都读不出来。
-fn check_caps_usable(caps: Caps, evidence: Verification) -> Result<(), String> {
+fn check_caps_usable(caps: Caps, evidence: Verification, writable: bool) -> Result<(), String> {
     if !caps.has_any_read() {
         return Err(
             "caps 里没有任何可读项（\"r\" 或 \"rw\"）；带驱动的条目至少要能读出一样东西".into(),
         );
     }
-    if has_write(caps) && !evidence.allows_writes() {
+    if has_write(caps) && !writable {
         return Err(format!(
             "caps 声明了写入（\"rw\"），但 evidence = {} 不允许写入；\
              未验证型号请把可写项改成 \"r\"",
             evidence.label()
         ));
     }
-    if !has_write(caps) && evidence.allows_writes() {
+    if !has_write(caps) && writable {
         return Err(format!(
-            "evidence = {} 表示可写，但 caps 里没有任何 \"rw\"；\
+            "evidence = {} 或写入策略允许修改，但 caps 里没有任何 \"rw\"；\
              至少一项能力要声明写入",
             evidence.label()
         ));
@@ -1064,11 +1144,19 @@ mod tests {
         assert!(fallback(0x3554).is_none(), "没有协议资料的厂商不该进回退表");
     }
 
-    /// 写入能力必须与验证等级一致：数据文件不能单独声明可写。
+    /// 既有写入仍由真机证据开放；上游运行态授权必须保持独立布局与证据标记。
     #[test]
     fn write_policy_follows_verification() {
         for p in profiles() {
             let Some(spec) = p.driver else { continue };
+            if let Layout::HidppRuntime(_) = spec.protocol.layout() {
+                assert_eq!(p.evidence, Verification::Imported);
+                assert!(p.wired && p.kind == DeviceType::Mouse);
+                assert!(spec.writable);
+                assert!(!spec.caps.dpi_stages.read);
+                assert!(!spec.caps.has_sensor_settings());
+                continue;
+            }
             if spec.writable {
                 assert!(
                     matches!(
@@ -1299,8 +1387,147 @@ battery = "r"
         }
     }
 
+    /// 为测试片段补当前 schema，旧 schema 的拒绝另有专门用例。
     fn parse_one(body: &str) -> Result<Registry, String> {
-        parse(&format!("schema = 3\n{body}"))
+        parse(&format!("schema = {SCHEMA}\n{body}"))
+    }
+
+    /// 上游运行态授权的最小片段，能力和身份供边界测试分别修改。
+    fn runtime_mouse_entry() -> String {
+        r#"
+[[hidpp_runtime_layout]]
+name = "runtime"
+name_contains = "Pro Wireless"
+
+[[device]]
+vid = 0x046D
+pid = 0xC088
+brand = "Logitech"
+model = "G Pro Wireless"
+kind = "mouse"
+wired = true
+protocol = "hidpp"
+layout = "runtime"
+evidence = "imported"
+write_policy = "upstream_runtime"
+source = "https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/src/hidpp20.c"
+
+[device.limits]
+dpi = [100, 25600]
+polling_hz = [125, 250, 500, 1000]
+
+[device.caps]
+dpi = "rw"
+polling = "rw"
+battery = "r"
+"#
+        .into()
+    }
+
+    /// 真机证据保持 imported，具体有线型号的运行态授权才能打开写入。
+    #[test]
+    fn gpw_runtime_is_explicit_and_does_not_register_a_receiver_pid() {
+        let gpw = profile(0x046D, 0xC088).expect("GPW 有线型号");
+        let spec = gpw.driver.expect("GPW 运行态驱动");
+        assert_eq!(gpw.evidence, Verification::Imported);
+        assert!(!gpw.evidence.allows_writes());
+        assert!(gpw.wired && spec.writable);
+        let Layout::HidppRuntime(layout) = spec.protocol.layout() else {
+            panic!("GPW 不得借用板载布局");
+        };
+        assert_eq!(layout.name, "gpw-runtime");
+        assert_eq!(layout.name_contains, "pro wireless");
+        assert!(spec.caps.dpi.write && spec.caps.polling.write);
+        assert!(!spec.caps.dpi_stages.read);
+        assert!(!spec.caps.has_sensor_settings());
+        assert!(
+            profile(0x046D, 0x4079).is_none(),
+            "逻辑无线 ID 不是接收器 USB PID"
+        );
+    }
+
+    /// 缺少任一身份或证据前提，都不能通过写入策略绕过默认只读。
+    #[test]
+    fn runtime_write_policy_rejects_other_evidence_or_unbound_identities() {
+        for (from, to, expected) in [
+            (
+                "evidence = \"imported\"",
+                "evidence = \"write_verified\"",
+                "imported",
+            ),
+            ("wired = true", "wired = false", "有线鼠标"),
+            ("kind = \"mouse\"", "kind = \"receiver\"", "有线鼠标"),
+            ("pid = 0xC088", "pid = 0", "VID:PID"),
+            (
+                "layout = \"runtime\"",
+                "layout = \"none\"",
+                "hidpp_runtime_layout",
+            ),
+        ] {
+            let body = runtime_mouse_entry().replace(from, to);
+            let err = parse_one(&body).expect_err("越过运行态边界必须拒绝");
+            assert!(err.contains(expected), "{from}: {err}");
+        }
+        let body = runtime_mouse_entry().replace("https://", "local:");
+        assert!(parse_one(&body).unwrap_err().contains("HTTPS"));
+    }
+
+    /// 明确的上游授权不能扩展为档位、传感器或板载保存能力。
+    #[test]
+    fn runtime_write_policy_rejects_non_runtime_caps() {
+        for extra in [
+            "dpi_stages = \"rw\"",
+            "lod = \"r\"",
+            "motion_sync = \"rw\"",
+            "sleep = \"r\"",
+        ] {
+            let body = format!("{}\n{extra}\n", runtime_mouse_entry());
+            let err = parse_one(&body).expect_err("非运行态能力必须拒绝");
+            assert!(err.contains("只允许 DPI / 回报率"), "{err}");
+        }
+    }
+
+    /// 运行态布局可以只读导入，写入必须单独声明授权。
+    #[test]
+    fn runtime_layout_is_read_only_without_explicit_policy() {
+        let body = runtime_mouse_entry()
+            .replace("write_policy = \"upstream_runtime\"\n", "")
+            .replace("\"rw\"", "\"r\"");
+        let registry = parse_one(&body).expect("运行态布局允许只读导入");
+        assert!(!registry.devices[0].driver.unwrap().writable);
+        let invalid = body.replace("dpi = \"r\"", "dpi = \"rw\"");
+        assert!(parse_one(&invalid).unwrap_err().contains("caps 声明了写入"));
+    }
+
+    /// 厂商回退没有准确型号身份，不能引用运行态型号布局。
+    #[test]
+    fn generic_fallback_cannot_reference_a_runtime_layout() {
+        let body = format!(
+            r#"{}
+[[fallback]]
+vid = 0x046D
+protocol = "hidpp"
+layout = "runtime"
+evidence = "imported"
+source = "上游协议"
+reason = "通用只读"
+[fallback.limits]
+dpi = [100, 25600]
+[fallback.caps]
+dpi = "r"
+"#,
+            runtime_mouse_entry()
+        );
+        assert!(parse_one(&body)
+            .unwrap_err()
+            .contains("不能引用运行态型号布局"));
+    }
+
+    /// 新字段改变授权语义，旧 schema 必须明确拒绝。
+    #[test]
+    fn rejects_schema_before_runtime_write_policy() {
+        let old = format!("schema = 3\n{}", runtime_mouse_entry());
+        assert!(parse(&old).unwrap_err().contains("不支持的 schema 3"));
     }
 
     /// 可写鼠标条目的最小合法片段：能力全开、用于验证「数据与证据一致」。

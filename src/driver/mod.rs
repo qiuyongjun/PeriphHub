@@ -22,6 +22,7 @@ mod transport;
 
 use std::time::Instant;
 
+pub use hidpp::runtime::{HidppRuntime, RuntimeLayout};
 pub use hidpp::{Hidpp, HidppLayout};
 pub use rapoo::{Rapoo, RapooLayout};
 pub use registry::{
@@ -307,6 +308,8 @@ pub struct Snapshot {
     /// 回报率的领域单位：Hz。协议自己编码成毫秒间隔/枚举，界面不再换算
     /// `1000 / ms`。
     pub polling_hz: u16,
+    /// 设备声明的可选回报率；为空时沿用注册表范围。
+    pub polling_rates: Vec<u16>,
     pub lod: u8,
     pub motion: bool,
     pub stage_count: u8,
@@ -319,6 +322,10 @@ pub struct Snapshot {
     /// a value the sensor silently rounds off.
     pub dpi_min: u16,
     pub dpi_max: u16,
+    /// 设备声明的 DPI 步进；0 表示沿用原编辑行为或离散取值。
+    pub dpi_step: u16,
+    /// 无连续步进时允许的离散 DPI；空列表表示未声明。
+    pub dpi_values: Vec<u16>,
     pub debounce_press: u8,
     pub debounce_release: u8,
     pub sleep_min: u8,
@@ -471,6 +478,8 @@ pub enum Layout {
     Rapoo(&'static RapooLayout),
     /// HID++：板载扇区布局；`None` 表示未验证，只走特性发现。
     Hidpp(Option<&'static HidppLayout>),
+    /// HID++ 运行态规则，独立于板载扇区布局。
+    HidppRuntime(&'static RuntimeLayout),
 }
 
 impl Layout {
@@ -481,7 +490,7 @@ impl Layout {
     pub fn family(self) -> &'static str {
         match self {
             Layout::Rapoo(_) => "rapoo",
-            Layout::Hidpp(_) => "hidpp",
+            Layout::Hidpp(_) | Layout::HidppRuntime(_) => "hidpp",
         }
     }
 }
@@ -552,6 +561,7 @@ fn open_rapoo(
     )?))
 }
 
+/// 按布局选择板载或运行态适配器，复用现有设备生命周期。
 fn open_hidpp(
     layout: Layout,
     path: &[u16],
@@ -559,12 +569,15 @@ fn open_hidpp(
     caps: Caps,
     writable: bool,
 ) -> Result<Box<dyn Driver>, String> {
-    let Layout::Hidpp(layout) = layout else {
-        return Err("布局与协议族不匹配：hidpp 需要板载扇区布局".into());
-    };
-    Ok(Box::new(Hidpp::with_policy(
-        path, layout, limits, caps, writable,
-    )?))
+    match layout {
+        Layout::Hidpp(layout) => Ok(Box::new(Hidpp::with_policy(
+            path, layout, limits, caps, writable,
+        )?)),
+        Layout::HidppRuntime(layout) => Ok(Box::new(HidppRuntime::with_policy(
+            path, layout, limits, caps, writable,
+        )?)),
+        _ => Err("布局与协议族不匹配：hidpp 需要板载扇区布局".into()),
+    }
 }
 
 /// 协议族表：新增协议族只改这里，不需要在别处再列一遍所有协议。
@@ -687,11 +700,10 @@ pub struct DriverSpec {
     /// 或扇区的结构。两者分开后，新增型号可以在数据文件里声明能力，不必写
     /// 一个只有 `caps` 不同的 Rust 常量。
     pub caps: Caps,
-    /// 该条目是否达到"可以写入设备"的验证等级。
+    /// 该条目是否获准写入设备，来自真机证据或明确的上游运行态策略。
     ///
-    /// 只有真机验证过写入与持久化的型号才为 `true`。`false` 时驱动会走
-    /// [`Caps::read_only`] 的能力位，并在写入入口直接拒绝——未验证型号只
-    /// 展示读到的值，不碰用户设备上的设置。
+    /// `false` 时驱动降级为 [`Caps::read_only`] 并拒绝写入；上游运行态策略
+    /// 只授权具体功能，不提升本项目验证等级，也不开放板载保存。
     pub writable: bool,
 }
 

@@ -5,7 +5,7 @@ use eframe::egui::{
 };
 
 use crate::devices::{DeviceId, DeviceManager, Entry, Link};
-use crate::driver::{self, DeviceProfile};
+use crate::driver::{self, DeviceProfile, Verification};
 use crate::theme::{
     alpha, battery_color, battery_level, battery_text, brand_badge, card_shadow, heading, meta,
     numeral, text, Palette,
@@ -42,6 +42,7 @@ const SCAN_NOTICE_SECS: u64 = 2;
 
 /// 未验证型号的标记文案：卡片和配置页用同一个词，避免同一种状态两种说法。
 const UNVERIFIED_BADGE: &str = "未验证";
+const UPSTREAM_BADGE: &str = "上游适配";
 
 /// 工作台概览与自适应设备网格，保留现有状态排序和页面入口。
 pub fn view(ui: &mut Ui, p: &Palette, manager: &DeviceManager) -> HomeAction {
@@ -334,13 +335,21 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
                 // The link chip is laid out after this block, so its width has
                 // to be reserved up front: otherwise a long product name eats
                 // the row and the chip slides out of the card.
-                // 未验证型号多一枚"未验证"标记；宽度一并预留，否则它会
-                // 被连接方式 chip 挤出卡片。
-                let unverified = entry.info.has_config && !entry.info.writable;
-                let badge_w = if unverified {
+                // 适配来源标记也预留宽度，避免被连接方式 chip 挤出卡片。
+                let badge = if entry.info.has_config
+                    && entry.info.writable
+                    && entry.info.evidence == Some(Verification::Imported)
+                {
+                    Some(UPSTREAM_BADGE)
+                } else if entry.info.has_config && !entry.info.writable {
+                    Some(UNVERIFIED_BADGE)
+                } else {
+                    None
+                };
+                let badge_w = if let Some(badge) = badge {
                     ui.painter()
                         .layout_no_wrap(
-                            UNVERIFIED_BADGE.to_owned(),
+                            badge.to_owned(),
                             egui::FontId::proportional(text::MICRO),
                             p.warn,
                         )
@@ -400,13 +409,12 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let chip_color = if offline { p.dim } else { tint };
                     connection_chip_colored(ui, p, entry.info.connection, chip_color);
-                    if unverified {
+                    if let Some(badge) = badge {
                         ui.add_space(4.0);
-                        ui.label(
-                            RichText::new(UNVERIFIED_BADGE)
-                                .size(text::MICRO)
-                                .color(p.warn),
-                        );
+                        let label = ui.label(RichText::new(badge).size(text::MICRO).color(p.warn));
+                        if badge == UPSTREAM_BADGE {
+                            label.on_hover_text("本项目未实测；只改运行态，不承诺断电保存");
+                        }
                     }
                 });
             });

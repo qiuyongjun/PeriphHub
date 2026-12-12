@@ -82,6 +82,8 @@ pub fn view(
                     // 说过头会比不说更误导：同步异常期间用户可能已经改过值
                     // （命令还在排队或已被放弃），显示的不一定是设备实际值。
                     "同步异常；显示值可能不是设备当前配置"
+                } else if info.evidence == Some(Verification::Imported) {
+                    "更改只在运行态生效，不承诺断电保存"
                 } else {
                     "更改即时写入设备，无需手动保存"
                 };
@@ -383,7 +385,14 @@ fn settings_column(
         ui.add_space(14.0);
     }
     if snap.caps.polling.write {
-        polling_card(ui, p, snap, writable, info.limits.polling_hz, &mut action);
+        polling_card(
+            ui,
+            p,
+            snap,
+            writable,
+            polling_options(snap, info.limits.polling_hz),
+            &mut action,
+        );
         ui.add_space(14.0);
     }
     if snap.caps.has_sensor_settings() {
@@ -418,7 +427,8 @@ fn dpi_card(
                 .enumerate()
                 .filter_map(|(i, v)| {
                     let b = base.get(i).copied()?;
-                    (b != *v).then_some((i, b.clamp(snap.dpi_min, snap.dpi_max)))
+                    let b = normalize_dpi(snap, b)?;
+                    (b != *v).then_some((i, b))
                 })
                 .collect()
         })
@@ -514,7 +524,7 @@ fn dpi_editor(
             );
             ui.add_space(6.0);
         }
-        if let Some(v) = dpi_input(ui, p, stage, current, min, max, draft_serial) {
+        if let Some(v) = dpi_input(ui, p, stage, current, snap, draft_serial) {
             next = Some(v);
         }
         ui.add_space(4.0);
@@ -529,12 +539,29 @@ fn dpi_editor(
         }
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let base = next.unwrap_or(current);
-            let step = if base < 1000 { 50i32 } else { 100 };
-            if step_button(ui, p, true, &format!("按住可连续增加（每次 +{step}）")) {
-                next = Some((base as i32 + step).clamp(min as i32, max as i32) as u16);
+            let step = if snap.dpi_step > 0 {
+                snap.dpi_step
+            } else if base < 1000 {
+                50
+            } else {
+                100
+            };
+            let discrete = snap.dpi_step == 0 && !snap.dpi_values.is_empty();
+            let increase_tip = if discrete {
+                "按住可连续选择下一个设备支持值".to_owned()
+            } else {
+                format!("按住可连续增加（每次 +{step}）")
+            };
+            let decrease_tip = if discrete {
+                "按住可连续选择上一个设备支持值".to_owned()
+            } else {
+                format!("按住可连续减少（每次 −{step}）")
+            };
+            if step_button(ui, p, true, &increase_tip) {
+                next = nudge_dpi(snap, base, true).or(next);
             }
-            if step_button(ui, p, false, &format!("按住可连续减少（每次 −{step}）")) {
-                next = Some((base as i32 - step).clamp(min as i32, max as i32) as u16);
+            if step_button(ui, p, false, &decrease_tip) {
+                next = nudge_dpi(snap, base, false).or(next);
             }
         });
     });
@@ -544,15 +571,99 @@ fn dpi_editor(
         }
     }
     ui.add_space(6.0);
-    ui.label(
-        RichText::new(if stages {
-            format!("点上方档位切换要改的档；数值可直接输入，回车或移开光标后生效（{min}–{max}）")
+    let hint = if snap.dpi_step > 0 {
+        format!(
+            "数值可直接输入，取最近的设备支持值（{min}–{max}，步进 {}）",
+            snap.dpi_step
+        )
+    } else if !snap.dpi_values.is_empty() {
+        format!("数值可直接输入，取最近的设备支持值；加减选择相邻值（{min}–{max}）")
+    } else if stages {
+        format!("点上方档位切换要改的档；数值可直接输入，回车或移开光标后生效（{min}–{max}）")
+    } else {
+        format!("数值可直接输入，回车或移开光标后生效（{min}–{max}）")
+    };
+    ui.label(RichText::new(hint).size(12.0).color(p.dim));
+}
+
+/// 输入和恢复值都按设备声明的取值范围处理；没有动态约束时保留旧行为。
+fn normalize_dpi(snap: &Snapshot, candidate: u16) -> Option<u16> {
+    let (min, max) = (snap.dpi_min, snap.dpi_max);
+    if min > max {
+        return None;
+    }
+    let value = candidate.clamp(min, max);
+    if snap.dpi_step > 0 {
+        let (min, max, step, value) = (
+            u32::from(min),
+            u32::from(max),
+            u32::from(snap.dpi_step),
+            u32::from(value),
+        );
+        let last_index = (max - min) / step;
+        let index = ((value - min + step / 2) / step).min(last_index);
+        return Some((min + index * step) as u16);
+    }
+    if !snap.dpi_values.is_empty() {
+        return snap
+            .dpi_values
+            .iter()
+            .copied()
+            .filter(|v| (min..=max).contains(v))
+            .min_by_key(|v| (v.abs_diff(value), *v));
+    }
+    Some(value)
+}
+
+/// 加减选择相邻有效值，避免步进或离散列表被固定的 ±50/100 跳过。
+fn nudge_dpi(snap: &Snapshot, base: u16, increase: bool) -> Option<u16> {
+    let (min, max) = (snap.dpi_min, snap.dpi_max);
+    if min > max {
+        return None;
+    }
+    if snap.dpi_step > 0 {
+        let (min, max, step, base) = (
+            u32::from(min),
+            u32::from(max),
+            u32::from(snap.dpi_step),
+            u32::from(base),
+        );
+        let last = min + (max - min) / step * step;
+        let next = if increase {
+            if base < min {
+                min
+            } else if base >= last {
+                return None;
+            } else {
+                min + ((base - min) / step + 1) * step
+            }
+        } else if base > last {
+            last
+        } else if base <= min {
+            return None;
         } else {
-            format!("数值可直接输入，回车或移开光标后生效（{min}–{max}）")
-        })
-        .size(12.0)
-        .color(p.dim),
-    );
+            min + (base - min - 1) / step * step
+        };
+        return Some(next as u16);
+    }
+    if !snap.dpi_values.is_empty() {
+        let values = snap
+            .dpi_values
+            .iter()
+            .copied()
+            .filter(|v| (min..=max).contains(v));
+        return if increase {
+            values.filter(|v| *v > base).min()
+        } else {
+            values.filter(|v| *v < base).max()
+        };
+    }
+    let step = if base < 1000 { 50 } else { 100 };
+    Some(if increase {
+        base.saturating_add(step).clamp(min, max)
+    } else {
+        base.saturating_sub(step).clamp(min, max)
+    })
 }
 
 /// Typing buffer for the DPI field, kept per stage in egui's temp storage.
@@ -573,8 +684,7 @@ fn dpi_input(
     p: &Palette,
     stage: u8,
     current: u16,
-    min: u16,
-    max: u16,
+    snap: &Snapshot,
     draft_serial: u64,
 ) -> Option<u16> {
     let id = ui.scope_id().with(("dpi-input", stage));
@@ -636,10 +746,13 @@ fn dpi_input(
     if response.lost_focus() {
         match draft.text.trim().parse::<u16>() {
             Ok(v) => {
-                let v = v.clamp(min, max);
-                draft.text = v.to_string();
-                if v != current {
-                    commit = Some(v);
+                if let Some(v) = normalize_dpi(snap, v) {
+                    draft.text = v.to_string();
+                    if v != current {
+                        commit = Some(v);
+                    }
+                } else {
+                    draft.text = current.to_string();
                 }
             }
             // Empty or half-typed input falls back to what the device has.
@@ -652,13 +765,22 @@ fn dpi_input(
     commit
 }
 
+/// 优先使用设备应答中的列表，旧驱动未提供列表时沿用注册表范围。
+fn polling_options<'a>(snap: &'a Snapshot, fallback: &'a [u16]) -> &'a [u16] {
+    if snap.polling_rates.is_empty() {
+        fallback
+    } else {
+        &snap.polling_rates
+    }
+}
+
 /// 回报率沿用设备提供的有效档位，并用统一选择控件展示。
 fn polling_card(
     ui: &mut Ui,
     p: &Palette,
     snap: &Snapshot,
     enabled: bool,
-    options: &'static [u16],
+    options: &[u16],
     action: &mut ViewAction,
 ) {
     card(ui, p, |ui| {
@@ -688,15 +810,14 @@ fn polling_card(
     });
 }
 
-/// Devices whose firmware only exposes DPI get an honest summary instead of
-/// cards full of dead switches: what is adjustable here, and what is not.
+/// 展示当前接入范围，不把未适配或未验证误说成固件不支持。
 fn limited_card(ui: &mut Ui, p: &Palette, snap: &Snapshot) {
     card(ui, p, |ui| {
         section_heading(
             ui,
             p,
-            "这台设备能改什么",
-            "固件只开放了下面几项，其余参数要改请用官方驱动",
+            "已接入的功能",
+            "可用项目由设备应答和当前适配范围决定",
         );
         ui.add_space(10.0);
         let row = |ui: &mut Ui, label: &str, yes: bool, note: &str| {
@@ -717,7 +838,7 @@ fn limited_card(ui: &mut Ui, p: &Palette, snap: &Snapshot) {
         row(
             ui,
             "DPI",
-            snap.caps.dpi.write,
+            snap.caps.dpi.read,
             &format!("{}–{}", snap.dpi_min, snap.dpi_max),
         );
         // `surface` 把垂直间距清零了，能力行之间要显式留白。
@@ -729,11 +850,22 @@ fn limited_card(ui: &mut Ui, p: &Palette, snap: &Snapshot) {
             if snap.caps.battery.read {
                 "后台定期读取"
             } else {
-                "固件未上报"
+                "当前不可读取"
             },
         );
         ui.add_space(6.0);
-        row(ui, "回报率", snap.caps.polling.write, "固件固定，不可调");
+        row(
+            ui,
+            "回报率",
+            snap.caps.polling.read,
+            if snap.caps.polling.write {
+                "可调整"
+            } else if snap.caps.polling.read {
+                "只读"
+            } else {
+                "暂未接入或设备未声明"
+            },
+        );
         ui.add_space(6.0);
         row(
             ui,
@@ -745,7 +877,7 @@ fn limited_card(ui: &mut Ui, p: &Palette, snap: &Snapshot) {
         setting_note(
             ui,
             p,
-            "这些限制来自设备固件本身，不是面板没做：换官方驱动也只能改同一批参数。",
+            "当前页面展示本项目已接入的功能；完整能力以设备规格和厂商说明为准。",
         );
     });
 }
@@ -1150,22 +1282,25 @@ pub fn missing(ui: &mut Ui, p: &Palette) -> MissingAction {
     action
 }
 
-/// 写入等级只到"写入已验证"时的提示文案。
-///
-/// 界面其他地方只按"能不能写"渲染：卡片与状态行都不区分 `write_verified`
-/// 与 `persist_verified`。这两档的差别是**有没有断电证据**，用户只会在
-/// "重启后值回去了"这一刻察觉，所以提示放在动手改的地方。
+/// 在修改入口区分上游运行态适配与本项目尚未验证持久化的写入。
 fn persistence_note(
     writable: bool,
     evidence: Option<Verification>,
 ) -> Option<(&'static str, &'static str)> {
-    if !writable || evidence != Some(Verification::WriteVerified) {
+    if !writable {
         return None;
     }
-    Some((
-        "保存未验证",
-        "写入已在真机确认，但没有断电 / 重连后的证据：设备重启后可能回到旧配置。",
-    ))
+    match evidence {
+        Some(Verification::Imported) => Some((
+            "上游适配",
+            "上游适配，本项目未实测；只改运行态，不承诺断电保存。",
+        )),
+        Some(Verification::WriteVerified) => Some((
+            "保存未验证",
+            "写入已在真机确认，但没有断电 / 重连后的证据：设备重启后可能回到旧配置。",
+        )),
+        _ => None,
+    }
 }
 
 fn notice(ui: &mut Ui, p: &Palette, title: &str, body: &str, color: egui::Color32) {
@@ -1256,20 +1391,92 @@ pub fn toast_overlay(ui: &Ui, p: &Palette, title: &str, body: &str, alpha: f32) 
 mod tests {
     use super::*;
 
-    /// 只有"能写但没验持久化"这一档要提示；其余档位不加噪音。
+    /// 原有写入等级仍保留持久化提示，已验证保存的设备不增加提示。
     #[test]
-    fn persistence_note_only_covers_write_verified() {
+    fn verified_persistence_notice_keeps_existing_behavior() {
         let note =
             persistence_note(true, Some(Verification::WriteVerified)).expect("写入已验证要给提示");
         assert!(note.0.contains("保存未验证"), "标题：{}", note.0);
         assert!(note.1.contains("断电"), "正文要说明原因：{}", note.1);
 
         assert!(persistence_note(true, Some(Verification::PersistVerified)).is_none());
-        assert!(persistence_note(true, Some(Verification::Imported)).is_none());
         assert!(persistence_note(true, Some(Verification::Identified)).is_none());
         assert!(persistence_note(true, None).is_none());
         // 不可写的型号已经在"未验证型号"那条提示里说过，不重复。
         assert!(persistence_note(false, Some(Verification::WriteVerified)).is_none());
+    }
+
+    /// 上游可写与通用只读回退必须使用不同提示，避免把新适配标成已实测。
+    #[test]
+    fn upstream_runtime_notice_does_not_claim_hardware_validation() {
+        let note = persistence_note(true, Some(Verification::Imported)).expect("上游适配需提示");
+        assert_eq!(note.0, "上游适配");
+        assert!(note.1.contains("本项目未实测"));
+        assert!(note.1.contains("只改运行态"));
+        assert!(note.1.contains("不承诺断电保存"));
+        assert!(persistence_note(false, Some(Verification::Imported)).is_none());
+    }
+
+    /// 非零起点和未对齐上限仍只选择设备支持的格点，加减保持相邻关系。
+    #[test]
+    fn dpi_grid_uses_sensor_origin_and_never_exceeds_last_valid_value() {
+        let snap = Snapshot {
+            dpi_min: 150,
+            dpi_max: 510,
+            dpi_step: 80,
+            ..Snapshot::default()
+        };
+        assert_eq!(normalize_dpi(&snap, 95), Some(150));
+        assert_eq!(normalize_dpi(&snap, 306), Some(310));
+        assert_eq!(normalize_dpi(&snap, 510), Some(470));
+        assert_eq!(nudge_dpi(&snap, 200, true), Some(230));
+        assert_eq!(nudge_dpi(&snap, 200, false), Some(150));
+        assert_eq!(nudge_dpi(&snap, 470, true), None);
+        assert_eq!(nudge_dpi(&snap, 150, false), None);
+    }
+
+    /// 离散取值没有固定步进，输入与加减均不能制造列表之外的值。
+    #[test]
+    fn discrete_dpi_chooses_nearest_input_and_adjacent_supported_values() {
+        let snap = Snapshot {
+            dpi_min: 400,
+            dpi_max: 3200,
+            dpi_values: vec![800, 3200, 0, 400, 1600, 6400],
+            ..Snapshot::default()
+        };
+        assert_eq!(normalize_dpi(&snap, 1000), Some(800));
+        assert_eq!(normalize_dpi(&snap, 1200), Some(800));
+        assert_eq!(nudge_dpi(&snap, 1000, true), Some(1600));
+        assert_eq!(nudge_dpi(&snap, 1000, false), Some(800));
+        assert_eq!(nudge_dpi(&snap, 3200, true), None);
+        assert_eq!(nudge_dpi(&snap, 400, false), None);
+    }
+
+    /// 旧设备没有动态约束，精确输入和原来的 ±50/100 行为保持不变。
+    #[test]
+    fn legacy_dpi_edits_keep_existing_values_and_steps() {
+        let snap = Snapshot {
+            dpi_min: 100,
+            dpi_max: 26000,
+            ..Snapshot::default()
+        };
+        assert_eq!(normalize_dpi(&snap, 525), Some(525));
+        assert_eq!(nudge_dpi(&snap, 950, true), Some(1000));
+        assert_eq!(nudge_dpi(&snap, 1000, false), Some(900));
+        assert_eq!(nudge_dpi(&snap, 100, false), Some(100));
+    }
+
+    /// 固件只声明部分回报率时不显示注册表中的其它选项，旧快照仍能回退。
+    #[test]
+    fn polling_choices_follow_device_discovery_with_legacy_fallback() {
+        let fallback = [125, 250, 500, 1000];
+        let mut snap = Snapshot {
+            polling_rates: vec![500, 1000],
+            ..Snapshot::default()
+        };
+        assert_eq!(polling_options(&snap, &fallback), [500, 1000]);
+        snap.polling_rates.clear();
+        assert_eq!(polling_options(&snap, &fallback), fallback);
     }
 
     #[test]

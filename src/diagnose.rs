@@ -12,6 +12,7 @@ use std::path::PathBuf;
 use serde::Serialize;
 use serde_json::json;
 
+use crate::driver::hidpp::runtime::{HidppRuntime, RuntimeLayout};
 use crate::driver::{
     fallback, profile, trace, Caps, DeviceType, Hidpp, HidppLayout, Layout, Limits, Protocol,
     Rapoo, RapooLayout, ReadFailure, Snapshot,
@@ -20,7 +21,7 @@ use crate::hid::{self, ConnectionType, HidDevice};
 
 /// 报告结构版本。新增字段不要求旧消费方升级；改变已有字段语义时递增。
 /// v2：`dpi` 增加 `current`；运行态 DPI 无法匹配档位时 `active` 为 `null`。
-/// v3：`writable` 改为"能否写入"（未验证型号可读但为 `false`）；新增
+/// v3：`writable` 改为"能否写入"（普通未验证型号可读但为 `false`）；新增
 /// `fallback` 段记录厂商级只读接管，`trace` 段记录只读查询时的协议帧。
 pub const SCHEMA_VERSION: u32 = 3;
 
@@ -68,7 +69,7 @@ pub struct DeviceReport {
     /// 未登记型号被厂商级回退接管时的说明；其余情况不输出这个字段。
     #[serde(skip_serializing_if = "Option::is_none")]
     pub fallback: Option<FallbackReport>,
-    /// 面板能否向这台设备写入。未验证型号能被读取，但这里恒为 `false`。
+    /// 面板能否向这台设备写入；明确的上游运行态授权不改变 profile 的证据等级。
     pub writable: bool,
     /// 只读模式下的逐项读取结果；元数据模式不输出这个字段。
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -438,7 +439,36 @@ fn read_device(dev: &HidDevice) -> Vec<ReadEntry> {
     match spec.protocol.layout() {
         Layout::Rapoo(layout) => read_rapoo(dev, layout, spec.limits, spec.caps),
         Layout::Hidpp(layout) => read_hidpp(dev, layout, spec.limits, spec.caps),
+        Layout::HidppRuntime(layout) => read_hidpp_runtime(dev, layout, spec.limits, spec.caps),
     }
+}
+
+/// 上游运行态驱动也通过独立只读会话诊断，不继承 GUI 的写入授权。
+fn read_hidpp_runtime(
+    dev: &HidDevice,
+    layout: &'static RuntimeLayout,
+    limits: Limits,
+    caps: Caps,
+) -> Vec<ReadEntry> {
+    let mut out = Vec::new();
+    let mut driver = match HidppRuntime::open_read_only(&dev.path, layout, limits, caps) {
+        Ok(driver) => driver,
+        Err(e) => return vec![ReadEntry::from_failure("open", e)],
+    };
+    match driver.read_only_snapshot() {
+        Ok(snap) => push_snapshot(&mut out, &snap),
+        Err(e) => out.push(ReadEntry::from_failure("snapshot", e)),
+    }
+    if driver.has_battery_feature() {
+        match driver.read_only_battery() {
+            Ok(Some(level)) => out.push(ReadEntry::ok("battery", json!(level))),
+            Ok(None) => out.push(ReadEntry::unknown("battery", "设备未应答电量查询")),
+            Err(e) => out.push(ReadEntry::failed("battery", e)),
+        }
+    } else {
+        out.push(ReadEntry::unsupported("battery", "设备没有电量功能"));
+    }
+    out
 }
 
 fn read_rapoo(
@@ -684,6 +714,30 @@ mod tests {
         assert_eq!(fb.protocol, "hidpp");
         assert_eq!(fb.evidence, "imported");
         assert!(!fb.source.is_empty());
+    }
+
+    /// 上游运行态授权保持 imported 来源，不伪装为真机验证，也不混入通用回退。
+    #[test]
+    fn runtime_device_report_keeps_imported_evidence_and_explicit_profile() {
+        let mut dev = fake_device();
+        let gpw = crate::driver::profile(0x046D, 0xC088).expect("GPW 有线注册项");
+        dev.pid = gpw.pid;
+        dev.model = gpw.model.into();
+        dev.kind = gpw.kind;
+        dev.connection = ConnectionType::Wired;
+        dev.driver = gpw.driver;
+        dev.evidence = Some(gpw.evidence);
+        dev.writable = gpw.driver.expect("运行态驱动").writable;
+        let report = device_report(1, &dev, Observation::default());
+        let matched = report.profile.expect("必须有准确型号来源");
+        assert_eq!(matched.evidence, "imported");
+        assert_eq!(matched.protocol, Some("hidpp"));
+        assert!(matched
+            .source
+            .contains("f77322f9c8fa3d6ef27685628a5bed8080954ac9"));
+        assert!(report.writable);
+        assert!(report.fallback.is_none());
+        assert_eq!(report.connection, "wired");
     }
 
     #[test]

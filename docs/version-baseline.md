@@ -1,5 +1,8 @@
 # 0.3.0-beta.5 版本基线
 
+本文件记录保留的 beta.5 基线；beta.6 的 GPW 上游适配见
+[gpw-adaptation.md](gpw-adaptation.md)。
+
 冻结日期：2026-12-12。状态：冻结预览基线，已完成 Release 构建与演示启动检查；
 本轮可靠性修复未执行真机验证。
 

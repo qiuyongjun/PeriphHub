@@ -41,7 +41,9 @@ fn run() -> Result<(), String> {
     let layout = match spec.protocol.layout() {
         driver::Layout::Hidpp(Some(layout)) => layout,
         driver::Layout::Hidpp(None) => return Err("该接收器的板载布局尚未验证".into()),
-        driver::Layout::Rapoo(_) => return Err("注册表里 046D:C53F 不是 HID++ 协议".into()),
+        driver::Layout::Rapoo(_) | driver::Layout::HidppRuntime(_) => {
+            return Err("注册表里 046D:C53F 不是 HID++ 板载协议".into())
+        }
     };
     let mut drv = Hidpp::open(&dev.path, Some(layout), spec.limits, spec.caps)?;
 
