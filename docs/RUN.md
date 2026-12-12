@@ -4,6 +4,8 @@ PeriphHub 是一个 Windows 桌面外设配置面板，直接用 USB HID 厂商�
 不依赖任何厂商驱动或后台服务。本文覆盖：环境准备、开发运行、打包、首次启动行为、
 只读诊断工具与开发探针，以及常见的踩坑排查。
 
+普通用户无需编译，先看 [试用指南](trial-guide.md)；问题可按 [反馈模板](problem-feedback.md) 填写。
+
 ## 最短路径
 
 ```powershell
@@ -78,7 +80,8 @@ PERIPHHUB_DEMO=1 cargo run
 ```
 
 判断依据是 `src/devices.rs` 里读环境变量 `PERIPHHUB_DEMO`，值为 `1`（或 `true`，不区分大小写）即生效；
-生效时首页标题旁会出现"演示数据"标签。演示模式不会打开任何真实 HID 句柄，可以和真机面板同时开着。
+生效时首页标题旁会出现"演示数据"标签。演示模式不会打开真实 HID 句柄，但仍使用相同的单实例锁、
+配置和自启动设置；先完全退出普通模式再启动演示模式。
 
 ---
 
@@ -118,7 +121,7 @@ pwsh scripts/package.ps1 -SkipBuild  # 复用已有的 release 构建
 
 ```powershell
 cargo test
-# 167 passed; 1 ignored（hid::dump::dump_devices 是手动导出枚举结果用的）
+# 最新数量见 verification.md；hid::dump::dump_devices 是忽略的手动枚举测试
 ```
 
 驱动层的写入/确认状态机用假设备覆盖（`FakeIo` / `ScriptIo` / 雷柏的 `FakeIo`），
@@ -137,7 +140,7 @@ cargo test
    自动扫描完成后同样刷新“最近更新”；枚举线程中断会显示失败，不会误报成功。
    `F5` / `Ctrl+R` / 首页“重新扫描” / 设置或托盘里的“重新扫描”仍是手动兜底：
    通知订阅失败（首页会明示“自动检测不可用”）或蓝牙休眠这类未触发接口移除的场景下可用。
-3. **轮询节奏**：完整配置快照每 **4 秒**读一次，电量每 **20 秒**一次；改动参数后只回读被改的那个区块，
+3. **轮询节奏**：配置页的完整快照每 **4 秒**读一次，电量每 **20 秒**一次；改动参数后只回读被改的那个区块，
    不做全量刷新。三条规则保证"改一下就被读回来"不会发生：
    - 队列里的命令按字段合批，只写最后那个值（按住 `+` 一秒 = 一次写入，不是十次）；
    - 每条快照都带"读它时已处理到第几条命令"，比界面最后发出的命令更旧的快照直接丢弃，
@@ -163,7 +166,7 @@ cargo test
    - 拖顶部（图标与按钮之间）可移动，位置记在配置里；双击顶部 = 打开主界面。
    - 点某台设备 = 打开主界面并直接进入该设备的配置页。
    - 顶部五个按钮：设置 / 主题切换 / 置顶（默认开）/ 打开主界面 / 退出。
-   - 离线与连接中直接写在对应设备行右侧；点击设备行可打开该设备页查看原因。
+   - 浮窗只列在线设备，展示连接方式和可读取的电量；DPI、回报率、离线与连接中原因在主界面查看。
    - 浮窗尺寸随设备数变化，超过 5 台后列表内部滚动，不会把桌面占满。
 9. **托盘菜单**：打开主界面 / 桌面浮窗（勾选当前模式）/ 深色主题 / 开机自启动 / 重新扫描设备 / 退出。
    左键单击托盘图标等同"打开主界面"。
@@ -193,7 +196,7 @@ cargo test
      随换屏漂移。
    - `dpi_baseline` 是“恢复初始值”的基线，键为 `容器 id|型号|实例编号`（读不到实例
      编号的设备退回 `容器 id|型号`），只在实例与当前快照一致时读写。
-12. **开机自启动**：开关在"设置 → 开机自启动"，写入
+12. **开机自启动**：开关在"设置 → 应用行为 → 开机自启动"，托盘也有同名开关，写入
    `HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 的 `PeriphHub` 值（带引号的 exe 绝对路径）。
    程序每次启动时若发现自启动已开，会重写一次该值，这样 exe 改名或挪目录后路径不会失效。
 
@@ -324,10 +327,11 @@ DPI 的每一档都能**直接输入**：点上方档位芯片切换要改的那
 设置页「设备检测 → 导出诊断报告」走的是同一个实现，只是固定导出元数据报告。
 
 ```powershell
-PeriphHubDiagnose list                            # 只枚举身份，不发厂商命令
-PeriphHubDiagnose list --json --output devices.json
-PeriphHubDiagnose inspect --device 1              # 对 list 里的编号做白名单只读查询
-PeriphHubDiagnose inspect --device 1 --json --output report.json
+.\PeriphHubDiagnose.exe list                            # 只枚举身份，不发厂商命令
+.\PeriphHubDiagnose.exe list --json --output devices.json
+# 将 1 换成本次 list 的编号；先从托盘完全退出主程序
+.\PeriphHubDiagnose.exe inspect --device 1
+.\PeriphHubDiagnose.exe inspect --device 1 --json --output report.json
 ```
 
 - `inspect` 查询期间持有设备访问锁：**先退出面板**，也不要同时开两个 `inspect`。
@@ -446,7 +450,7 @@ PeriphHub**；鼠标休眠时先移动唤醒，否则接收器会报"没有设�
 | 双击 exe 只出来一个小浮窗 | 默认行为：启动固定进入浮窗（避免一开机就盖住桌面），当前在哪种壳不落盘 | 点浮窗右上角的"打开主界面"，或在托盘菜单点"打开主界面"；主界面右上角也有"切换为浮窗模式"的按钮 |
 | 浮窗不见了 | 取消了置顶且被其它窗口盖住，或位置记住了屏幕外 | 现在启动时会自动校验保存的坐标：整个窗口都落在所有显示器之外（比如拔掉了副屏）就回到默认位置，无需手工删 `mini_pos` |
 | 想知道设备为什么离线 / 上次为什么崩 | release 版没有控制台，线程 panic 默认看不见 | 看 `%LOCALAPPDATA%\PeriphHub\log\periphhub.log`（启动、采集线程异常退出都会记录；超过 1 MB 自动滚动成 `.log.1`）。设备读取线程崩溃后面板会自动重建，60 秒内连崩 3 次才转离线提示 |
-| 托盘图标不见了 / 浮窗点 × 就退出 | 托盘创建失败，程序已回退主界面 | 看页面顶部红色提示条的原因；托盘依赖 explorer.exe，重启资源管理器后重新扫描 |
+| 托盘图标不见了，且提示托盘创建失败 | 托盘创建失败，程序已回退主界面 | 看页面顶部提示条的原因；浮窗 × 退出是正常行为。托盘依赖 explorer.exe，重启资源管理器后重新扫描 |
 | 编译报错找不到 `link.exe` | 缺 MSVC 生成工具 | 安装 Visual Studio Build Tools 的"C++ 桌面开发"工作负载，或 `rustup default stable-x86_64-pc-windows-msvc` 后重开终端 |
 | 界面字体是方块 | 系统缺 `simhei.ttf` / `msyh.ttc` | 装上黑体或微软雅黑（`C:\Windows\Fonts`），程序按这两个路径顺序加载中文字体 |
 
@@ -501,6 +505,6 @@ README.md           下载、功能、构建与发布说明
 LICENSE             MIT
 ```
 
-卸载/重置：程序不写系统目录、不装服务。删掉 exe 即卸载；想连配置一起清干净，
-删除 `%APPDATA%\PeriphHub` 目录，并在注册表里删掉
-`HKCU\Software\Microsoft\Windows\CurrentVersion\Run` 下的 `PeriphHub` 值（或先在设置里关掉自启动）。
+卸载/重置：便携版先在设置里关闭自启动，从托盘完全退出，再删除解压目录。
+需要清理配置和日志时，再删除 `%APPDATA%\PeriphHub` 与 `%LOCALAPPDATA%\PeriphHub`；报告先另存。
+安装版从 Windows“已安装的应用”卸载。回退或删除软件不会撤销已写入设备的参数。
