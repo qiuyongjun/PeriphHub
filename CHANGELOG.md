@@ -1,5 +1,36 @@
 # 更新日志
 
+## 未发布
+
+### 内部
+
+- 设备注册表升级到 schema 3：能力位从 Rust 布局常量搬到 `[device.caps]`，
+  两个协议的布局都改成命名数据表（`[[rapoo_layout]]` / `[[hidpp_layout]]`），
+  `hidpp::G304` 与 `rapoo::VT1_PRO` 常量退休。同一款鼠标的接收器与插线共用
+  一份布局，新增同协议型号不必再改 Rust。接入新协议族的流程见
+  [docs/protocol-onboarding.md](docs/protocol-onboarding.md)。
+- 雷柏布局的 `supported_ids` 与型号名声明删除：布局由注册表按 VID/PID 派发，
+  驱动打开时不再比对型号白名单，打开句柄也不再额外查询设备属性。
+- `write_verified` 在界面上有了落点：配置页页首提示"保存未验证"（写入已在
+  真机确认，但没有断电/重连证据）。此前这一档只体现在诊断报告的 `evidence`
+  字段里，用户看不出它与 `persist_verified` 的差别。
+- 回放的只读断言通用化为 `assert_read_only(protocol)`：判定"哪些帧算改设备"
+  的规则收进各协议模块（`rapoo::is_write_frame` / `hidpp::is_write_frame`），
+  新增协议族不必再写第三份断言。
+- 协议族边界重构：删掉 `Kind` 枚举，协议族只在 `driver::FAMILIES` 声明一次，
+  `Protocol` 改为「族 + 布局」组合；HID 集合从单值改成候选列表，按声明顺序
+  取第一个命中的集合（配置通道在第二个集合上的型号也能选中）。加新协议族
+  不必再在几处 match 里补行。
+- `Verification` 补齐五档：`read_verified`（只读，真机核对过读取值）与
+  `write_verified`（可写、但不宣称持久化）正式进入注册表，报告里的 `evidence`
+  字符串只新增取值，未改动既有含义。
+- 加载期新增校验：`caps` 声明写入但 `evidence` 不允许写、可写证据却没有声明
+  任何 `"rw"`、带驱动却一项都读不出来、能力位开了却没给范围，都会指到具体
+  条目报错。
+- `[device.limits]` 的项可以省略：只支持 DPI 的型号不必编造回报率/防抖/休眠/
+  LOD 的范围。省略仅在 `caps` 未开放对应能力时合法，界面按能力位本就不渲染
+  那些控件。
+
 ## 0.3.0-beta.4 — 2026-12-10
 
 可靠性边界：设备身份、短帧时序、跨屏位置与回放时钟。
