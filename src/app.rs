@@ -1356,9 +1356,14 @@ impl eframe::App for Panel {
         // 首次读取的时刻，按鼠标硬件键切档后不会跟着变。浮窗要显示这类值之前，
         // 必须先给它一个自己的轻量读取节奏，或者明确标成“上次读取值”，
         // 不能直接拿 `state.snap` 当当前值。
+        // 窗口失焦（切到别的应用/最小化）时把配置页降级成摘要节奏：用户
+        // 没在看，4 秒一次整扇区读取只会白白唤醒无线设备。重新获得焦点时
+        // `set_read_mode` 会发一次 Refresh，立刻把页面追上。
+        let window_focused = ctx.input(|i| i.focused);
         let read_mode = match (self.cfg.mode, &self.route) {
             (RunMode::Mini, _) => ReadMode::BatteryOnly,
-            (RunMode::Desktop, Route::Config(_)) => ReadMode::Full,
+            (RunMode::Desktop, Route::Config(_)) if window_focused => ReadMode::Full,
+            (RunMode::Desktop, Route::Config(_)) => ReadMode::Summary,
             (RunMode::Desktop, _) => ReadMode::Summary,
         };
         let focused = match &self.route {
