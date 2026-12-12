@@ -125,6 +125,15 @@ git push origin v0.3.0-beta.5
 推送 `v*` tag 后，GitHub Actions 会跑测试、构建、生成带校验和的 zip 并创建 Release。
 本地手动打包：`pwsh scripts/package.ps1`（产物在 `dist\`，加 `-SkipBuild` 可复用已有构建）。
 
+发布前在本机接上已验证设备，先跑一次只读冒烟；它只枚举和读取，不写设备：
+
+```powershell
+pwsh scripts/smoke.ps1 -RequiredFields dpi,polling_hz
+```
+
+脚本自动选第一台可写设备，字段缺失、`failed` 或必需字段 `unknown` 都会非零退出；
+`-Diagnose` 可指定已解压的 `PeriphHubDiagnose.exe`，没有设备时用 `-AllowNoDevice` 跳过。
+
 > tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.5` ↔ `version = "0.3.0-beta.5"`），否则工作流会失败。
 
 ## 许可证
