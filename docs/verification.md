@@ -174,17 +174,22 @@ PeriphHubDiagnose -- inspect --device 1`。
   与中断读取同一根截止时间上），回退它不会绕过超时；strict 现在只拦
   同步发送回退（`HidD_SetOutputReport` 无超时）。这是本次唯一的行为变更，
   写入路径与能力位未改动。
+- **范围更正**：本节的“修复后”结果对应提交 `f07b534`。同日 18:30 的
+  beta.5 冻结提交 `2a47cbc` 随后引入短应答回归；冻结代码的同一命令重新
+  超时。回归与修复见文末“修复 beta.5 短应答回归（真机）”。
 
 ## 2026-12-12：可靠性边界补齐（代码侧，**未执行真机验证**）
 
 环境：未接设备；`cargo test --lib` 284 项通过、1 项真机枚举测试
 （`enumerates_the_captured_hardware`）忽略，`cargo clippy --all-targets` 干净。
 
-- **短应答不再补零。** 控制端点读取改为按 `DeviceIoControl` /
+- **短应答不再补零。** 控制端点读取按 `DeviceIoControl` /
   `GetOverlappedResult` 返回的实际字节数截取；此前用预分配的全长缓冲区裁剪，
-  短帧被补零成 32 字节"合法帧"。回归用例：
-  `short_control_reply_is_rejected_instead_of_zero_padded`、
-  `oversized_control_reply_without_report_id_is_dropped`。
+  短帧被补零成 32 字节"合法帧"。短帧的完整性由协议层按本次请求所需长度
+  判定（见文末修复记录）。回归用例：
+  `short_control_reply_keeps_its_actual_length`、
+  `oversized_control_reply_without_report_id_is_dropped`、
+  `short_complete_reply_is_accepted_and_padded`。
 - **未确认写入的暂存残留。** 雷柏协议没有撤销命令，失败批次的字节会留在
   设备暂存区里，等下一次 `0xA3` 一起落盘。驱动现在记住这些块，下一批写入前
   先读实际值覆盖它们再提交；回归用例
@@ -241,3 +246,68 @@ Release 构建预计耗时较长，按项目规则跳过。未生成 beta.5 可�
 SHA256 与已检查的 Release 程序一致；两份产物的 SHA256SUMS 均核对通过。
 安装器的数字资源版本为 `0.3.0.0`，产品版本为 `0.3.0-beta.5`。
 未执行实际安装或真机读写；本地构建与打包完成，未推送或创建 GitHub Release。
+
+## 2026-12-12：修复 beta.5 短应答回归（真机）
+
+环境：Windows 10.0.19045，VT1 Pro 有线 `24AE:4414`；命令
+`PeriphHubDiagnose inspect --device 1`，全程只读。
+
+**回归 A/B：**
+
+- `f07b534` 构建：15 帧，`snapshot` 读到 7 档 DPI、回报率 500 Hz、LOD 2、
+  防抖 8/8、休眠 10 分钟；`battery` 为 `unknown`（有线模式既有结论）。
+- beta.5 冻结构建（`dea572c`，含 dist 里的便携包）：同一命令 `snapshot` /
+  `battery` 均 `unknown / 设备无响应（超时）`；轨迹只有 5 帧，设备实际返回的
+  8 字节应答 `01 00 00 00 02 00 01 FF` 被传输层按“不足 32 字节”丢弃。
+- 根因：`2a47cbc` 把控制端点读取改为按实际长度截取后，`normalize_reply` 仍要求
+  恰好 32 字节，短但完整的应答无法进入协议层。
+
+**修复后：**
+
+- 传输层只剥可选报告 ID 并挡超长帧；雷柏协议层按本次请求所需长度判定完整性
+  （读 `4 + len`、写 4、提交 2、电量 3），短但完整的应答补零到定长帧后接受。
+- 同一命令读到全部字段：7 档 DPI（400/800/1200/1600/3200/6400/26000）、
+  回报率 500 Hz、LOD 2、移动同步/直线/波纹均为 false、防抖 8/8、休眠 10 分钟；
+  `battery` 仍为 `unknown`（有线模式，不计失败）。
+- 轨迹 22 帧：7 条 8 字节应答标为 `short-ok`，对应 7 条补零后的 `accepted`
+  定长帧；24 字节 DPI 读仍要求至少 28 字节，没有被短帧放行。
+- 自动检查：`cargo test --lib` 288 项通过、0 失败、1 项真机枚举忽略；
+  `cargo clippy --all-targets -- -D warnings` 与 `cargo fmt --all --check` 通过。
+
+**未覆盖：** 本轮没有执行真机写入，写应答 4 字节、提交应答 2 字节的下限只有
+单测覆盖；其他雷柏型号的控制端点短应答长度需要用户反馈确认。
+
+## 2026-12-12：轮询节奏自适应（代码侧，未做真机计时）
+
+- 配置页窗口失焦/最小化时，当前设备从 4s 全量读降为摘要的 20s；重新聚焦时
+  `set_read_mode` 发一次只读 Refresh，worker 立即补读。
+- 电量心跳：读数连续 3 次不变后从 20s 退到 60s；设备明确不提供电量
+  （`battery()` 返回 `None`）时退到 5 分钟；读数变化或手动/聚焦刷新回到 20s。
+  配置页（`Full`）保持 20s。
+- Refresh 不再重建编辑器，避免窗口重新聚焦时覆盖用户尚未结算的编辑。
+- 自动测试：`battery_heartbeat_backs_off_only_while_the_value_is_stable`、
+  `battery_handler_applies_the_heartbeat_backoff`、
+  `entering_full_mode_requests_an_immediate_refresh`；`cargo clippy` 与
+  `cargo fmt --check` 通过。
+- **未验证**：真实设备上的唤醒次数与耗电变化、GUI 失焦/聚焦的刷新时延。
+  建议在 VT1 Pro / G304 上各观察 10 分钟，并记录配置页失焦前后 HID 读取次数；
+  当前没有内置计数器，可用系统 ETW 或逻辑分析仪，或临时加诊断日志。
+
+## 2026-12-12：0.3.0-beta.6 构建、打包与冒烟
+
+环境：Windows 10.0.19045，VT1 Pro 有线 `24AE:4414`；源码基线 `de71fe8`
+（`release: 0.3.0-beta.6`）。
+
+- `cargo build --release --locked`：成功，3 分 06 秒；两份程序的
+  FileVersion / ProductVersion 均为 `0.3.0-beta.6`。
+- `pwsh scripts/package.ps1 -SkipBuild`：成功；生成
+  `PeriphHub-v0.3.0-beta.6-win-x64.zip` 与 `-setup.exe`。
+  SHA256：zip `6bd5f8c3...1c3d8b2`，setup `d85b8a69...f87ce4d32b`。
+- `pwsh scripts/smoke.ps1 -RequiredFields dpi,polling_hz`（release 产物）：
+  PASS，9/10 读取 ok，`battery` unknown 按允许项处理，trace 22 帧、
+  dropped=0。
+- 解压便携包后用包内 `PeriphHubDiagnose.exe` 再跑同一冒烟：PASS。
+- 未推送 tag、未创建 GitHub Release；`v0.3.0-beta.6` tag 待确认后创建。
+- **工作树提醒**：`dist` 里仍有并行工作的 beta.7 产物和旧的 beta.6 source
+  归档（19:47–21:12）。本次未改动 beta.7；旧 beta.6 source 归档不是由
+  `de71fe8` 生成，发布前需要重新导出，避免源码包与构建包不一致。

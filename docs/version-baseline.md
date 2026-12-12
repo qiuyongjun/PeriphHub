@@ -40,6 +40,11 @@ pwsh scripts/smoke.ps1 -RequiredFields dpi,polling_hz
 产物和校验和写入 `dist/`；具体提交、哈希与冒烟结果见
 [verification.md](verification.md) 的 2026-12-12 段。
 
+本次已验证：release 两份程序嵌入版本为 `0.3.0-beta.6`；便携包冒烟 PASS。
+zip SHA256 `6bd5f8c3...1c3d8b2`，setup `d85b8a69...f87ce4d32b`。
+尚未推送 tag 或创建 GitHub Release；`dist` 里旧的 beta.6 source 归档需要
+从基线提交重新导出。
+
 ## 回退与下一批
 
 本地 Git tag `v0.3.0-beta.6` 指向冻结提交（待打）；beta.5 保留为历史，
