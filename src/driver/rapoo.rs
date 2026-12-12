@@ -188,6 +188,24 @@ impl Reply {
     fn retriable(self) -> bool {
         matches!(self, Reply::Read | Reply::Battery)
     }
+
+    /// 本次应答至少要有多少字节，才覆盖了协议层真正会读的字段。
+    ///
+    /// 控制端点只返回实际写出的字节：4 字节读的完整应答可能只有 8 字节，
+    /// 提交应答只有 `01 7d`。这里按请求类型给出下限，`xfer` 用它区分
+    /// “短但完整”和“短到缺数据”，避免把补零后的 0 当成未请求的配置。
+    fn need(self, len: usize) -> usize {
+        match self {
+            // 状态头 4 字节 + 本次请求的数据长度。
+            Self::Read => 4 + len,
+            // 写应答 `01 <ack> 00 00`。
+            Self::Write => 4,
+            // 提交应答 `01 <ack>`。
+            Self::Commit => 2,
+            // 电量应答至少有连接 flag 与百分比两个字节。
+            Self::Battery => 3,
+        }
+    }
 }
 
 /// 判断一条读应答是否算新应答：内容与上一条不同，或请求本身是上一次
@@ -382,13 +400,26 @@ impl Rapoo {
                     }
                     Err(e) => return Err(ReadFailure::Failed(e)),
                 };
-                let resp = match <[u8; 32]>::try_from(resp) {
-                    Ok(resp) => resp,
-                    Err(short) => {
-                        crate::driver::trace::push_in(&short, "short");
-                        continue;
-                    }
-                };
+                // 控制端点只回实际写出的字节，短帧也可能已经完整：4 字节
+                // 读的应答是 8 字节，提交应答只有 `01 7d`。先按本次请求
+                // 真正需要的长度判定，再补零到协议定长帧；补出来的 0 只
+                // 位于请求范围之外，不会被当成配置。
+                let need = reply.need(len);
+                if resp.len() < need {
+                    crate::driver::trace::push_in(&resp, "short");
+                    continue;
+                }
+                if resp.len() > REPORT_LEN {
+                    crate::driver::trace::push_in(&resp, "malformed");
+                    continue;
+                }
+                let mut full = [0u8; REPORT_LEN];
+                full[..resp.len()].copy_from_slice(&resp);
+                if resp.len() < REPORT_LEN {
+                    // 保留原始短帧的证据；协议层看到的是补零后的定长帧。
+                    crate::driver::trace::push_in(&resp, "short-ok");
+                }
+                let resp = full;
                 match resp[0] {
                     1 => {
                         // A stale answer repeats the previous response byte
@@ -1104,6 +1135,18 @@ mod tests {
         assert!(!Reply::Write.accepts(&r, vt1()));
     }
 
+    /// 应答完整性下限：读必须覆盖状态头与本次数据，写/提交/电量只要求
+    /// 协议真正会读的字段。控制端点的短但完整应答靠它放行。
+    #[test]
+    fn reply_need_covers_the_requested_data() {
+        assert_eq!(Reply::Read.need(1), 5);
+        assert_eq!(Reply::Read.need(4), 8);
+        assert_eq!(Reply::Read.need(24), 28);
+        assert_eq!(Reply::Write.need(4), 4);
+        assert_eq!(Reply::Commit.need(0), 2);
+        assert_eq!(Reply::Battery.need(0), 3);
+    }
+
     // ---- 合批与写入校验的假设备 -------------------------------------------
 
     use super::super::transport::SendError;
@@ -1320,6 +1363,30 @@ mod tests {
         assert!(!snap.line_corr && !snap.wave_corr);
 
         assert_eq!(dev.read_only_battery().expect("回放电量"), Some(71));
+        assert_eq!(log.sent().len(), expected, "回放表必须恰好用完");
+        log.assert_read_only(vt1_spec().protocol);
+    }
+
+    /// 控制端点只回 8 字节：4 字节读要接受短但完整的应答，24 字节 DPI
+    /// 读仍要求 32 字节；回放结果必须与整帧会话一致。
+    #[test]
+    fn replay_control_endpoint_short_replies_match_the_snapshot() {
+        let (transport, log) = crate::driver::replay::ReplayTransport::from_fixture(
+            "rapoo/vt1-pro/wired/read_config_short.json",
+        );
+        let expected = transport.expected_requests();
+        let mut dev = rapood_with_io(Box::new(transport));
+
+        let snap = dev.read_only_snapshot().expect("短应答回放快照");
+        assert_eq!(snap.polling_hz, 500, "8 字节应答里的 02 00 01 FF");
+        assert_eq!(snap.lod, 2);
+        assert_eq!(snap.stage_count, 7);
+        assert_eq!(snap.stage_active, 3);
+        assert_eq!(snap.dpi, vec![400, 800, 1200, 1600, 3200, 6400, 26000]);
+        assert_eq!((snap.debounce_press, snap.debounce_release), (8, 8));
+        assert_eq!(snap.sleep_min, 10);
+        assert!(!snap.motion && !snap.line_corr && !snap.wave_corr);
+
         assert_eq!(log.sent().len(), expected, "回放表必须恰好用完");
         log.assert_read_only(vt1_spec().protocol);
     }
@@ -1787,5 +1854,63 @@ mod tests {
             .find(|f| f.dir == "in")
             .and_then(|f| f.outcome);
         assert_eq!(outcome, Some("error"));
+    }
+
+    /// 控制端点只回实际写出的字节：4 字节读的完整应答可能只有 8 字节。
+    /// 协议层按本次请求的长度放行并补零，轨迹同时保留原始短帧与补零后的
+    /// 接受帧，维护者能看出设备实际返回了多长。
+    #[test]
+    fn short_complete_reply_is_accepted_and_padded() {
+        crate::driver::trace::begin();
+        let mut dev = rapood_with_io(Box::new(ScriptIo(vec![Some(vec![
+            1, 0, 0, 0, 0xAA, 0, 0, 0,
+        ])])));
+
+        assert_eq!(dev.read(vt1().poll_addr, 1).unwrap(), vec![0xAA]);
+
+        let (frames, _) = crate::driver::trace::take();
+        let incoming: Vec<_> = frames.iter().filter(|f| f.dir == "in").collect();
+        let outcomes: Vec<_> = incoming
+            .iter()
+            .map(|f| f.outcome.expect("接收帧必须有处理结果"))
+            .collect();
+        assert_eq!(outcomes, ["short-ok", "accepted"]);
+        assert_eq!(
+            incoming[0].hex.split_whitespace().count(),
+            8,
+            "原始短帧保留实际长度"
+        );
+        assert_eq!(
+            incoming[1].hex.split_whitespace().count(),
+            REPORT_LEN,
+            "接受帧是补零后的定长帧"
+        );
+    }
+
+    /// 长读必须等到覆盖请求长度的应答：8 字节短帧不能满足 24 字节 DPI
+    /// 读，不能被补零后当成完整配置（否则读-改-写会写坏没有编辑的档位）。
+    #[test]
+    fn short_reply_that_misses_a_long_read_is_not_used() {
+        crate::driver::trace::begin();
+        let mut full = vec![0u8; REPORT_LEN];
+        full[0] = 1;
+        for i in 0..24 {
+            full[4 + i] = 0x40 + i as u8;
+        }
+        let mut dev = rapood_with_io(Box::new(ScriptIo(vec![
+            Some(vec![1, 0, 0, 0, 0xFF, 0, 0, 0]),
+            Some(full),
+        ])));
+
+        let dpi = dev.read(vt1().dpi_x_addr, 24).expect("长读应等到完整应答");
+        assert_eq!(dpi, (0x40..=0x57).collect::<Vec<u8>>());
+
+        let (frames, _) = crate::driver::trace::take();
+        let outcomes: Vec<_> = frames
+            .iter()
+            .filter(|f| f.dir == "in")
+            .map(|f| f.outcome.expect("接收帧必须有处理结果"))
+            .collect();
+        assert_eq!(outcomes, ["short", "accepted"], "8 字节短帧必须被拒绝");
     }
 }

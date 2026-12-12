@@ -76,9 +76,11 @@ tests/fixtures/
 
 - 一条 `out` 开始一次 `exchange`，紧随其后的 `in` 都算它的 `responses`；
   下一条 `out` 开新条目。
-- 只有 `outcome = "accepted"` 的 `in` 才能写进正常回放用例；`short` /
-  `late` / `stale` / `busy` / `error` / `other-device` / `malformed` 用来
-  解释现场，要复现异常时另建 `synthetic` fixture。
+- 只有 `outcome = "accepted"` 或 `short-ok` 的 `in` 才能写进正常回放用例；
+  `short` / `late` / `stale` / `busy` / `error` / `other-device` / `malformed`
+  用来解释现场，要复现异常时另建 `synthetic` fixture。`short-ok` 表示短于
+  协议定长帧但已覆盖本次请求所需数据：写 fixture 时保留原始短帧，不要用
+  后面补零成定长的 `accepted` 帧（那是协议层的视图，不是设备实际返回）。
 - `delay_ms` = 第一条应答的 `at_ms` 减去请求的 `at_ms`；没有应答就写空数组。
 - 帧里的十六进制已经是大写、空格分隔，和本文件格式一致，不需要重排。
 - `trace.dropped` 不为 0 时前面的帧已经缺失，只能截取后半段，并在

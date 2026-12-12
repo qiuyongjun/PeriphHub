@@ -581,8 +581,9 @@ fn probe_budget(left: Duration) -> Option<Duration> {
 /// 只取 `returned` 个字节——缓冲区是预先分配的全长零填充，`IOCTL` 实际
 /// 只写了前 `returned` 字节。按缓冲区长裁会把设备返回的短帧补零成一条
 /// 完整应答，协议层会把补出来的 0 当成真实配置（例如休眠 = 0），随后
-/// 的读-改-写就把没编辑过的字段写坏。短帧必须留给 `normalize_reply`
-/// 按长度拒绝，并在诊断轨迹里标成 `short`。
+/// 的读-改-写就把没编辑过的字段写坏。短帧保持实际长度交给协议层：由
+/// 它按本次请求所需的数据长度判定是否完整，补齐也只能发生在协议层
+/// 确认所需字节已经到齐之后。
 fn control_payload(buf: &[u8], report_id: u8, returned: usize) -> Vec<u8> {
     let raw = &buf[..returned.min(buf.len())];
     let start = usize::from(raw.first() == Some(&report_id));
@@ -592,7 +593,9 @@ fn control_payload(buf: &[u8], report_id: u8, returned: usize) -> Vec<u8> {
 /// 把 `ReadFile` 的原始帧归一到协议层的应答格式。
 ///
 /// Rapoo 的应答是 32 字节、状态在首字节；带报告 ID 的集合会让 `ReadFile`
-/// 多返回一个 ID 前缀字节。两种长度都接受，其余长度不是本通道的应答。
+/// 多返回一个 ID 前缀字节。这里只负责剥掉可选的报告 ID 并挡住超长帧；
+/// 短帧保持实际长度交给协议层——控制端点只返回实际写出的字节，4 字节
+/// 读的完整应答可能就是 8 字节，不能在这里按定长判死。
 fn normalize_reply(frame: Vec<u8>, report_id: u8, report_len: usize) -> Option<Vec<u8>> {
     let frame = if frame.len() == report_len + 1 {
         // 只有报告 ID 匹配才是本通道的应答；同集合其它输入报告不能剥掉
@@ -602,21 +605,13 @@ fn normalize_reply(frame: Vec<u8>, report_id: u8, report_len: usize) -> Option<V
             return None;
         }
         frame[1..].to_vec()
+    } else if frame.len() > report_len {
+        // 超长帧不可能是本通道的定长应答；保留证据后丢弃。
+        crate::driver::trace::push_in(&frame, "malformed");
+        return None;
     } else {
         frame
     };
-    if frame.len() != report_len {
-        // 被过滤掉的帧同样要留证据：短帧和长度异常是“设备没反应”的常见原因。
-        crate::driver::trace::push_in(
-            &frame,
-            if frame.len() < report_len {
-                "short"
-            } else {
-                "malformed"
-            },
-        );
-        return None;
-    }
     Some(frame)
 }
 
@@ -838,9 +833,10 @@ impl BlockingHid {
         Self::with_mode(path, report_id, report_len, false)
     }
 
-    /// 只读诊断会话：集合不支持 overlapped 读取时直接失败，而不是切到
-    /// 控制端点读取。`PERIPHHUB_RAPOO_LEGACY_READ` 是真机排查用的运行期
-    /// 开关，诊断路径忽略它。
+    /// 只读诊断会话：发送不切换到同步 `HidD_SetOutputReport`（没有超时）；
+    /// 读取仍允许切到带超时的控制端点回退，两者共用同一个截止时间。
+    /// `PERIPHHUB_RAPOO_LEGACY_READ` 是真机排查用的运行期开关，诊断路径
+    /// 忽略它。
     pub(crate) fn open_strict(
         path: &[u16],
         report_id: u8,
@@ -960,12 +956,14 @@ mod tests {
         assert_eq!(&reply[..2], &[1, 0x7D]);
     }
 
-    /// 长度不符的帧（其他输入报告）不能当成应答。
+    /// 超长帧不能当成应答；短帧保持原长交给协议层判定完整性。
     #[test]
-    fn frames_of_other_lengths_are_rejected() {
+    fn oversized_frames_are_rejected_and_short_frames_pass() {
+        let short = vec![1u8, 0, 0, 0, 2, 0, 1, 0xFF];
         assert_eq!(
-            normalize_reply(vec![0u8; REPORT_LEN - 1], REPORT_ID, REPORT_LEN),
-            None
+            normalize_reply(short.clone(), REPORT_ID, REPORT_LEN),
+            Some(short),
+            "短帧由协议层按请求长度判定，传输层不补零也不丢弃"
         );
         assert_eq!(
             normalize_reply(vec![0u8; REPORT_LEN + 2], REPORT_ID, REPORT_LEN),
@@ -984,12 +982,12 @@ mod tests {
         assert_eq!(normalize_reply(raw, REPORT_ID, REPORT_LEN), None);
     }
 
-    /// 被过滤的短帧和异报告 ID 帧也要进诊断轨迹，标明处理结果。
+    /// 被过滤的超长帧和异报告 ID 帧也要进诊断轨迹，标明处理结果。
     #[test]
     fn rejected_frames_are_traced() {
         crate::driver::trace::begin();
         assert_eq!(
-            normalize_reply(vec![0u8; REPORT_LEN - 1], REPORT_ID, REPORT_LEN),
+            normalize_reply(vec![0u8; REPORT_LEN + 2], REPORT_ID, REPORT_LEN),
             None
         );
         let mut other = vec![0u8; REPORT_LEN + 1];
@@ -998,7 +996,7 @@ mod tests {
 
         let (frames, _) = crate::driver::trace::take();
         let outcomes: Vec<_> = frames.iter().map(|f| f.outcome).collect();
-        assert_eq!(outcomes, [Some("short"), Some("other-device")]);
+        assert_eq!(outcomes, [Some("malformed"), Some("other-device")]);
     }
 
     /// 控制端点返回时报告 ID 有时还在首字节、有时已被 HID 栈剥掉；
@@ -1022,22 +1020,19 @@ mod tests {
     }
 
     /// 缓冲区的尾部是预先分配的零；设备只写了前几个字节时必须按实际长度
-    /// 截取。补零会造出一条"合法"的定长帧，把补出来的 0 当成休眠/回报率
-    /// 等真实配置，紧接着的读-改-写就把没编辑过的字段写坏。
+    /// 截取。补齐只能发生在协议层确认本次请求所需字节到齐之后，传输层
+    /// 不能把补出来的 0 当成真实配置。
     #[test]
-    fn short_control_reply_is_rejected_instead_of_zero_padded() {
-        crate::driver::trace::begin();
+    fn short_control_reply_keeps_its_actual_length() {
         let mut raw = vec![0u8; REPORT_LEN + 1];
         raw[..6].copy_from_slice(&[REPORT_ID, 1, 0x7D, 0xAA, 0xBB, 0xCC]);
         let reply = control_payload(&raw, REPORT_ID, 6);
         assert_eq!(reply, [1, 0x7D, 0xAA, 0xBB, 0xCC], "短帧必须保持实际长度");
         assert_eq!(
-            normalize_reply(reply, REPORT_ID, REPORT_LEN),
-            None,
-            "短帧不能补零成完整应答"
+            normalize_reply(reply.clone(), REPORT_ID, REPORT_LEN),
+            Some(reply),
+            "传输层不做协议长度判定，交给 Rapoo 按本次请求长度校验"
         );
-        let (frames, _) = crate::driver::trace::take();
-        assert_eq!(frames[0].outcome, Some("short"));
     }
 
     /// 不带报告 ID 又填满整条缓冲区的帧：首字节不是本通道的报告 ID，

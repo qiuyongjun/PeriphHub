@@ -13,7 +13,9 @@
 //! * 设备实例编号（Unit UUID）按 [`redact_id`] 登记的字节模式脱敏：报告会
 //!   贴进公开 issue，这个编号能关联到具体硬件，不能原样带出去；
 //! * 应答帧在过滤前记录，并标注 `accepted` / `stale` / `late` / `short` /
-//!   `busy` / `error` / `other-device` / `malformed`，异常帧不会被静默丢掉；
+//!   `short-ok` / `busy` / `error` / `other-device` / `malformed`，异常帧
+//!   不会被静默丢掉；`short-ok` 表示短于协议定长帧但已覆盖本次请求所需
+//!   数据、已补零后继续按状态判定（后续仍可能是 `stale`/`busy`/`error`）；
 //! * 容量固定，超出后丢最早的帧并计数，报告里会说明丢了多少。
 
 use std::cell::RefCell;
@@ -39,7 +41,8 @@ pub(crate) struct Frame {
     /// 设备实例编号已按 [`MASK`] 替换。
     pub hex: String,
     /// 接收帧的处理结果：`accepted` / `stale` / `late` / `short` /
-    /// `busy` / `error` / `other-device` / `malformed`。请求帧为 `None`。
+    /// `short-ok` / `busy` / `error` / `other-device` / `malformed`。
+    /// 请求帧为 `None`。
     pub outcome: Option<&'static str>,
 }
 
