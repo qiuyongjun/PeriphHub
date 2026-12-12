@@ -2,6 +2,15 @@
 
 ## 未发布
 
+### 修复
+
+- 只读诊断不再拒绝控制端点读取：此前 strict 会话同时关掉了读取回退，只暴露
+  控制端点的设备（本机 VT1 Pro 有线即是一例）`inspect` 只能拿到
+  `unknown / 设备无响应`。控制端点读取挂在与中断读取同一根截止时间上，回退
+  它并不会绕过超时；strict 现在只拦同步发送回退（`HidD_SetOutputReport`
+  没有超时）。写入路径与能力位未改动，真机记录见
+  [docs/verification.md](docs/verification.md)。
+
 ### 内部
 
 - 设备注册表升级到 schema 3：能力位从 Rust 布局常量搬到 `[device.caps]`，

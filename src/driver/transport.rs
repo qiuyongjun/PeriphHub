@@ -677,11 +677,14 @@ pub(crate) struct BlockingHid {
 ///
 /// 探测必须在中断读取**之前**预留预算：中断读取会吃满传入的时限，
 /// 等它超时再探测只剩取消宽限，达不到控制读取需要的最小窗口。
+///
+/// 只读诊断也走这套：控制端点读取挂在与中断读取同一根截止时间上
+/// （`IOCTL_HID_GET_INPUT_REPORT` + overlapped 事件），回退它不会绕过超时。
+/// strict 只拦**发送**回退——`HidD_SetOutputReport` 是同步 IOCTL、没有超时，
+/// 设备异常时会把整个查询挂住。
 struct ProbeState {
     /// 已永久切到控制端点，不再读中断端点。
     fallback: bool,
-    /// 只读诊断会话：不允许回退到控制端点读取。
-    strict: bool,
     /// 连续无数据次数，用于提示“可能只支持控制端点”。
     timeouts: u32,
     /// 上一次控制端点探测的时刻；失败后冷却一段时间再试。
@@ -690,10 +693,9 @@ struct ProbeState {
 }
 
 impl ProbeState {
-    fn new(strict: bool, fallback: bool) -> Self {
+    fn new(fallback: bool) -> Self {
         Self {
             fallback,
-            strict,
             timeouts: 0,
             last_probe: None,
             hinted: false,
@@ -704,9 +706,7 @@ impl ProbeState {
         self.timeouts = self.timeouts.saturating_add(1);
         if self.timeouts >= 5 && !self.hinted {
             self.hinted = true;
-            if self.strict {
-                crate::log::line("WARN", "只读诊断连续读取超时，已停止；不会回退到控制端点");
-            } else if self.fallback {
+            if self.fallback {
                 crate::log::line("WARN", "控制端点连续读取超时；设备可能休眠，保持在线重试");
             } else {
                 crate::log::line(
@@ -719,7 +719,7 @@ impl ProbeState {
 
     /// 达到探测条件时返回本次应预留的探测预算。
     fn due_budget(&self, left: Duration) -> Option<Duration> {
-        if self.strict || self.fallback || self.timeouts < CONTROL_PROBE_AFTER {
+        if self.fallback || self.timeouts < CONTROL_PROBE_AFTER {
             return None;
         }
         if self
@@ -800,9 +800,6 @@ where
             }
             Err(e) => {
                 if e.unsupported {
-                    if state.strict {
-                        return Err("该集合不支持带超时的读取，只读诊断不回退到控制端点".into());
-                    }
                     state.fallback = true;
                     crate::log::line(
                         "WARN",
@@ -870,7 +867,7 @@ impl BlockingHid {
             report_len,
             path: path.to_vec(),
             control: None,
-            probe: ProbeState::new(strict, fallback),
+            probe: ProbeState::new(fallback),
         })
     }
 }
@@ -1037,10 +1034,9 @@ mod tests {
         assert_eq!(budget(450), Some(std::time::Duration::from_millis(150)));
     }
 
-    fn probe_state(strict: bool, timeouts: u32) -> ProbeState {
+    fn probe_state(timeouts: u32) -> ProbeState {
         ProbeState {
             fallback: false,
-            strict,
             timeouts,
             last_probe: None,
             hinted: true,
@@ -1051,7 +1047,7 @@ mod tests {
     /// 超时再探只剩取消宽限，自动回退永远不会触发。探测成功后永久切换。
     #[test]
     fn consecutive_timeouts_probe_before_interrupt_and_switch() {
-        let mut state = probe_state(false, 0);
+        let mut state = probe_state(0);
         for _ in 0..CONTROL_PROBE_AFTER {
             let reply = read_with_fallback(
                 &mut state,
@@ -1106,7 +1102,7 @@ mod tests {
     /// 拿到的是扣除探测时间后的剩余预算。
     #[test]
     fn failed_probe_cools_down_before_retry() {
-        let mut state = probe_state(false, CONTROL_PROBE_AFTER);
+        let mut state = probe_state(CONTROL_PROBE_AFTER);
         let mut probes = 0;
         let interrupt_budget = std::cell::Cell::new(None);
         let run = |state: &mut ProbeState, probes: &mut u32| {
@@ -1140,27 +1136,10 @@ mod tests {
         assert_eq!(probes, 2, "冷却结束后应再次探测");
     }
 
-    /// 只读诊断会话即使连续超时也不能探测控制端点。
-    #[test]
-    fn strict_sessions_never_probe() {
-        let mut state = probe_state(true, 10);
-        let reply = read_with_fallback(
-            &mut state,
-            REPORT_ID,
-            REPORT_LEN,
-            Duration::from_millis(450),
-            |_| Ok(None),
-            |_| panic!("只读诊断会话不应探测控制端点"),
-        )
-        .unwrap();
-        assert_eq!(reply, None);
-        assert!(!state.fallback);
-    }
-
     /// 集合明确不支持 overlapped 读取时立即切换，不需要等连续超时。
     #[test]
     fn unsupported_interrupt_read_switches_immediately() {
-        let mut state = probe_state(false, 0);
+        let mut state = probe_state(0);
         let frame = vec![0u8; REPORT_LEN];
         let reply = read_with_fallback(
             &mut state,
@@ -1178,26 +1157,5 @@ mod tests {
         .unwrap();
         assert_eq!(reply, Some(frame));
         assert!(state.fallback);
-    }
-
-    /// 只读诊断会话对“不支持”仍然直接失败，不回退。
-    #[test]
-    fn strict_sessions_reject_unsupported_reads() {
-        let mut state = probe_state(true, 0);
-        let err = read_with_fallback(
-            &mut state,
-            REPORT_ID,
-            REPORT_LEN,
-            Duration::from_millis(450),
-            |_| {
-                Err(ReadError {
-                    message: "不支持".into(),
-                    unsupported: true,
-                })
-            },
-            |_| panic!("只读诊断会话不应回退到控制端点"),
-        )
-        .unwrap_err();
-        assert!(err.contains("只读诊断"), "{err}");
     }
 }
