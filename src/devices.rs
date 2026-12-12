@@ -330,6 +330,9 @@ pub struct Entry {
 /// 启动新 worker。
 struct RetiredWorker {
     id: DeviceId,
+    /// 旧线程打开过的 HID 路径。设备 id 来自 container id，枚举时可能回退成
+    /// 父节点 id，同一个物理接口会因此换一个 id；路径不会变，两个线索都要留。
+    path: Option<Vec<u16>>,
     join: std::thread::JoinHandle<()>,
     /// 旧线程仍持有的写入计数。退出统计必须把它算进去，否则正在写
     /// EEPROM 的被替换线程会被当成空闲，只等 1.5 秒就结束进程。
@@ -2108,15 +2111,29 @@ impl DeviceManager {
         entry.tx = None;
         entry.rx = None;
         let busy = entry.busy.take();
+        let path = entry.path.clone();
         if let Some(join) = entry.join.take() {
             self.retired.push(RetiredWorker {
                 id: entry.info.id.clone(),
+                path,
                 join,
                 busy,
                 since: Instant::now(),
                 warned: false,
             });
         }
+    }
+
+    /// 这个条目是不是被回收线程占着的那台设备。
+    ///
+    /// id 未必稳定：container 信息缺失时同一接口会回退成父节点 id。HID 路径
+    /// 是物理接口，一旦相同就一定是同一台设备，必须等旧线程退出才接管。
+    fn is_retired_interface(entry: &Entry, r: &RetiredWorker) -> bool {
+        entry.info.id == r.id
+            || matches!(
+                (entry.path.as_deref(), r.path.as_deref()),
+                (Some(a), Some(b)) if a == b
+            )
     }
 
     /// 回收已经结束的旧线程，并启动因此被推迟的 worker。
@@ -2137,7 +2154,7 @@ impl DeviceManager {
                 if let Some(entry) = self
                     .entries
                     .iter_mut()
-                    .find(|e| e.info.id == r.id && e.needs_start)
+                    .find(|e| e.needs_start && Self::is_retired_interface(e, &r))
                 {
                     // 旧线程可能卡在没有超时的同步发送里。新 worker 不能
                     // 与它同时打开设备，只能明确告诉用户如何恢复。
@@ -2158,12 +2175,17 @@ impl DeviceManager {
         }
         let ctx = self.ctx.clone();
         for r in finished {
+            // 先算目标下标：`join` 会移走句柄，之后不能再借 `r`。
+            let target = self
+                .entries
+                .iter()
+                .position(|e| Self::is_retired_interface(e, &r));
             let _ = r.join.join();
-            if let Some(entry) = self.entries.iter_mut().find(|e| e.info.id == r.id) {
-                if entry.needs_start && entry.tx.is_none() {
-                    let read_mode = entry.read_mode.clone();
-                    start_worker(entry, &ctx, &read_mode);
-                }
+            let Some(i) = target else { continue };
+            let entry = &mut self.entries[i];
+            if entry.needs_start && entry.tx.is_none() {
+                let read_mode = entry.read_mode.clone();
+                start_worker(entry, &ctx, &read_mode);
             }
         }
         true
@@ -2421,10 +2443,20 @@ impl DeviceManager {
         }
         // 必须在 retire 之后取快照：同一轮里刚被替换的 worker 也要算进
         // “尚未退出”，否则新条目会立刻打开设备，与旧线程重叠。
-        let retired_ids: Vec<DeviceId> = self.retired.iter().map(|r| r.id.clone()).collect();
+        let retired: Vec<(DeviceId, Option<Vec<u16>>)> = self
+            .retired
+            .iter()
+            .map(|r| (r.id.clone(), r.path.clone()))
+            .collect();
         // 旧线程可能还握着 EEPROM 写序列；即使是用户显式重扫也不能越过它
         // 直接打开新句柄。等 `reap_retired` 确认线程结束后再接管。
-        let blocked = |id: &DeviceId| retired_ids.contains(id);
+        // 除了 id 还要看 HID 路径：同一接口的 id 可能从 container 回退成
+        // 父节点 id，只看 id 会当场放进第二个采集线程。
+        let blocked = |id: &DeviceId, path: Option<&[u16]>| {
+            retired.iter().any(|(rid, rpath)| {
+                rid == id || matches!((rpath.as_deref(), path), (Some(a), Some(b)) if a == b)
+            })
+        };
         // 手动重扫是用户明确要求"再试一次"，把自愈计数清零。自愈次数用尽
         // 后 worker 已经被丢掉（tx/rx 为空），只清零不会恢复，必须真的
         // 重建线程；否则同 id/path 的设备会一直停在离线状态。
@@ -2444,7 +2476,7 @@ impl DeviceManager {
                 if !manual && e.restarts > MAX_RESTARTS {
                     continue;
                 }
-                if blocked(&e.info.id) {
+                if blocked(&e.info.id, e.path.as_deref()) {
                     // 旧线程还没退出：等 reap_retired 接续，避免两个句柄
                     // 同时访问同一台设备。只读设备没有 worker 可起。
                     e.needs_start = e.spec.is_some();
@@ -2470,7 +2502,7 @@ impl DeviceManager {
             let path = dev.path.clone();
             let id = DeviceId(Arc::from(dev.id));
             let read_mode = Arc::new(AtomicU8::new(self.mode_for(&id) as u8));
-            let deferred = blocked(&id);
+            let deferred = blocked(&id, Some(path.as_slice()));
             let mut worker: Option<WorkerParts> = None;
             let mut spawn_error: Option<String> = None;
             if let Some(spec) = spec {
@@ -3185,6 +3217,8 @@ mod tests {
         });
         manager.retired.push(RetiredWorker {
             id: DeviceId(Arc::from("c:abc")),
+            // 只读设备没有采集线程，也就没有路径；这条用例靠 id 命中。
+            path: None,
             join,
             busy: None,
             // 已经等了超过期限：旧实现会在这里强制重建。
@@ -3202,6 +3236,55 @@ mod tests {
         let entry = &manager.list()[0];
         assert!(entry.tx.is_none(), "旧线程退出前不能启动新 worker");
         assert!(entry.needs_start, "旧线程结束后要自动接续");
+
+        let _ = release_tx.send(());
+        for r in manager.retired.drain(..) {
+            let _ = r.join.join();
+        }
+    }
+
+    /// 同一个物理接口的 id 可能从 container id 回退成父节点 id（container
+    /// 信息缺失时）。只按 id 判断会当场放行第二个采集线程，两个线程同时
+    /// 打开同一路径、交错写 EEPROM。路径相同就必须继续等。
+    #[test]
+    fn identity_fallback_still_waits_for_the_old_worker() {
+        let mut manager = test_manager();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let join = std::thread::spawn(move || {
+            let _ = release_rx.recv();
+        });
+        let path = vec![0x5c, 0, 0];
+        manager.retired.push(RetiredWorker {
+            id: DeviceId(Arc::from("c:abc")),
+            path: Some(path.clone()),
+            join,
+            busy: None,
+            since: Instant::now(),
+            warned: false,
+        });
+
+        let profile = crate::driver::profile(0x24AE, 0x1214).expect("VT1 接收器");
+        let mut dev = found_device("parent:receiver", "VT1 Pro", ConnectionType::Wireless24G);
+        dev.path = path;
+        dev.vid = 0x24AE;
+        dev.pid = 0x1214;
+        dev.driver = profile.driver;
+        manager.reconcile(vec![dev], true);
+
+        let entry = &manager.list()[0];
+        assert_ne!(
+            entry.info.id, manager.retired[0].id,
+            "这条用例要求 id 已经变了"
+        );
+        assert!(
+            entry.tx.is_none(),
+            "同一路径的旧线程退出前不能启动新 worker"
+        );
+        assert!(entry.needs_start, "旧线程结束后要自动接续");
+        assert!(
+            DeviceManager::is_retired_interface(entry, &manager.retired[0]),
+            "回收结束时必须能找回这个条目并接续"
+        );
 
         let _ = release_tx.send(());
         for r in manager.retired.drain(..) {

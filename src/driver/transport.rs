@@ -404,7 +404,7 @@ impl OverlappedHid {
                 return Ok(Some(control_payload(
                     &pending.buf,
                     report_id,
-                    self.report_len - 1,
+                    bytes as usize,
                 )));
             }
             let code = GetLastError();
@@ -418,7 +418,7 @@ impl OverlappedHid {
                 return Ok(Some(control_payload(
                     &pending.buf,
                     report_id,
-                    self.report_len - 1,
+                    bytes as usize,
                 )));
             }
             // 和 ReadFile 一样：取消后必须确认 IO 真正结束，缓冲才能释放。
@@ -431,7 +431,7 @@ impl OverlappedHid {
                 return Ok(Some(control_payload(
                     &pending.buf,
                     report_id,
-                    self.report_len - 1,
+                    bytes as usize,
                 )));
             }
             if GetLastError() != ERROR_OPERATION_ABORTED {
@@ -576,11 +576,17 @@ fn probe_budget(left: Duration) -> Option<Duration> {
 }
 
 /// 控制端点返回的缓冲区：首字节可能是原样保留的报告 ID，也可能已经被
-/// HID 栈剥掉；两种都兼容，统一裁成协议层的定长帧。
-fn control_payload(buf: &[u8], report_id: u8, payload_len: usize) -> Vec<u8> {
-    let start = usize::from(buf.first() == Some(&report_id));
-    let end = (start + payload_len).min(buf.len());
-    buf[start..end].to_vec()
+/// HID 栈剥掉；两种都兼容。
+///
+/// 只取 `returned` 个字节——缓冲区是预先分配的全长零填充，`IOCTL` 实际
+/// 只写了前 `returned` 字节。按缓冲区长裁会把设备返回的短帧补零成一条
+/// 完整应答，协议层会把补出来的 0 当成真实配置（例如休眠 = 0），随后
+/// 的读-改-写就把没编辑过的字段写坏。短帧必须留给 `normalize_reply`
+/// 按长度拒绝，并在诊断轨迹里标成 `short`。
+fn control_payload(buf: &[u8], report_id: u8, returned: usize) -> Vec<u8> {
+    let raw = &buf[..returned.min(buf.len())];
+    let start = usize::from(raw.first() == Some(&report_id));
+    raw[start..].to_vec()
 }
 
 /// 把 `ReadFile` 的原始帧归一到协议层的应答格式。
@@ -1003,7 +1009,7 @@ mod tests {
         raw[0] = REPORT_ID;
         raw[1] = 1;
         raw[2] = 0x7D;
-        let reply = control_payload(&raw, REPORT_ID, REPORT_LEN);
+        let reply = control_payload(&raw, REPORT_ID, REPORT_LEN + 1);
         assert_eq!(reply.len(), REPORT_LEN);
         assert_eq!(&reply[..2], &[1, 0x7D]);
 
@@ -1013,6 +1019,40 @@ mod tests {
         let reply = control_payload(&raw, REPORT_ID, REPORT_LEN);
         assert_eq!(reply.len(), REPORT_LEN);
         assert_eq!(&reply[..2], &[1, 0x7D]);
+    }
+
+    /// 缓冲区的尾部是预先分配的零；设备只写了前几个字节时必须按实际长度
+    /// 截取。补零会造出一条"合法"的定长帧，把补出来的 0 当成休眠/回报率
+    /// 等真实配置，紧接着的读-改-写就把没编辑过的字段写坏。
+    #[test]
+    fn short_control_reply_is_rejected_instead_of_zero_padded() {
+        crate::driver::trace::begin();
+        let mut raw = vec![0u8; REPORT_LEN + 1];
+        raw[..6].copy_from_slice(&[REPORT_ID, 1, 0x7D, 0xAA, 0xBB, 0xCC]);
+        let reply = control_payload(&raw, REPORT_ID, 6);
+        assert_eq!(reply, [1, 0x7D, 0xAA, 0xBB, 0xCC], "短帧必须保持实际长度");
+        assert_eq!(
+            normalize_reply(reply, REPORT_ID, REPORT_LEN),
+            None,
+            "短帧不能补零成完整应答"
+        );
+        let (frames, _) = crate::driver::trace::take();
+        assert_eq!(frames[0].outcome, Some("short"));
+    }
+
+    /// 不带报告 ID 又填满整条缓冲区的帧：首字节不是本通道的报告 ID，
+    /// 说明是同集合的其它输入报告。以前这里会被截断成一条完整帧交给协议层，
+    /// 现在按原长交给 `normalize_reply` 判掉。
+    #[test]
+    fn oversized_control_reply_without_report_id_is_dropped() {
+        crate::driver::trace::begin();
+        let mut raw = vec![0u8; REPORT_LEN + 1];
+        raw[..3].copy_from_slice(&[1, 0x7D, 0xAA]);
+        let reply = control_payload(&raw, REPORT_ID, REPORT_LEN + 1);
+        assert_eq!(reply.len(), REPORT_LEN + 1, "超长帧不能截断");
+        assert_eq!(normalize_reply(reply, REPORT_ID, REPORT_LEN), None);
+        let (frames, _) = crate::driver::trace::take();
+        assert_eq!(frames[0].outcome, Some("other-device"));
     }
 
     /// 总超时按“等待数据 + 取消确认”拆分，绝不超出调用方的预算。

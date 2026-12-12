@@ -6,8 +6,8 @@
 [![License](https://img.shields.io/github/license/qiuyongjun/PeriphHub)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 
-> **v0.3.0-beta.4 预览**：设备身份按 Unit UUID 复核、HID++ 短帧不再提前收尾、窗口位置改存物理像素、回放与协议共用时钟。
-> 本版只做可靠性修复，功能与 beta.3 一致，且**未执行真机验证**（见 [docs/verification.md](docs/verification.md)）。
+> **v0.3.0-beta.5 冻结预览基线**：修复控制端点短应答、失败写入残留和重扫线程接管，诊断报告隐藏设备实例编号。
+> 保留现有功能与设备范围。本轮可靠性修复**未执行真机验证**，已有记录见 [docs/verification.md](docs/verification.md)；冻结范围与收尾状态见 [版本基线](docs/version-baseline.md)。
 > 变更明细见 [CHANGELOG.md](CHANGELOG.md)。
 
 <p align="center">
@@ -118,14 +118,14 @@ cargo build --release        # 产物：PeriphHub.exe 与 PeriphHubDiagnose.exe
 版本号只在 `Cargo.toml` 维护。改完版本号提交，然后打 tag：
 
 ```powershell
-git tag v0.3.0-beta.4
-git push origin v0.3.0-beta.4
+git tag v0.3.0-beta.5
+git push origin v0.3.0-beta.5
 ```
 
 推送 `v*` tag 后，GitHub Actions 会跑测试、构建、生成带校验和的 zip 并创建 Release。
 本地手动打包：`pwsh scripts/package.ps1`（产物在 `dist\`，加 `-SkipBuild` 可复用已有构建）。
 
-> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.4` ↔ `version = "0.3.0-beta.4"`），否则工作流会失败。
+> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.5` ↔ `version = "0.3.0-beta.5"`），否则工作流会失败。
 
 ## 许可证
 

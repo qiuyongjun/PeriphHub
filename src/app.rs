@@ -1351,6 +1351,11 @@ impl eframe::App for Panel {
         self.sync_taskbar(frame);
         // 浮窗只读电量；主页摘要 20 秒一刷；配置页才需要 4 秒级全量读，
         // 避免每台设备在无关页面被频繁唤醒、反复访问 EEPROM。
+        //
+        // 因此浮窗里的 `snap` 只保证电量是新的：DPI、档位和其余寄存器都停在
+        // 首次读取的时刻，按鼠标硬件键切档后不会跟着变。浮窗要显示这类值之前，
+        // 必须先给它一个自己的轻量读取节奏，或者明确标成“上次读取值”，
+        // 不能直接拿 `state.snap` 当当前值。
         let read_mode = match (self.cfg.mode, &self.route) {
             (RunMode::Mini, _) => ReadMode::BatteryOnly,
             (RunMode::Desktop, Route::Config(_)) => ReadMode::Full,

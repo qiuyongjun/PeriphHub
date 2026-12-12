@@ -174,3 +174,50 @@ PeriphHubDiagnose -- inspect --device 1`。
   与中断读取同一根截止时间上），回退它不会绕过超时；strict 现在只拦
   同步发送回退（`HidD_SetOutputReport` 无超时）。这是本次唯一的行为变更，
   写入路径与能力位未改动。
+
+## 2026-12-12：可靠性边界补齐（代码侧，**未执行真机验证**）
+
+环境：未接设备；`cargo test --lib` 284 项通过、1 项真机枚举测试
+（`enumerates_the_captured_hardware`）忽略，`cargo clippy --all-targets` 干净。
+
+- **短应答不再补零。** 控制端点读取改为按 `DeviceIoControl` /
+  `GetOverlappedResult` 返回的实际字节数截取；此前用预分配的全长缓冲区裁剪，
+  短帧被补零成 32 字节"合法帧"。回归用例：
+  `short_control_reply_is_rejected_instead_of_zero_padded`、
+  `oversized_control_reply_without_report_id_is_dropped`。
+- **未确认写入的暂存残留。** 雷柏协议没有撤销命令，失败批次的字节会留在
+  设备暂存区里，等下一次 `0xA3` 一起落盘。驱动现在记住这些块，下一批写入前
+  先读实际值覆盖它们再提交；回归用例
+  `a_leftover_staged_write_is_cleared_before_the_next_commit`、
+  `a_rejected_write_does_not_leak_into_the_next_batch`。
+  **这条依赖"暂存区会一直保留到提交"的假设**（测试模型
+  `staged_writes_need_a_commit_to_take_effect` 与之一致），真机待确认：
+  ① 提交被吞后拔插一次设备是否清空暂存区；② 失败后立刻做一次无关修改，
+  设备里是否只保留后者。
+- **旧采集线程按 HID 路径阻挡。** container id 缺失时同一接口的 id 会回退成
+  父节点 id，回收队列现在同时记 id 与路径，`reap_retired` 也按两者接续；
+  回归用例 `identity_fallback_still_waits_for_the_old_worker`。
+- **诊断轨迹脱敏。** `0x0003` 读到的 Unit UUID 在帧里替换为 `XX XX XX XX`，
+  登记前后记录的帧一并处理，回放内占位保持一致。
+- 未覆盖：上述四项都只有离线证据；休眠、写入中重扫、修改后立即退出与
+  同型号换配仍需按 2026-12-06 的清单补测。
+
+## 2026-12-12：0.3.0-beta.5 源码基线冻结
+
+范围：纳入当前可靠性修复，保留现有功能、设备注册项和能力位；未接入新设备。
+环境：Windows，Rust 1.96.0（MSVC），使用已有依赖缓存离线验证。
+
+- `cargo fmt --all --check`：通过。
+- `cargo test --locked --offline --quiet`：285 项通过、0 失败、1 项真机枚举测试
+  `hid::dump::dump_devices` 忽略；测试执行耗时 6.23 秒。
+- `cargo clippy --all-targets --locked --offline --quiet -- -D warnings`：通过。
+- `scripts/package.ps1` 静态语法检查与 `git diff --check`：通过。
+- 新增 `cleanup_failure_keeps_leftovers_for_the_next_batch`：第一批遗留暂存修改、
+  第二批清理写入失败、第三批成功提交时，原残留仍被正确覆盖。
+
+以上属于代码侧验证，本轮未执行真机验证。雷柏暂存行为仍按上节的模型假设记录，
+不计入新的真机通过结论。浮窗 DPI 更新、休眠恢复、写入中重扫、立即退出与
+同型号换配的剩余限制见 [版本基线](version-baseline.md)。
+
+Release 构建预计耗时较长，按项目规则跳过。未生成 beta.5 可执行程序或安装包；
+现有 beta.4 二进制未重包装为新版本。本轮交付本地 Git 基线与对应源码归档。

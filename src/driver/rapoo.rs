@@ -9,7 +9,7 @@
 //! See `docs/protocol.md`.
 
 use std::cell::Cell;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::thread::sleep;
 use std::time::{Duration, Instant};
 
@@ -237,6 +237,13 @@ pub struct Rapoo {
     guard_until: Option<Instant>,
     /// 已提交、等待只读确认的寄存器块（地址与写入值）。
     pending: Vec<(u32, [u8; 4])>,
+    /// 上一批没有拿到确认的写入，可能仍留在设备暂存区里。
+    ///
+    /// 协议只有 `0xA3` 提交、没有“丢弃暂存”的命令：写进暂存区的字节只能
+    /// 被同一块的**下一次写入**顶掉。写命令回错或提交结果未定时，驱动分不清
+    /// 设备到底收下了几块；这些块如果不管，下一批无关的提交会把它们一起
+    /// 落盘——用户收到的是“未确认”，设备里却真的改了。
+    staged_left: BTreeSet<u32>,
     limits: Limits,
     /// 注册表声明的能力块，来自 `[device.caps]`。
     caps: Caps,
@@ -320,6 +327,7 @@ impl Rapoo {
             bad_battery: Cell::new(None),
             guard_until: None,
             pending: Vec::new(),
+            staged_left: BTreeSet::new(),
             limits,
             caps,
             read_only,
@@ -793,6 +801,32 @@ impl Driver for Rapoo {
             }
         }
 
+        // 上一批失败可能把修改留在了设备暂存区。协议没有撤销命令，唯一的
+        // 清除方式是往同一块再写一次：读设备当前实际值（`load_block` 走读
+        // 命令，看不到暂存区），标脏重写，让这次提交把它顶掉。用户这批也要
+        // 改同一块时，直接用新值覆盖，所以放在合批之后。
+        if !self.staged_left.is_empty() {
+            let leftover: Vec<u32> = self.staged_left.iter().copied().collect();
+            for &addr in &leftover {
+                let e = self.load_block(&mut blocks, addr).map_err(|e| {
+                    // 读不到实际值就没法安全清除残留；这批整体不写，下次再试。
+                    WriteError::Unconfirmed(format!(
+                        "上一批写入可能仍留在设备暂存区，重读 0x{addr:04X} 失败：{e}"
+                    ))
+                })?;
+                // 无条件标脏：值相同也要再写一遍才能顶掉暂存槽里的字节。
+                e.1 = true;
+            }
+            crate::log::line(
+                "INFO",
+                &format!(
+                    "{} 准备用实际值覆盖上一批未确认写入留下的暂存块（{} 块）",
+                    self.layout.name,
+                    leftover.len()
+                ),
+            );
+        }
+
         let dirty_blocks: Vec<(u32, [u8; 4])> = blocks
             .iter()
             .filter(|(_, (_, dirty))| *dirty)
@@ -803,12 +837,17 @@ impl Driver for Rapoo {
         }
 
         let started = Instant::now();
+        // 发了就算“可能进了暂存区”：写命令超时或回错时，驱动分不清设备
+        // 到底收下了没有，保守地全部记下来。
+        let mut sent: Vec<u32> = Vec::with_capacity(dirty_blocks.len());
         for (addr, bytes) in &dirty_blocks {
+            sent.push(*addr);
             if let Err(e) = self.write_raw(*addr, bytes) {
                 // 已经写了一部分：结果不可假定，交给采集线程标记未确认并
                 // 重读实际配置，而不是自动重放整个事务。
                 self.guard_until = Some(Instant::now() + COMMIT_GUARD);
                 self.pending.clear();
+                self.staged_left.extend(sent.iter().copied());
                 crate::log::line(
                     "WARN",
                     &format!(
@@ -822,6 +861,9 @@ impl Driver for Rapoo {
         if let Err(e) = self.commit() {
             self.guard_until = Some(Instant::now() + COMMIT_GUARD);
             self.pending.clear();
+            // 提交可能已经落盘、只是应答丢了。两种结果都只需“按实际值重写
+            // 一次这些块”就能收敛，所以不区分。
+            self.staged_left.extend(sent.iter().copied());
             crate::log::line(
                 "WARN",
                 &format!(
@@ -833,6 +875,8 @@ impl Driver for Rapoo {
             return Err(WriteError::Unconfirmed(e));
         }
 
+        // 清理批也可能中途失败，只有提交成功后才能忘掉尚未覆盖的旧残留。
+        self.staged_left.clear();
         self.pending = dirty_blocks;
         self.guard_until = Some(Instant::now() + COMMIT_GUARD);
         Ok(WriteOutcome::Committed)
@@ -1239,6 +1283,7 @@ mod tests {
             bad_battery: Cell::new(None),
             guard_until: None,
             pending: Vec::new(),
+            staged_left: BTreeSet::new(),
             limits: crate::driver::profile(0x24AE, 0x1214)
                 .and_then(|p| p.driver)
                 .expect("VT1 Pro 注册项")
@@ -1520,6 +1565,132 @@ mod tests {
             [0x90, 0x01, 0x20, 0x03],
             "被拒绝的块不能落盘"
         );
+    }
+
+    /// 提交被吞后，写进暂存区的字节还留在设备里。下一批无关的修改绝不能
+    /// 把它们一起落盘：用户收到的是"未确认"，设备里却真的改了。
+    #[test]
+    fn a_leftover_staged_write_is_cleared_before_the_next_commit() {
+        let (io, state) = FakeIo::new();
+        state.lock().unwrap().drop_commit = true;
+        let mut dev = test_rapoo(io);
+        let mut snap = seven_stages();
+
+        assert!(matches!(
+            dev.apply(Cmd::Lod(3), &mut snap),
+            Err(WriteError::Unconfirmed(_))
+        ));
+        assert_eq!(
+            state.lock().unwrap().staged[&vt1().lod_addr],
+            [3, 1, 1, 0],
+            "失败批次确实把修改留在了暂存区"
+        );
+        assert!(
+            dev.staged_left.contains(&vt1().lod_addr),
+            "驱动必须记住可能残留的块"
+        );
+
+        state.lock().unwrap().drop_commit = false;
+        assert_eq!(
+            dev.apply(Cmd::Polling(500), &mut snap).unwrap(),
+            WriteOutcome::Committed
+        );
+        {
+            let s = state.lock().unwrap();
+            assert_eq!(
+                s.mem[&vt1().lod_addr],
+                [2, 1, 1, 0],
+                "上一批的休眠不能被下一次提交带进 EEPROM"
+            );
+            assert!(s.staged.is_empty(), "提交后暂存区必须清空");
+        }
+        assert!(dev.staged_left.is_empty(), "残留清完后不该再记着");
+
+        // 恢复只发生一次：之后再没有脏块时不能白白提交一遍 EEPROM。
+        let writes = state.lock().unwrap().writes;
+        assert_eq!(
+            dev.apply(Cmd::Refresh, &mut snap).unwrap(),
+            WriteOutcome::Unchanged
+        );
+        assert_eq!(state.lock().unwrap().writes, writes, "没有修改就不该再写");
+    }
+
+    /// 清理批先失败时必须保留旧残留，第三批提交不能意外使第一批修改生效。
+    #[test]
+    fn cleanup_failure_keeps_leftovers_for_the_next_batch() {
+        let (io, state) = FakeIo::new();
+        state.lock().unwrap().drop_commit = true;
+        let mut dev = test_rapoo(io);
+        let mut snap = seven_stages();
+
+        assert!(matches!(
+            dev.apply(Cmd::Lod(3), &mut snap),
+            Err(WriteError::Unconfirmed(_))
+        ));
+        {
+            let mut s = state.lock().unwrap();
+            s.drop_commit = false;
+            s.fail_write_at = Some(vt1().poll_addr);
+        }
+
+        assert!(matches!(
+            dev.apply(Cmd::Polling(500), &mut snap),
+            Err(WriteError::Unconfirmed(_))
+        ));
+        assert!(
+            dev.staged_left.contains(&vt1().lod_addr),
+            "清理批在回报率块失败，尚未覆盖的 LOD 残留不能丢失"
+        );
+        assert!(dev.staged_left.contains(&vt1().poll_addr));
+        assert_eq!(state.lock().unwrap().staged[&vt1().lod_addr], [3, 1, 1, 0]);
+
+        state.lock().unwrap().fail_write_at = None;
+        assert_eq!(
+            dev.apply(Cmd::Polling(250), &mut snap).unwrap(),
+            WriteOutcome::Committed
+        );
+        let s = state.lock().unwrap();
+        assert_eq!(s.mem[&vt1().poll_addr][0], 4, "只能保存第三批的新回报率");
+        assert_eq!(
+            s.mem[&vt1().lod_addr],
+            [2, 1, 1, 0],
+            "第一批的 LOD 修改必须清除"
+        );
+        assert!(s.staged.is_empty());
+        assert!(dev.staged_left.is_empty());
+    }
+
+    /// 写入中途被拒：排在它前面的块已经进了暂存区，只是没提交。下一批
+    /// 即使改的是同一块，也只能落盘这次的值；被拒的那块按实际值写回。
+    #[test]
+    fn a_rejected_write_does_not_leak_into_the_next_batch() {
+        let (io, state) = FakeIo::new();
+        state.lock().unwrap().fail_write_at = Some(vt1().dpi_x_addr);
+        let mut dev = test_rapoo(io);
+        let mut snap = seven_stages();
+
+        assert!(matches!(
+            dev.apply_batch(&[Cmd::Lod(3), Cmd::Dpi(1, 1200)], &mut snap),
+            Err(WriteError::Unconfirmed(_))
+        ));
+        assert!(
+            dev.staged_left.contains(&vt1().lod_addr),
+            "失败前已经写过的块可能仍停在暂存区"
+        );
+
+        state.lock().unwrap().fail_write_at = None;
+        assert_eq!(
+            dev.apply(Cmd::Lod(4), &mut snap).unwrap(),
+            WriteOutcome::Committed
+        );
+        let s = state.lock().unwrap();
+        assert_eq!(s.mem[&vt1().lod_addr], [4, 1, 1, 0], "这次的值必须赢过残留");
+        assert_eq!(
+            s.mem[&vt1().dpi_x_addr],
+            [0x90, 0x01, 0x20, 0x03],
+            "被拒的 DPI 修改不能搭下一次提交的车"
+        );
+        assert!(dev.staged_left.is_empty());
     }
 
     /// 协议不回显地址：X/Y 整表逐字节相同时，新应答与过期回放无法区分。

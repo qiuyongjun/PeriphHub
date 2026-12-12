@@ -829,6 +829,9 @@ impl Hidpp {
         if uuid.iter().all(|&b| b == 0) {
             return Ok(None);
         }
+        // 诊断轨迹会原样保存应答帧：这个编号能关联到具体硬件，登记之后
+        // 报告里出现的每一处都会被替换成同一个占位。
+        crate::driver::trace::redact_id([uuid[0], uuid[1], uuid[2], uuid[3]]);
         Ok(Some(uuid.iter().map(|b| format!("{b:02X}")).collect()))
     }
 

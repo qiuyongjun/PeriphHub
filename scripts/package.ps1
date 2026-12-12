@@ -41,7 +41,7 @@ try {
 
     Copy-Item $exe, $diagnose $stage
     Copy-Item 'README.md', 'LICENSE', 'CONTRIBUTING.md', 'CHANGELOG.md' $stage
-    Copy-Item 'docs\RUN.md', 'docs\devices.md' (Join-Path $stage 'docs')
+    Copy-Item 'docs\RUN.md', 'docs\devices.md', 'docs\version-baseline.md', 'docs\verification.md' (Join-Path $stage 'docs')
 
     $zip = Join-Path $dist "$name.zip"
     if (Test-Path $zip) { Remove-Item -Force $zip }

@@ -96,7 +96,8 @@ pub struct TraceEntry {
     /// 距会话开始的毫秒数；`in - out` 就是这次交换的应答时延。
     pub at_ms: u64,
     /// 十六进制、空格分隔；控制端点路径的合法应答已去掉报告 ID 前缀，
-    /// 被传输层丢弃的异常帧按原样保留。
+    /// 被传输层丢弃的异常帧按原样保留。设备实例编号（Unit UUID）替换为
+    /// `XX XX XX XX`，同一会话内始终是同一个占位。
     pub data: String,
     /// 接收帧的处理结果（`accepted` / `stale` / `late` / `short` / `busy` /
     /// `error` / `other-device` / `malformed`）；请求帧不输出这个字段。
