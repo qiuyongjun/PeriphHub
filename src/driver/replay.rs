@@ -120,23 +120,18 @@ impl ReplayLog {
         self.0.lock().unwrap().clone()
     }
 
-    /// 雷柏只读会话：不允许出现 `A5 A5`（写）或 `A5 A3`（提交）。
-    pub(crate) fn assert_rapoo_read_only(&self) {
-        for frame in self.sent() {
-            assert!(frame.len() >= 3, "回放了畸形请求帧：{frame:02X?}");
-            assert!(
-                frame[2] != 0xA5 && frame[2] != 0xA3,
-                "只读会话出现写/提交帧：{}",
-                hex(&frame)
-            );
-        }
-    }
-
-    /// HID++ 只读会话：功能号 ≥ 6 是扇区写入/提交。
-    pub(crate) fn assert_hidpp_read_only(&self) {
+    /// 只读会话的边界：一条写帧都不许出现。
+    ///
+    /// 判定规则来自协议族本身（`Family::writes`），所以新增协议族不用再写
+    /// 第三份断言；畸形帧仍然单独报，避免把"帧都没读对"当成"没写过设备"。
+    pub(crate) fn assert_read_only(&self, protocol: crate::driver::Protocol) {
         for frame in self.sent() {
             assert!(frame.len() >= 4, "回放了畸形请求帧：{frame:02X?}");
-            assert!((frame[3] >> 4) < 6, "只读会话出现写入功能：{}", hex(&frame));
+            assert!(
+                !protocol.writes_frame(&frame),
+                "只读会话出现写帧：{}",
+                hex(&frame)
+            );
         }
     }
 }
@@ -400,5 +395,53 @@ mod tests {
         replay.send(&[0xCC, 0xDD]).unwrap();
         assert_eq!(replay.recv(Duration::ZERO).unwrap(), Some(vec![2]));
         assert_eq!(replay.recv(Duration::ZERO).unwrap(), Some(vec![3]));
+    }
+
+    /// 只读断言不能是空转：同一份 fixture 换成一条写帧，必须当场失败。
+    /// 这条同时钉住"判定规则真的接进了断言"——协议族表里少填 `writes`，
+    /// 正则断言会永远通过，只读边界就形同虚设。
+    #[test]
+    #[should_panic(expected = "只读会话出现写帧")]
+    fn read_only_assertion_flags_a_write_frame() {
+        // HID++ 20 字节请求：func<<4 | swid = 0x60，即扇区写入。
+        let request: Vec<u8> = vec![0x11, 0x01, 0x07, 0x60]
+            .into_iter()
+            .chain(std::iter::repeat_n(0x00, 16))
+            .collect();
+        let json = fixture(&exchange(&hex_bytes(&request), 0, &[]));
+        let (mut replay, log) = ReplayTransport::from_json(&json);
+        replay.send(&request).unwrap();
+
+        let protocol = crate::driver::profile(0x046D, 0xC53F)
+            .and_then(|p| p.driver)
+            .expect("Lightspeed 注册项")
+            .protocol;
+        log.assert_read_only(protocol);
+    }
+
+    /// 反过来：一条读帧不能把断言弄炸，否则只读会话根本跑不过。
+    #[test]
+    fn read_only_assertion_accepts_a_read_frame() {
+        let request: Vec<u8> = vec![0x11, 0x01, 0x07, 0x00]
+            .into_iter()
+            .chain(std::iter::repeat_n(0x00, 16))
+            .collect();
+        let json = fixture(&exchange(&hex_bytes(&request), 0, &[]));
+        let (mut replay, log) = ReplayTransport::from_json(&json);
+        replay.send(&request).unwrap();
+
+        let protocol = crate::driver::profile(0x046D, 0xC53F)
+            .and_then(|p| p.driver)
+            .expect("Lightspeed 注册项")
+            .protocol;
+        log.assert_read_only(protocol);
+    }
+
+    fn hex_bytes(bytes: &[u8]) -> String {
+        bytes
+            .iter()
+            .map(|b| format!("{b:02X}"))
+            .collect::<Vec<_>>()
+            .join(" ")
     }
 }

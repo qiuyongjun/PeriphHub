@@ -31,9 +31,10 @@ cargo test --locked
 | `src/ui/` | egui 界面；不直接访问 HID |
 | `src/bin/diagnose.rs` | `PeriphHubDiagnose` CLI 入口 |
 
-型号差异（VID/PID、协议、布局、取值范围、资料来源）只写在
-`src/driver/registry/devices.toml`，不要把寄存器偏移或能力假设写回通用层；
-寄存器地址与报文格式仍在 `src/driver/<协议>.rs`，数据文件只按名字引用布局。
+型号差异（VID/PID、协议、布局、能力、取值范围、资料来源）只写在
+`src/driver/registry/devices.toml`，不要把寄存器偏移或能力假设写回通用层。
+两个协议的寄存器/扇区结构都是数据：`[[rapoo_layout]]` / `[[hidpp_layout]]`
+命名表，注册项用 `layout = "名字"` 引用；同一个型号的接收器与插线共用一份。
 
 ## 两条贡献路径
 
@@ -41,9 +42,11 @@ cargo test --locked
 
 1. 先用只读诊断拿到设备身份与元数据：
    `PeriphHubDiagnose list --json --output devices.json`。
-2. 在 `src/driver/registry/devices.toml` 里加一条 `[[device]]`，并在
-   `docs/devices.md` 登记证据与状态。不需要改 Rust：`cargo test` 会校验重复
-   VID:PID、布局名、取值范围、键盘只读等约束。
+2. 在 `src/driver/registry/devices.toml` 里加一条 `[[device]]`（必要时再加一条
+   `[[hidpp_layout]]` / `[[rapoo_layout]]`），并在 `docs/devices.md` 登记证据与状态。
+   同协议新型号不需要改 Rust：能力位写 `[device.caps]`（只认 `"r"` / `"rw"`），
+   布局按名字引用；`cargo test` 会校验重复 VID:PID、能力与证据是否一致、
+   布局是否自洽、取值范围、键盘只读等约束。
 3. 复用现有协议布局前，必须完成真机验证；不能仅凭型号名、VID/PID 或同系列
    名称认定布局相同。
 4. 一次只开放已经验证的字段：先身份/电量/当前 DPI 等读取，再单项写入，
@@ -51,13 +54,21 @@ cargo test --locked
 
 ### 2. 新的协议族
 
-1. 在 `src/driver/` 下新建协议模块，在 `registry/mod.rs` 的
-   `rapoo_layout` / `hidpp_layout` 里登记布局名，再在 `devices.toml` 引用它；
-   一次只推进一个协议族。
+完整流程（六处改动点、七步、验收门槛）见
+[docs/protocol-onboarding.md](docs/protocol-onboarding.md)。要点：
+
+1. 在 `src/driver/` 下新建协议模块，再在 `driver/mod.rs` 加一个 `Layout`
+   变体、一个 `open_*()` 和 `FAMILIES` 里的一条（族名、候选集合），最后在
+   `registry/mod.rs` 加对应的布局表；一次只推进一个协议族。
 2. 在 `tests/fixtures/<协议>/<型号>/<连接方式>/` 放原始报文，按
    [tests/fixtures/README.md](tests/fixtures/README.md) 标注来源
    （`capture`/`derived`/`synthetic`），确保脱敏。
-3. 协议解码、异常帧与只读边界都要有回放或假传输测试，不能只靠真机试。
+3. 在该协议模块里实现 `is_write_frame()` 并填进 `FAMILIES` 的 `writes`：
+   回放测试用它证明只读会话没有写过设备，判错则断言永远通过。
+4. 协议解码、异常帧与只读边界都要有回放或假传输测试，不能只靠真机试。
+5. `read_only_snapshot` / `read_only_battery` 是驱动固有方法，不在 `Driver`
+   trait 上，`diagnose.rs` 按 `Layout` 的分派要一起补，否则诊断会报
+   "没有可用的厂商配置通道"。
 
 ## 从诊断报告生成回放测试
 

@@ -8,7 +8,7 @@
 use eframe::egui::{self, Align, Layout, RichText, Stroke, Ui, Vec2};
 
 use crate::devices::{Cmd, DeviceId, DeviceInfo, DeviceState, EditorState, Link, Snapshot};
-use crate::driver::{Limits, LodScale};
+use crate::driver::{Limits, LodScale, Verification};
 use crate::sysinput;
 use crate::theme::{
     alpha, battery_color, battery_level, heading, meta, micro, numeral, text, Palette,
@@ -119,6 +119,12 @@ pub fn view(
                 .unwrap_or("该型号尚未经过真机验证：只读取电量与当前参数，不写入设备设置。"),
             p.warn,
         );
+        ui.add_space(14.0);
+    }
+
+    // 能写、但没验过断电持久化：这不是阻断，只是把"重启可能回去"说清楚。
+    if let Some((title, body)) = persistence_note(info.writable, info.evidence) {
+        notice(ui, p, title, body, p.warn);
         ui.add_space(14.0);
     }
 
@@ -1144,6 +1150,24 @@ pub fn missing(ui: &mut Ui, p: &Palette) -> MissingAction {
     action
 }
 
+/// 写入等级只到"写入已验证"时的提示文案。
+///
+/// 界面其他地方只按"能不能写"渲染：卡片与状态行都不区分 `write_verified`
+/// 与 `persist_verified`。这两档的差别是**有没有断电证据**，用户只会在
+/// "重启后值回去了"这一刻察觉，所以提示放在动手改的地方。
+fn persistence_note(
+    writable: bool,
+    evidence: Option<Verification>,
+) -> Option<(&'static str, &'static str)> {
+    if !writable || evidence != Some(Verification::WriteVerified) {
+        return None;
+    }
+    Some((
+        "保存未验证",
+        "写入已在真机确认，但没有断电 / 重连后的证据：设备重启后可能回到旧配置。",
+    ))
+}
+
 fn notice(ui: &mut Ui, p: &Palette, title: &str, body: &str, color: egui::Color32) {
     let bg = egui::Color32::from_rgba_unmultiplied(color.r(), color.g(), color.b(), 22);
     egui::Frame::new()
@@ -1231,6 +1255,22 @@ pub fn toast_overlay(ui: &Ui, p: &Palette, title: &str, body: &str, alpha: f32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 只有"能写但没验持久化"这一档要提示；其余档位不加噪音。
+    #[test]
+    fn persistence_note_only_covers_write_verified() {
+        let note =
+            persistence_note(true, Some(Verification::WriteVerified)).expect("写入已验证要给提示");
+        assert!(note.0.contains("保存未验证"), "标题：{}", note.0);
+        assert!(note.1.contains("断电"), "正文要说明原因：{}", note.1);
+
+        assert!(persistence_note(true, Some(Verification::PersistVerified)).is_none());
+        assert!(persistence_note(true, Some(Verification::Imported)).is_none());
+        assert!(persistence_note(true, Some(Verification::Identified)).is_none());
+        assert!(persistence_note(true, None).is_none());
+        // 不可写的型号已经在"未验证型号"那条提示里说过，不重复。
+        assert!(persistence_note(false, Some(Verification::WriteVerified)).is_none());
+    }
 
     #[test]
     fn lod_text_uses_the_model_scale() {

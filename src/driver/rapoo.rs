@@ -27,18 +27,16 @@ const COMMIT_GUARD: Duration = Duration::from_millis(150);
 /// 请求当成自己的结果。
 const LATE_REPLY_GRACE: Duration = Duration::from_millis(80);
 
-/// 一个经过真机验证的 Rapoo 型号的 EEPROM 布局与能力。
+/// 一个经过真机验证的 Rapoo 型号的 EEPROM 布局。
 ///
 /// 帧构造、时序和 4 字节对齐读-改-写属于协议层，留在这个模块里；这里只放
-/// "哪个地址、哪个字节、这台设备有哪些能力"这类型号数据。新增型号必须先在
-/// 真机上验证，再新建一个 layout；复用别的型号的 layout，就是往未知的 EEPROM
-/// 单元里写数据。
+/// "哪个地址、哪个字节"这类型号数据，全部来自注册表的 `[[rapoo_layout]]`，
+/// 新增型号不必再写 Rust 常量。复用别的型号的布局，等于往未知的 EEPROM 单元
+/// 里写数据，所以注册表要求每个 `[[device]]` 显式写出自己引用哪套布局。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RapooLayout {
-    /// 验证时的型号名，用于日志和"布局不匹配"的错误信息。
-    pub model: &'static str,
-    /// 允许使用这套布局的 VID/PID。驱动打开句柄后会先校验，再读写任何数据。
-    pub supported_ids: &'static [(u16, u16)],
+    /// 注册表里的布局名（`[[rapoo_layout]]` 的 `name`），用于日志。
+    pub name: &'static str,
     pub poll_addr: u32,
     pub lod_addr: u32,
     pub dpi_x_addr: u32,
@@ -69,42 +67,16 @@ pub struct RapooLayout {
     /// 修正标志位；置位表示关闭。
     pub line_flag: u8,
     pub wave_flag: u8,
-    /// 该型号真正开放的能力块。
-    pub caps: Caps,
 }
 
-impl RapooLayout {
-    pub fn supports(&self, vid: u16, pid: u16) -> bool {
-        self.supported_ids.contains(&(vid, pid))
-    }
+/// 这一帧是不是会改设备状态的命令：字节 2 是 `A5`（写块）或 `A3`（提交）。
+///
+/// 第一条字节固定是报告 ID，第二条是命令类别 `A5`，第三条才是操作码。
+/// 回放测试用它证明只读会话没有写过设备；放在协议模块里，写操作码变了
+/// 与 `write_frame` / `commit_frame` 在同一个文件，不会漏。
+pub(crate) fn is_write_frame(frame: &[u8]) -> bool {
+    frame.get(2).is_some_and(|op| *op == 0xA5 || *op == 0xA3)
 }
-
-/// VT1 Pro 的布局。2026-11-09 在有线（`24AE:4414`）和接收器（`24AE:1214`）
-/// 两种接法下实测，两者寄存器布局一致，见 `docs/protocol.md`。
-pub const VT1_PRO: RapooLayout = RapooLayout {
-    model: "VT1 Pro",
-    supported_ids: &[(0x24AE, 0x1214), (0x24AE, 0x4414)],
-    poll_addr: 0x0880,
-    lod_addr: 0x0884,
-    dpi_x_addr: 0x0888,
-    dpi_y_addr: 0x08C8,
-    active_stage_addr: 0x0898,
-    debounce_addr: 0x08C0,
-    flags_offset: 3,
-    stage_count_at: 14,
-    active_stage_at: 16,
-    dpi_read_len: 24,
-    max_stages: 7,
-    battery_link_flags: &[1, 2],
-    write_ack: 0x00,
-    commit_ack: 0x7D,
-    debounce_press_at: 0,
-    debounce_release_at: 1,
-    sleep_at: 2,
-    line_flag: 0x01,
-    wave_flag: 0x02,
-    caps: Caps::MOUSE_FULL,
-};
 
 /// `0x0896` 的原始值（档位数 − 1）→ 实际档位数。
 ///
@@ -266,6 +238,8 @@ pub struct Rapoo {
     /// 已提交、等待只读确认的寄存器块（地址与写入值）。
     pending: Vec<(u32, [u8; 4])>,
     limits: Limits,
+    /// 注册表声明的能力块，来自 `[device.caps]`。
+    caps: Caps,
     /// 只读诊断会话：变更路径在驱动边界一律拒绝。
     read_only: bool,
     /// 未验证型号：能读不能写，能力位在快照里降级。
@@ -277,11 +251,13 @@ impl Rapoo {
         path: &[u16],
         layout: &'static RapooLayout,
         limits: Limits,
+        caps: Caps,
     ) -> Result<Rapoo, String> {
         Self::with_io(
             BlockingHid::open(path, RID, REPORT_LEN)?,
             layout,
             limits,
+            caps,
             false,
             true,
         )
@@ -293,12 +269,14 @@ impl Rapoo {
         path: &[u16],
         layout: &'static RapooLayout,
         limits: Limits,
+        caps: Caps,
         writable: bool,
     ) -> Result<Rapoo, String> {
         Self::with_io(
             BlockingHid::open(path, RID, REPORT_LEN)?,
             layout,
             limits,
+            caps,
             false,
             writable,
         )
@@ -311,11 +289,13 @@ impl Rapoo {
         path: &[u16],
         layout: &'static RapooLayout,
         limits: Limits,
+        caps: Caps,
     ) -> Result<Rapoo, ReadFailure> {
         Self::with_io(
             BlockingHid::open_strict(path, RID, REPORT_LEN)?,
             layout,
             limits,
+            caps,
             true,
             false,
         )
@@ -326,20 +306,12 @@ impl Rapoo {
         io: BlockingHid,
         layout: &'static RapooLayout,
         limits: Limits,
+        caps: Caps,
         read_only: bool,
         writable: bool,
     ) -> Result<Rapoo, String> {
-        // 布局是按型号验证的。VID/PID 不在白名单里就拒绝打开，避免把
-        // VT1 Pro 的地址写到另一款鼠标的 EEPROM 上。这只能挡住"未验证的
-        // PID 复用了 VT1 布局"；同一个接收器换鼠标时协议还没有可靠的
-        // 型号名可查（0xB0 接收器信息未细究），那一层仍要靠真机确认。
-        let (vid, pid) = io.ids().ok_or_else(|| "读取设备标识失败".to_string())?;
-        if !layout.supports(vid, pid) {
-            return Err(format!(
-                "{} 的寄存器布局未覆盖该设备（{:04X}:{:04X}）",
-                layout.model, vid, pid
-            ));
-        }
+        // 布局由注册表按 VID/PID 派发：没能引到已登记布局的设备根本走不到
+        // 这里，所以不再在打开时比对型号白名单。
         Ok(Rapoo {
             io: Box::new(io),
             layout,
@@ -349,6 +321,7 @@ impl Rapoo {
             guard_until: None,
             pending: Vec::new(),
             limits,
+            caps,
             read_only,
             writable,
         })
@@ -586,9 +559,9 @@ impl Rapoo {
                 // 雷柏协议没有可读的设备实例编号，身份只能靠 container id。
                 unit_id: None,
                 caps: if self.writable {
-                    self.layout.caps
+                    self.caps
                 } else {
-                    self.layout.caps.read_only()
+                    self.caps.read_only()
                 },
                 polling_hz: hz_from_interval_ms(p[0]),
                 lod: lm[0],
@@ -619,7 +592,7 @@ impl Rapoo {
 
     /// 只读电量：协议没有写入电量的命令。
     pub fn read_only_battery(&mut self) -> Result<Option<u8>, ReadFailure> {
-        if !self.layout.caps.battery.read {
+        if !self.caps.battery.read {
             return Ok(None);
         }
         self.battery_level()
@@ -634,7 +607,7 @@ impl Driver for Rapoo {
     }
 
     fn battery(&mut self) -> Result<Option<u8>, String> {
-        if !self.layout.caps.battery.read {
+        if !self.caps.battery.read {
             return Ok(None);
         }
         self.battery_level().map_err(String::from)
@@ -666,7 +639,7 @@ impl Driver for Rapoo {
         let mut dpi_loaded = false;
 
         for cmd in cmds {
-            if !self.layout.caps.supports(*cmd) {
+            if !self.caps.supports(*cmd) {
                 return Err(WriteError::Rejected("该设备不支持这个设置".into()));
             }
             match *cmd {
@@ -840,7 +813,7 @@ impl Driver for Rapoo {
                     "WARN",
                     &format!(
                         "{} 写入 0x{addr:04X} 失败（{e}），提交结果未确认",
-                        self.layout.model
+                        self.layout.name
                     ),
                 );
                 return Err(WriteError::Unconfirmed(e));
@@ -853,7 +826,7 @@ impl Driver for Rapoo {
                 "WARN",
                 &format!(
                     "{} 提交应答超时（{e}），已等待 {} ms，结果未确认",
-                    self.layout.model,
+                    self.layout.name,
                     started.elapsed().as_millis()
                 ),
             );
@@ -891,7 +864,7 @@ impl Driver for Rapoo {
         *snap = fresh;
         match mismatch {
             Some(m) => {
-                crate::log::line("WARN", &format!("{} 写入确认失败：{m}", self.layout.model));
+                crate::log::line("WARN", &format!("{} 写入确认失败：{m}", self.layout.name));
                 Ok(ConfirmResult::Mismatch(m))
             }
             None if pending.is_empty() => Ok(ConfirmResult::ReadOnly),
@@ -917,12 +890,27 @@ fn hex(b: &[u8; 4]) -> String {
 mod tests {
     use super::*;
 
+    /// 从注册表取 VT1 Pro 的布局：布局是数据，测试不再引用 Rust 常量，
+    /// 否则数据文件改错时测试照样通过。
+    fn vt1_spec() -> crate::driver::DriverSpec {
+        crate::driver::profile(0x24AE, 0x1214)
+            .and_then(|p| p.driver)
+            .expect("VT1 Pro 注册项")
+    }
+
+    fn vt1() -> &'static RapooLayout {
+        let crate::driver::Layout::Rapoo(layout) = vt1_spec().protocol.layout() else {
+            panic!("VT1 Pro 必须带 Rapoo 布局");
+        };
+        layout
+    }
+
     /// 7 档是 VT1 Pro 的协议上限（DPI X/Y 各 14 字节）。再大就意味着
     /// "档位数"那个字节其实是第 8 档的 DPI 低字节，读会读错、写会写坏
     /// 别的寄存器；上限来自 layout，而不是驱动里的常量。
     #[test]
     fn stage_count_never_exceeds_the_dpi_table() {
-        let max = VT1_PRO.max_stages;
+        let max = vt1().max_stages;
         assert_eq!(stages_from_raw(0, max), 1);
         assert_eq!(stages_from_raw(6, max), 7);
         assert_eq!(stages_from_raw(7, max), 7);
@@ -930,19 +918,25 @@ mod tests {
         assert_eq!(stages_from_raw(0xFF, max), 7);
     }
 
+    /// 写帧判定决定回放测试能不能守住"只读会话不写设备"：读和电量必须放过，
+    /// 写块与提交必须命中。字节布局错一位，断言就变成永远通过。
+    #[test]
+    fn write_frames_are_told_apart_from_reads() {
+        assert!(!is_write_frame(&read_frame(0x0880, 4).unwrap()));
+        assert!(!is_write_frame(&battery_frame()));
+        assert!(is_write_frame(&write_frame(0x08C3, &[1, 2, 3]).unwrap()));
+        assert!(is_write_frame(&commit_frame()));
+        // 短帧不能 panic，也不能被当成写。
+        assert!(!is_write_frame(&[0xBA, 0xA5]));
+        assert!(!is_write_frame(&[]));
+    }
+
     /// 布局里的地址/偏移必须自洽：索引越界会让采集线程 panic，地址错位会
     /// 把无关的 EEPROM 单元当成 DPI/防抖写入。新增型号时先让这条测试通过。
     #[test]
     fn vt1_layout_is_internally_consistent() {
-        let l = &VT1_PRO;
-        assert_eq!(l.model, "VT1 Pro");
-        assert!(l.supports(0x24AE, 0x1214));
-        assert!(l.supports(0x24AE, 0x4414));
-        assert!(
-            !l.supports(0x24AE, 0x1230),
-            "未验证的 PID 不能复用 VT1 布局"
-        );
-
+        let l = vt1();
+        assert_eq!(l.name, "vt1-pro");
         assert!(l.stage_count_at < l.dpi_read_len);
         assert!(l.active_stage_at < l.dpi_read_len);
         assert!(l.max_stages >= 1);
@@ -973,18 +967,18 @@ mod tests {
         r[0] = 1;
         r[1] = 2;
         r[2] = 71;
-        assert_eq!(battery_reply(&r, &VT1_PRO), Some(71));
+        assert_eq!(battery_reply(&r, vt1()), Some(71));
         r[1] = 1;
         r[2] = 0;
-        assert_eq!(battery_reply(&r, &VT1_PRO), Some(0));
+        assert_eq!(battery_reply(&r, vt1()), Some(0));
         // 提交应答 01 7d 00… 被回放。
         r[1] = 0x7d;
         r[2] = 0;
-        assert_eq!(battery_reply(&r, &VT1_PRO), None);
+        assert_eq!(battery_reply(&r, vt1()), None);
         // flag 对但百分比超范围。
         r[1] = 2;
         r[2] = 0x7F;
-        assert_eq!(battery_reply(&r, &VT1_PRO), None);
+        assert_eq!(battery_reply(&r, vt1()), None);
     }
 
     /// 帧头是协议契约：`BA A5 op`，地址小端写在 `[4..8]`，长度写在 `[3]`。
@@ -1058,15 +1052,12 @@ mod tests {
         let mut r = [0u8; 32];
         r[0] = 1;
         r[1] = 0x7D;
-        assert!(Reply::Commit.accepts(&r, &VT1_PRO));
+        assert!(Reply::Commit.accepts(&r, vt1()));
         r[1] = 0x00;
-        assert!(
-            !Reply::Commit.accepts(&r, &VT1_PRO),
-            "写/读应答不能冒充提交"
-        );
-        assert!(Reply::Write.accepts(&r, &VT1_PRO));
+        assert!(!Reply::Commit.accepts(&r, vt1()), "写/读应答不能冒充提交");
+        assert!(Reply::Write.accepts(&r, vt1()));
         r[1] = 0x02;
-        assert!(!Reply::Write.accepts(&r, &VT1_PRO));
+        assert!(!Reply::Write.accepts(&r, vt1()));
     }
 
     // ---- 合批与写入校验的假设备 -------------------------------------------
@@ -1102,15 +1093,15 @@ mod tests {
         fn new() -> (Self, Arc<Mutex<FakeState>>) {
             let mut mem = BTreeMap::new();
             for (addr, bytes) in [
-                (VT1_PRO.poll_addr, [1u8, 0, 1, 0xFF]),
-                (VT1_PRO.lod_addr, [2, 1, 1, 0]),
-                (VT1_PRO.debounce_addr, [8, 8, 10, 0]),
-                (VT1_PRO.active_stage_addr, [0, 0, 0, 0]),
+                (vt1().poll_addr, [1u8, 0, 1, 0xFF]),
+                (vt1().lod_addr, [2, 1, 1, 0]),
+                (vt1().debounce_addr, [8, 8, 10, 0]),
+                (vt1().active_stage_addr, [0, 0, 0, 0]),
             ] {
                 mem.insert(addr, bytes);
             }
             for addr in 0..4u32 {
-                mem.insert(VT1_PRO.dpi_x_addr + addr * 4, [0x90, 0x01, 0x20, 0x03]);
+                mem.insert(vt1().dpi_x_addr + addr * 4, [0x90, 0x01, 0x20, 0x03]);
                 // Y 表尾部与 X 不同，模拟真机上那几字节是档位/档数而非 DPI，
                 // 避免整表回读跟 X 逐字节相同被当成过期应答。
                 let y = if addr == 3 {
@@ -1118,7 +1109,7 @@ mod tests {
                 } else {
                     [0x90, 0x01, 0x20, 0x03]
                 };
-                mem.insert(VT1_PRO.dpi_y_addr + addr * 4, y);
+                mem.insert(vt1().dpi_y_addr + addr * 4, y);
             }
             let state = Arc::new(Mutex::new(FakeState {
                 mem,
@@ -1242,7 +1233,7 @@ mod tests {
     fn rapood_with_io(io: Box<dyn HidTransport>) -> Rapoo {
         Rapoo {
             io,
-            layout: &VT1_PRO,
+            layout: vt1(),
             last: Cell::new([0u8; 32]),
             last_read: Cell::new(None),
             bad_battery: Cell::new(None),
@@ -1252,6 +1243,7 @@ mod tests {
                 .and_then(|p| p.driver)
                 .expect("VT1 Pro 注册项")
                 .limits,
+            caps: Caps::MOUSE_FULL,
             read_only: false,
             writable: true,
         }
@@ -1284,7 +1276,7 @@ mod tests {
 
         assert_eq!(dev.read_only_battery().expect("回放电量"), Some(71));
         assert_eq!(log.sent().len(), expected, "回放表必须恰好用完");
-        log.assert_rapoo_read_only();
+        log.assert_read_only(vt1_spec().protocol);
     }
 
     fn seven_stages() -> Snapshot {
@@ -1314,7 +1306,7 @@ mod tests {
         let s = state.lock().unwrap();
         assert_eq!(s.writes, 1, "Motion/Lod 共用同一块");
         assert_eq!(s.commits, 1, "整批只提交一次");
-        assert_eq!(s.mem[&VT1_PRO.lod_addr], [3, 1, 1, 0]);
+        assert_eq!(s.mem[&vt1().lod_addr], [3, 1, 1, 0]);
         assert_eq!(snap.lod, 3);
         assert!(snap.motion);
     }
@@ -1339,9 +1331,9 @@ mod tests {
         assert_eq!(s.writes, 4, "两档 × X/Y 各一个块");
         assert_eq!(s.commits, 1);
         // 第 1 档的 2 字节从 0x088A 开始，落在 0x0888 块内偏移 2。
-        let x1 = s.mem[&VT1_PRO.dpi_x_addr];
+        let x1 = s.mem[&vt1().dpi_x_addr];
         assert_eq!(u16::from_le_bytes([x1[2], x1[3]]), 1200);
-        let y2 = s.mem[&(VT1_PRO.dpi_y_addr + 4)];
+        let y2 = s.mem[&(vt1().dpi_y_addr + 4)];
         assert_eq!(u16::from_le_bytes([y2[0], y2[1]]), 2400);
         assert_eq!(snap.dpi[1], 1200);
         assert_eq!(snap.dpi[2], 2400);
@@ -1419,7 +1411,7 @@ mod tests {
             let mut snap = seven_stages();
             dev.apply(Cmd::Polling(hz), &mut snap).unwrap();
             let s = state.lock().unwrap();
-            assert_eq!(s.mem[&VT1_PRO.poll_addr][0], ms, "{hz} Hz 应写成 {ms} ms");
+            assert_eq!(s.mem[&vt1().poll_addr][0], ms, "{hz} Hz 应写成 {ms} ms");
         }
     }
 
@@ -1497,22 +1489,18 @@ mod tests {
         let s = state.lock().unwrap();
         assert_eq!(s.commits, 1);
         assert_eq!(
-            s.mem[&VT1_PRO.lod_addr],
+            s.mem[&vt1().lod_addr],
             [2, 1, 1, 0],
             "没有提交就不能改寄存器"
         );
-        assert_eq!(
-            s.staged[&VT1_PRO.lod_addr],
-            [3, 1, 1, 0],
-            "写入应停在暂存区"
-        );
+        assert_eq!(s.staged[&vt1().lod_addr], [3, 1, 1, 0], "写入应停在暂存区");
     }
 
     /// 多个脏块里有一个被设备拒绝：整批在提交前停止，已暂存的块不能落盘。
     #[test]
     fn a_partial_block_failure_stops_the_batch_before_commit() {
         let (io, state) = FakeIo::new();
-        state.lock().unwrap().fail_write_at = Some(VT1_PRO.dpi_x_addr);
+        state.lock().unwrap().fail_write_at = Some(vt1().dpi_x_addr);
         let mut dev = test_rapoo(io);
         let mut snap = seven_stages();
 
@@ -1523,12 +1511,12 @@ mod tests {
         let s = state.lock().unwrap();
         assert_eq!(s.commits, 0, "失败后不能提交");
         assert_eq!(
-            s.mem[&VT1_PRO.lod_addr],
+            s.mem[&vt1().lod_addr],
             [2, 1, 1, 0],
             "未提交的暂存写入不能生效"
         );
         assert_eq!(
-            s.mem[&VT1_PRO.dpi_x_addr],
+            s.mem[&vt1().dpi_x_addr],
             [0x90, 0x01, 0x20, 0x03],
             "被拒绝的块不能落盘"
         );
@@ -1542,10 +1530,10 @@ mod tests {
         {
             let mut s = state.lock().unwrap();
             let x: Vec<[u8; 4]> = (0..4u32)
-                .map(|i| s.mem[&(VT1_PRO.dpi_x_addr + i * 4)])
+                .map(|i| s.mem[&(vt1().dpi_x_addr + i * 4)])
                 .collect();
             for (i, bytes) in x.into_iter().enumerate() {
-                s.mem.insert(VT1_PRO.dpi_y_addr + i as u32 * 4, bytes);
+                s.mem.insert(vt1().dpi_y_addr + i as u32 * 4, bytes);
             }
         }
         let mut dev = test_rapoo(io);
@@ -1607,7 +1595,7 @@ mod tests {
             Some(ok),
         ])));
 
-        assert_eq!(dev.read(VT1_PRO.poll_addr, 1).unwrap(), vec![0xAA]);
+        assert_eq!(dev.read(vt1().poll_addr, 1).unwrap(), vec![0xAA]);
         let (frames, _) = crate::driver::trace::take();
         let outcomes: Vec<_> = frames
             .iter()
@@ -1621,7 +1609,7 @@ mod tests {
         let mut error = vec![0u8; REPORT_LEN];
         error[0] = 0x7F;
         let mut dev = rapood_with_io(Box::new(ScriptIo(vec![Some(error)])));
-        assert!(dev.read(VT1_PRO.poll_addr, 1).is_err());
+        assert!(dev.read(vt1().poll_addr, 1).is_err());
         let (frames, _) = crate::driver::trace::take();
         let outcome = frames
             .iter()

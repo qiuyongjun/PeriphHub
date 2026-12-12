@@ -38,12 +38,12 @@ fn run() -> Result<(), String> {
         .find(|d| d.vid == 0x046D && d.pid == 0xC53F && d.driver.is_some())
         .ok_or("没找到 Lightspeed 接收器（046D:C53F）")?;
     let spec = dev.driver.ok_or("接收器没有可用的驱动")?;
-    let layout = match spec.protocol {
-        driver::Protocol::Hidpp(Some(layout)) => layout,
-        driver::Protocol::Hidpp(None) => return Err("该接收器的板载布局尚未验证".into()),
-        driver::Protocol::Rapoo(_) => return Err("注册表里 046D:C53F 不是 HID++ 协议".into()),
+    let layout = match spec.protocol.layout() {
+        driver::Layout::Hidpp(Some(layout)) => layout,
+        driver::Layout::Hidpp(None) => return Err("该接收器的板载布局尚未验证".into()),
+        driver::Layout::Rapoo(_) => return Err("注册表里 046D:C53F 不是 HID++ 协议".into()),
     };
-    let mut drv = Hidpp::open(&dev.path, Some(layout), spec.limits)?;
+    let mut drv = Hidpp::open(&dev.path, Some(layout), spec.limits, spec.caps)?;
 
     let base = drv.snapshot()?;
     // 板载默认档与“当前运行档”不是一回事：物理按键切档后两者可以不同。

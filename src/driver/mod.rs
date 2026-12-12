@@ -262,6 +262,22 @@ impl Caps {
         }
     }
 
+    /// 是否有任何一项是可读的：注册表用它挡住"带驱动但一个字也读不出来"
+    /// 的条目，那种卡片在界面上只有一个空页面。
+    pub const fn has_any_read(self) -> bool {
+        self.dpi.read
+            || self.dpi_stages.read
+            || self.polling.read
+            || self.lod.read
+            || self.motion_sync.read
+            || self.line_corr.read
+            || self.wave_corr.read
+            || self.debounce_press.read
+            || self.debounce_release.read
+            || self.sleep.read
+            || self.battery.read
+    }
+
     /// 是否有任何一项传感器/按键设置可写：配置页据此决定是否渲染
     /// "传感器与按键"卡片。
     pub const fn has_sensor_settings(self) -> bool {
@@ -359,13 +375,14 @@ impl Cmd {
     }
 }
 
-/// 打开一个协议适配器。`spec` 里同时带着该型号的协议、布局和取值范围，
-/// 驱动不再把型号差异写死在代码里。
+/// 打开一个协议适配器。`spec` 里同时带着该型号的协议、布局、能力和取值
+/// 范围，驱动不再把型号差异写死在代码里。
 ///
 /// `writable` 为假时打开的是"能读不能写"的会话：走正常传输（不像诊断会话
 /// 那样强制 strict），但能力位与写入入口都被封成只读。未验证型号用它。
 pub fn open(spec: DriverSpec, path: &[u16]) -> Result<Box<dyn Driver>, String> {
-    spec.protocol.open(path, spec.limits, spec.writable)
+    spec.protocol
+        .open(path, spec.limits, spec.caps, spec.writable)
 }
 
 pub trait Driver: Send {
@@ -446,52 +463,212 @@ pub trait Driver: Send {
     fn link_alive(&self) -> bool;
 }
 
-/// Which protocol family a device speaks. Matched on VID/PID because the
-/// protocol is a property of the receiver firmware, not of the HID layout.
+/// 型号布局。每个协议族有自己的布局类型，族与布局的对应关系由这个枚举保证：
+/// 打开驱动时先对族名校验，再取出对应变体，不会出现"雷柏地址表配 HID++ 驱动"。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Kind {
-    Rapoo,
-    Hidpp,
-}
-
-/// 具体协议适配器与它的型号布局。
-///
-/// `Kind` 只描述协议族；把"用哪个驱动"和"该型号的布局"绑在同一个值里，
-/// 避免出现 `Kind::Rapoo` 配上未知布局这种运行时才发现的组合。Rapoo 必须
-/// 带经过真机验证的 [`RapooLayout`]；HID++ 的 `None` 表示板载布局未验证，
-/// 此时仍可通过 feature discovery 改当前 DPI、读电量，但不碰板载配置。
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Protocol {
+pub enum Layout {
+    /// 雷柏：寄存器地址表，必须是真机验证过的那一份。
     Rapoo(&'static RapooLayout),
+    /// HID++：板载扇区布局；`None` 表示未验证，只走特性发现。
     Hidpp(Option<&'static HidppLayout>),
 }
 
-impl Protocol {
-    pub fn kind(self) -> Kind {
+impl Layout {
+    /// 这套布局属于哪个协议族（注册表里的名字）。
+    ///
+    /// 注册表用它挡住跨协议引用：把雷柏地址表挂到 HID++ 上，两边都不会
+    /// 报错，只会全部读到垃圾。
+    pub fn family(self) -> &'static str {
         match self {
-            Protocol::Rapoo(_) => Kind::Rapoo,
-            Protocol::Hidpp(_) => Kind::Hidpp,
+            Layout::Rapoo(_) => "rapoo",
+            Layout::Hidpp(_) => "hidpp",
         }
     }
+}
 
-    pub fn channel(self) -> (u16, u16) {
-        self.kind().channel()
+/// 打开驱动的函数签名。
+///
+/// 单独起名字有两个理由：`FAMILIES` 里每条都要写一遍，内联写会把表压成
+/// 一行长签名；clippy 的 `type_complexity` 也会拦。
+pub type OpenFn = fn(Layout, &[u16], Limits, Caps, bool) -> Result<Box<dyn Driver>, String>;
+
+/// 一个协议族：共用的传输约定 + 打开方式。
+///
+/// 加新协议族只需要在 [`FAMILIES`] 里加一条、在 [`Layout`] 里加一个变体和
+/// 一个 `open_*` 函数；`Kind` 这类"再列一遍所有协议"的枚举已经删掉，因为
+/// 每多一个族都要在好几处 match 里补一行，漏一处就是运行时 panic。
+pub struct Family {
+    /// 注册表 `protocol = "..."` 用的名字，也是诊断报告里的稳定代码。
+    pub name: &'static str,
+    /// 候选 HID 集合，**按优先级排列**。
+    ///
+    /// 厂商把配置命令放在哪个集合上因型号而异，有的还在第二个集合上；
+    /// 单值实现会让这类设备永远选不中通道。枚举时取第一个命中的集合。
+    pub channels: &'static [(u16, u16)],
+    /// 这个族允许"不引用布局"吗？允许时用哪个布局值（HID++ 的 `none`）。
+    /// `None` 表示必须有布局：没有地址就没有可写通道。
+    pub layout_none: Option<Layout>,
+    /// 打开驱动。布局已在注册表侧校验过族别，这里只需取出对应变体。
+    pub open: OpenFn,
+    /// 这一帧是不是"改动设备"的命令（写块 / 提交 / 删除……）。
+    ///
+    /// 生产路径不用它；回放测试靠它证明"只读会话一次也没写过设备"。放在族
+    /// 描述里而不是让每个测试各写一份：写操作码变了，这条规则和驱动在同一个
+    /// 模块里，不会漏。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) writes: fn(&[u8]) -> bool,
+}
+
+impl Family {
+    /// 该协议族的所有候选集合。顺序即优先级。
+    pub fn channels(&self) -> &'static [(u16, u16)] {
+        self.channels
+    }
+
+    /// 在这台设备的集合列表里挑一个能用的配置通道。
+    ///
+    /// 按 [`Self::channels`] 的顺序取第一个命中的：厂商把命令通道放在第二个
+    /// 集合上的型号因此也能选中，而不必为每个族写死一个 usage。
+    pub fn pick(&self, usages: &[(u16, u16)]) -> Option<(u16, u16)> {
+        self.channels
+            .iter()
+            .copied()
+            .find(|channel| usages.contains(channel))
+    }
+}
+
+fn open_rapoo(
+    layout: Layout,
+    path: &[u16],
+    limits: Limits,
+    caps: Caps,
+    writable: bool,
+) -> Result<Box<dyn Driver>, String> {
+    let Layout::Rapoo(layout) = layout else {
+        return Err("布局与协议族不匹配：rapoo 需要寄存器地址表".into());
+    };
+    Ok(Box::new(Rapoo::with_policy(
+        path, layout, limits, caps, writable,
+    )?))
+}
+
+fn open_hidpp(
+    layout: Layout,
+    path: &[u16],
+    limits: Limits,
+    caps: Caps,
+    writable: bool,
+) -> Result<Box<dyn Driver>, String> {
+    let Layout::Hidpp(layout) = layout else {
+        return Err("布局与协议族不匹配：hidpp 需要板载扇区布局".into());
+    };
+    Ok(Box::new(Hidpp::with_policy(
+        path, layout, limits, caps, writable,
+    )?))
+}
+
+/// 协议族表：新增协议族只改这里，不需要在别处再列一遍所有协议。
+///
+/// 集合用法来自真机枚举：`0xFF00/0x000E` 是雷柏的命令通道，`0xFF00/0x0002`
+/// 是 HID++ 2.0 的长报文通道（7 字节的 `0x0001` 只回 HID++ 1.0 错误帧，
+/// 所以不在候选里）。
+pub const FAMILIES: &[Family] = &[
+    Family {
+        name: "rapoo",
+        channels: &[(0xFF00, 0x000E)],
+        // 雷柏没有"无布局"模式：地址表就是它的全部信息。
+        layout_none: None,
+        open: open_rapoo,
+        writes: rapoo::is_write_frame,
+    },
+    Family {
+        name: "hidpp",
+        channels: &[(0xFF00, 0x0002)],
+        // 未验证型号只走特性发现，仍然可读电量与当前 DPI。
+        layout_none: Some(Layout::Hidpp(None)),
+        open: open_hidpp,
+        writes: hidpp::is_write_frame,
+    },
+];
+
+/// 按注册表里的名字查协议族。
+pub fn family(name: &str) -> Option<&'static Family> {
+    FAMILIES.iter().find(|f| f.name == name)
+}
+
+/// 具体协议适配器：协议族 + 该型号的布局。
+///
+/// 把两者绑在同一个值里，避免"某族配了别的族的布局"这种运行时才发现的
+/// 组合；族名与布局变体的一致性在 [`Protocol::new`] 里校验。
+#[derive(Clone, Copy)]
+pub struct Protocol {
+    family: &'static Family,
+    layout: Layout,
+}
+
+impl Protocol {
+    /// 组合协议族与布局。族与布局变体不一致直接拒绝。
+    pub fn new(family: &'static Family, layout: Layout) -> Result<Self, String> {
+        if layout.family() != family.name {
+            return Err(format!(
+                "布局属于 {} 协议，与协议族 {} 不一致",
+                layout.family(),
+                family.name
+            ));
+        }
+        Ok(Self { family, layout })
+    }
+
+    /// 注册表里的协议名，也是诊断报告的 `protocol` 字段。
+    pub fn name(self) -> &'static str {
+        self.family.name
+    }
+
+    /// 候选 HID 集合，按优先级排列。
+    pub fn channels(self) -> &'static [(u16, u16)] {
+        self.family.channels()
+    }
+
+    /// 从这台设备的集合列表里挑出配置通道（族内优先级顺序）。
+    pub fn pick_channel(self, usages: &[(u16, u16)]) -> Option<(u16, u16)> {
+        self.family.pick(usages)
+    }
+
+    /// 这一帧是否会改动设备状态。只读边界断言用它，见 `driver::replay`。
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) fn writes_frame(self, frame: &[u8]) -> bool {
+        (self.family.writes)(frame)
+    }
+
+    pub fn layout(self) -> Layout {
+        self.layout
     }
 
     pub fn open(
         self,
         path: &[u16],
         limits: Limits,
+        caps: Caps,
         writable: bool,
     ) -> Result<Box<dyn Driver>, String> {
-        match self {
-            Protocol::Rapoo(layout) => Ok(Box::new(Rapoo::with_policy(
-                path, layout, limits, writable,
-            )?)),
-            Protocol::Hidpp(layout) => Ok(Box::new(Hidpp::with_policy(
-                path, layout, limits, writable,
-            )?)),
-        }
+        (self.family.open)(self.layout, path, limits, caps, writable)
+    }
+}
+
+impl std::fmt::Debug for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Protocol")
+            .field("family", &self.family.name)
+            .field("layout", &self.layout)
+            .finish()
+    }
+}
+
+/// 规格对比只比族名与布局内容，不比函数指针：同一族的两条注册项可能
+/// 拿到不同的 `Family` 地址，但语义相同。
+impl PartialEq for Protocol {
+    fn eq(&self, other: &Self) -> bool {
+        self.family.name == other.family.name && self.layout == other.layout
     }
 }
 
@@ -504,6 +681,12 @@ impl Protocol {
 pub struct DriverSpec {
     pub protocol: Protocol,
     pub limits: Limits,
+    /// 该型号真正暴露的能力块，来自注册表的 `[device.caps]`。
+    ///
+    /// 放在这里而不是布局里：能力是「型号 × 固件」的属性，布局只描述寄存器
+    /// 或扇区的结构。两者分开后，新增型号可以在数据文件里声明能力，不必写
+    /// 一个只有 `caps` 不同的 Rust 常量。
+    pub caps: Caps,
     /// 该条目是否达到"可以写入设备"的验证等级。
     ///
     /// 只有真机验证过写入与持久化的型号才为 `true`。`false` 时驱动会走
@@ -539,6 +722,9 @@ impl LodScale {
 /// 界面允许写入的取值范围。字段是值编码，不是物理单位；驱动和 UI
 /// 都以它为唯一边界，避免页面里再出现一套写死的 1..32 / 5..120。
 /// `lod_scale` 只负责把编码显示成物理单位，不参与写入。
+///
+/// 数据文件里没有声明的那一项是 `(0, 0)` / 空列表：它只在 `caps` 未开放
+/// 写入时合法，界面按能力位不渲染对应控件，驱动也不会读到这个值。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Limits {
     pub dpi: (u16, u16),
@@ -553,7 +739,6 @@ pub struct Limits {
     pub lod_recommended: Option<(u8, u8)>,
 }
 
-/// 只读/未知设备的占位范围；不会用于可编辑页面。
 /// 领域 Hz → 协议的整数毫秒间隔。
 ///
 /// 现有两个协议都用"1 = 1000 Hz"的毫秒编码：125/250/500/1000 Hz 能无损
@@ -572,6 +757,7 @@ pub(crate) fn hz_from_interval_ms(ms: u8) -> u16 {
     1000 / ms.max(1) as u16
 }
 
+/// 全部未声明：只读设备和"这个型号没有这项能力"的条目都用它。
 pub const UNKNOWN_LIMITS: Limits = Limits {
     dpi: (0, 0),
     polling_hz: &[],
@@ -622,19 +808,71 @@ impl DeviceType {
     }
 }
 
-impl Kind {
-    /// The HID collection the protocol family lives on.
-    pub fn channel(self) -> (u16, u16) {
-        match self {
-            Kind::Rapoo => (0xFF00, 0x000E),
-            Kind::Hidpp => (0xFF00, 0x0002),
-        }
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 协议族表是唯一的"有哪几个协议"清单：名字唯一、每族至少一个候选集合、
+    /// 无布局兜底与族名对得上。加族时漏写一处会在这里失败，而不是等到
+    /// 某台设备打开时才 panic。
+    #[test]
+    fn families_are_declared_once() {
+        let mut seen = std::collections::BTreeSet::new();
+        for f in FAMILIES {
+            assert!(seen.insert(f.name), "协议族重名：{}", f.name);
+            assert!(!f.channels.is_empty(), "{} 没有候选集合", f.name);
+            if let Some(layout) = f.layout_none {
+                assert_eq!(layout.family(), f.name, "{} 的无布局兜底不属于本族", f.name);
+            }
+            assert!(family(f.name).is_some(), "{} 查不回来", f.name);
+        }
+        assert!(
+            family("steelseries").is_none(),
+            "没有证据的族不该出现在表里"
+        );
+    }
+
+    /// 候选集合按声明顺序取第一个命中的：厂商把命令通道放在第二个集合上的
+    /// 型号也能选中。这是"单值 channel()"换成列表的原因。
+    #[test]
+    fn channels_are_tried_in_declared_order() {
+        let probe = Family {
+            name: "probe",
+            channels: &[(0xFF00, 0x0002), (0xFFC0, 0x0001)],
+            layout_none: None,
+            open: open_hidpp,
+            writes: hidpp::is_write_frame,
+        };
+        // 只有第二候选出现时能选中。
+        assert_eq!(
+            probe.pick(&[(0x0001, 0x0002), (0xFFC0, 0x0001)]),
+            Some((0xFFC0, 0x0001))
+        );
+        // 两个都在时按声明顺序取第一个，不按设备枚举顺序。
+        assert_eq!(
+            probe.pick(&[(0xFFC0, 0x0001), (0xFF00, 0x0002)]),
+            Some((0xFF00, 0x0002))
+        );
+        // 一个都没有就是没有配置通道，不能退化成"随便找一个集合"。
+        assert_eq!(probe.pick(&[(0x0001, 0x0002)]), None);
+    }
+
+    /// 协议族与布局变体必须配套：把雷柏地址表塞给 HID++ 驱动，两边都不会
+    /// 报错，只会全部读到垃圾。
+    #[test]
+    fn protocol_rejects_a_layout_from_another_family() {
+        let hidpp = family("hidpp").expect("hidpp 族");
+        assert!(Protocol::new(hidpp, Layout::Hidpp(None)).is_ok());
+
+        let vt1 = crate::driver::profile(0x24AE, 0x1214)
+            .and_then(|p| p.driver)
+            .expect("VT1 Pro 注册项")
+            .protocol
+            .layout();
+        let err = Protocol::new(hidpp, vt1).expect_err("跨族布局必须被拒绝");
+        assert!(err.contains("rapoo"), "{err}");
+        assert!(err.contains("hidpp"), "{err}");
+    }
 
     /// Stages are separate fields: editing stage 2 must not swallow a pending
     /// edit of stage 5.

@@ -617,10 +617,8 @@ fn vendor_fallback(
     product: &str,
 ) -> Option<&'static driver::VendorFallback> {
     let entry = driver::fallback(vid)?;
-    let (page, usage) = entry.spec.protocol.channel();
-    if !usages.contains(&(page, usage)) {
-        return None;
-    }
+    // 族可能声明多个候选集合：只要设备露出其中一个，这条回退就适用。
+    entry.spec.protocol.pick_channel(usages)?;
     let mouse = usages.contains(&(HID_USAGE_PAGE_GENERIC_DESKTOP, HID_USAGE_MOUSE));
     if !mouse && !is_receiver_product(product) {
         return None;
@@ -659,11 +657,12 @@ fn enumerate_once() -> Result<Vec<HidDevice>, String> {
         let spec = profile
             .and_then(|p| p.driver)
             .or_else(|| fallback.map(|f| f.spec));
+        // 按族内声明的优先级挑集合：厂商把命令通道放在第二个集合上的
+        // 型号也能选中，不再假设"每条注册项只有一个 usage"。
         let channel = spec.and_then(|s| {
-            let (page, usage) = s.protocol.channel();
-            group
-                .iter()
-                .find(|i| i.usage_page == page && i.usage == usage)
+            s.protocol
+                .pick_channel(&usages)
+                .and_then(|want| group.iter().find(|i| (i.usage_page, i.usage) == want))
                 .map(|i| (s, i))
         });
         let info = channel.map(|(_, i)| i).unwrap_or(&group[0]);
@@ -1060,17 +1059,23 @@ mod tests {
 
     #[test]
     fn picks_the_collection_each_protocol_lives_on() {
-        let kind = |vid, pid| {
+        let family = |vid, pid| {
             driver::profile(vid, pid)
                 .and_then(|p| p.driver)
-                .map(|s| s.protocol.kind())
+                .map(|s| s.protocol.name())
         };
-        assert_eq!(kind(0x24AE, 0x1214), Some(driver::Kind::Rapoo));
-        assert_eq!(kind(0x046D, 0xC53F), Some(driver::Kind::Hidpp));
+        assert_eq!(family(0x24AE, 0x1214), Some("rapoo"));
+        assert_eq!(family(0x046D, 0xC53F), Some("hidpp"));
         // RK98 的接收器没有可写通道，不该被当成可配置设备。
-        assert_eq!(kind(0x25A7, 0xFA70), None);
-        assert_eq!(driver::Kind::Rapoo.channel(), (0xFF00, 0x000E));
-        assert_eq!(driver::Kind::Hidpp.channel(), (0xFF00, 0x0002));
+        assert_eq!(family(0x25A7, 0xFA70), None);
+        assert_eq!(
+            driver::family("rapoo").unwrap().channels(),
+            &[(0xFF00, 0x000E)]
+        );
+        assert_eq!(
+            driver::family("hidpp").unwrap().channels(),
+            &[(0xFF00, 0x0002)]
+        );
     }
 
     /// 通用回退只接管鼠标和接收器：键盘即使有 HID++ 通道也不进鼠标配置域，

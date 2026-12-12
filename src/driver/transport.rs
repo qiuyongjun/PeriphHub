@@ -249,18 +249,6 @@ impl OverlappedHid {
         Ok(())
     }
 
-    /// 打开时校验 VID/PID 用。句柄是 overlapped 的，属性查询仍然同步。
-    pub(crate) fn ids(&self) -> Option<(u16, u16)> {
-        unsafe {
-            let mut attr: HIDD_ATTRIBUTES = std::mem::zeroed();
-            attr.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
-            if HidD_GetAttributes(self.handle, &mut attr) == 0 {
-                return None;
-            }
-            Some((attr.VendorID, attr.ProductID))
-        }
-    }
-
     /// 回收已经真正完成的挂起读取/写入。
     ///
     /// 没有这一步，设备长时间不响应时列表会随每次超时增长，直到 Drop。
@@ -884,11 +872,6 @@ impl BlockingHid {
             control: None,
             probe: ProbeState::new(strict, fallback),
         })
-    }
-
-    /// 打开时校验 VID/PID 用；之后驱动不再需要设备属性。
-    pub(crate) fn ids(&self) -> Option<(u16, u16)> {
-        self.inner.ids()
     }
 }
 

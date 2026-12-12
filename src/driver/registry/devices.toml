@@ -1,24 +1,91 @@
 # PeriphHub 设备注册表
 #
-# 新增同协议型号：只改这个文件，不用写 Rust。协议布局（寄存器地址、报文格式）
-# 仍在代码里；这里只声明「哪个 VID/PID 用哪套布局、允许什么范围、证据在哪」。
+# 新增同协议型号：只改这个文件，不用写 Rust。型号差异全部在这里：哪套布局、
+# 允许什么范围、有哪些能力、证据在哪。报文字节与对齐规则仍属于协议层
+# （driver::rapoo / driver::hidpp）。
+#
+# 布局是命名表：同一个鼠标的接收器与插线两条注册项引用同一份，改地址只改一处。
+#   [[rapoo_layout]] / [[hidpp_layout]]   布局定义（纯数值）
+#   layout = "名字"                       注册项引用它；hidpp 可以写 "none"
 #
 # 规则（违反任何一条，程序启动时会报错并指到具体条目）：
 #   * device 的顺序就是首页「支持范围」文案的顺序，不要重排已有条目；
 #   * VID:PID 不能重复；同一型号的接收器与插线是两个 USB 身份，要各占一条；
-#   * 写了 protocol 就必须写 limits；没写 protocol 就是只读设备，必须写 reason；
+#   * 写了 protocol 就必须写 limits 与 caps；没写 protocol 就是只读设备，必须写 reason；
+#   * limits 里的项可以省略，但 caps 声明了可写的那一项必须给范围：
+#     只支持 DPI 的鼠标不必编造回报率/防抖/休眠/LOD 的范围；
+#   * caps 只认 "r" / "rw"，缺省表示没有这项能力；声明 "rw" 必须 evidence 也允许写；
 #   * 键盘必须只读（没有 protocol）—— 配置域目前只覆盖鼠标；
-#   * persist_verified 必须引用已验证的 layout（hidpp 不能用 none）：没有布局
-#     只能改运行态，无法兑现“持久化已验证”；
-#   * 是否允许写入由 evidence 决定，不单独配置：
-#       identified      只读
-#       imported        只读（协议来自上游资料，本机没验证过）
-#       persist_verified 可写（真机验证过写入与持久化）
+#   * persist_verified 必须引用已验证的布局（hidpp 不能用 none）：
+#     没有布局只能改运行态，无法兑现“持久化已验证”；
+#   * 是否允许写入由 evidence 决定，不单独配置。五档是一条只向上的证据链：
+#       identified       只读：实机元数据匹配
+#       imported         只读：协议来自上游资料，本机没验证过
+#       read_verified    只读：本机真机核对了读取值
+#       write_verified   可写：真机完成单项写入与回读，未验证断电持久化
+#       persist_verified 可写：断电/重连后值仍正确
 #
-# 字段含义与验收流程见 docs/devices.md；可用布局见 docs/protocol.md、
+# 字段含义与验收流程见 docs/devices.md；接入新协议族见
+# docs/protocol-onboarding.md；实测记录见 docs/protocol.md、
 # docs/logitech-g304.md。
 
-schema = 1
+schema = 3
+
+# ---------------------------------------------------------------------------
+# 雷柏 VT1 Pro 的 EEPROM 布局
+#
+# 2026-11-09 在有线（24AE:4414）和接收器（24AE:1214）两种接法下实测，两者
+# 寄存器布局一致，两条注册项共用这一份。
+# ---------------------------------------------------------------------------
+
+[[rapoo_layout]]
+name = "vt1-pro"
+poll_addr = 0x0880
+lod_addr = 0x0884
+dpi_x_addr = 0x0888
+dpi_y_addr = 0x08C8
+active_stage_addr = 0x0898
+debounce_addr = 0x08C0
+# 标志字节在防抖块内的偏移：0x08C0 + 3 = 0x08C3。
+flags_offset = 3
+# 档位数与当前档位在 dpi_x 读块里的偏移。
+stage_count_at = 14
+active_stage_at = 16
+dpi_read_len = 24
+max_stages = 7
+# 0xAA 电量应答里已知的连接 flag。
+battery_link_flags = [1, 2]
+write_ack = 0x00
+commit_ack = 0x7D
+debounce_press_at = 0
+debounce_release_at = 1
+sleep_at = 2
+# 修正标志位；置位表示关闭。
+line_flag = 0x01
+wave_flag = 0x02
+
+# ---------------------------------------------------------------------------
+# 罗技 HID++ 板载 profile 布局
+#
+# 2026-10-31 真机验证：扇区 255 字节、末尾两字节 CRC16；设备拒绝从 240 起读，
+# 尾部从 239 读并丢掉重复的第一个字节。
+# ---------------------------------------------------------------------------
+
+[[hidpp_layout]]
+name = "g304"
+# 名称片段用于身份复核：接收器可以配对其他鼠标，扇区偏移是型号专有的。
+name_contains = "g304"
+sector_len = 255
+tail_read_at = 239
+tail_overlap = 1
+read_chunk = 16
+write_chunk = 16
+report_rate_at = 0
+default_index_at = 1
+dpi_at = 3
+stages = 5
+# 该固件把应答的 swid 清零，校验只能按设备索引与功能索引做。
+zeroed_reply_swid = true
 
 # ---------------------------------------------------------------------------
 # 雷柏 VT1 Pro（接收器 / 有线）
@@ -46,6 +113,19 @@ lod = [1, 11]
 lod_scale = { base_tenths = 9, step_tenths = 1 }
 lod_recommended = [1, 3]
 
+[device.caps]
+dpi = "rw"
+dpi_stages = "rw"
+polling = "rw"
+lod = "rw"
+motion_sync = "rw"
+line_corr = "rw"
+wave_corr = "rw"
+debounce_press = "rw"
+debounce_release = "rw"
+sleep = "rw"
+battery = "r"
+
 # 同一个鼠标插线后的身份：PID 换成 0x4414，命令通道与帧格式和接收器一致
 # （读 0x0880/0x0884/0x08C0/DPI 表、写块 + 0xA3 提交都在有线模式实测通过）。
 # 不认这个 PID，插着线时设备会整个从列表里消失。
@@ -70,6 +150,19 @@ lod = [1, 11]
 lod_scale = { base_tenths = 9, step_tenths = 1 }
 lod_recommended = [1, 3]
 
+[device.caps]
+dpi = "rw"
+dpi_stages = "rw"
+polling = "rw"
+lod = "rw"
+motion_sync = "rw"
+line_corr = "rw"
+wave_corr = "rw"
+debounce_press = "rw"
+debounce_release = "rw"
+sleep = "rw"
+battery = "r"
+
 # ---------------------------------------------------------------------------
 # 罗技 Lightspeed 接收器（G304）
 # ---------------------------------------------------------------------------
@@ -93,6 +186,13 @@ polling_hz = [125, 250, 500, 1000]
 debounce = [1, 32]
 sleep = [5, 120]
 lod = [1, 11]
+
+# 传感器调参（LOD / 移动同步 / 修正 / 防抖）这份固件没有暴露，故不声明。
+[device.caps]
+dpi = "rw"
+dpi_stages = "rw"
+polling = "rw"
+battery = "r"
 
 # ---------------------------------------------------------------------------
 # 只读键盘：能识别、不配置
@@ -161,3 +261,8 @@ polling_hz = [125, 250, 500, 1000]
 debounce = [1, 32]
 sleep = [5, 120]
 lod = [1, 11]
+
+# 回退只承诺"读电量与当前 DPI"：写入一律关闭，数据文件里也不许声明 "rw"。
+[fallback.caps]
+dpi = "r"
+battery = "r"

@@ -13,9 +13,10 @@
 //!   stages and the report rate, i.e. everything that survives a power cycle.
 //!   Writing it means recomputing the sector's CRC16, see `write_sector`.
 //!
-//! The verified G304 sector layout lives in [`G304`]; other models use `None`
-//! until their layout has been checked on real hardware. Raw bytes, CRCs and
-//! the experiments behind them: `docs/logitech-g304.md`.
+//! Verified sector layouts are data: `[device.hidpp]` in
+//! `registry/devices.toml`. Models without one use `None` until their layout
+//! has been checked on real hardware. Raw bytes, CRCs and the experiments
+//! behind them: `docs/logitech-g304.md`, `docs/protocol-onboarding.md`.
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -71,13 +72,16 @@ const GENERIC_DPI_MAX: u16 = 26000;
 /// 一个经过真机验证的 HID++ 板载 profile 布局。
 ///
 /// HID++ 的 feature 发现、报文、CRC 和分块传输是协议层；这里只放某型号
-/// 扇区的结构：长度、尾读规则、profile 字段偏移、档位数、名称匹配和能力。
+/// 扇区的结构：长度、尾读规则、profile 字段偏移与档位数。
+///
+/// 这些字段全部来自 `registry/devices.toml` 的 `[device.hidpp]` 表，逐项是
+/// 纯数字，新增型号不必再写 Rust 常量。能力位（`Caps`）不在这里：它是
+/// 「型号 × 固件」的属性，随 [`crate::driver::DriverSpec`] 一起传进来。
 /// 未验证型号用 `None`，只能改当前 DPI，不碰扇区。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HidppLayout {
-    /// 验证时的型号名，用于日志和"布局不匹配"的提示。
-    pub model: &'static str,
-    /// 设备自报名字里必须包含的片段（不区分大小写）。
+    /// 设备自报名字里必须包含的片段（不区分大小写）。空字符串表示不设门槛：
+    /// 只有 VID/PID 与扇区大小参与复核。
     pub name_contains: &'static str,
     pub sector_len: usize,
     /// 尾部那次读取的起点。G304 拒绝从 240 起读，所以从 239 开始。
@@ -93,8 +97,6 @@ pub struct HidppLayout {
     pub default_index_at: usize,
     pub dpi_at: usize,
     pub stages: usize,
-    /// Blocks this model actually exposes with this layout.
-    pub caps: Caps,
     /// 该固件是否把应答里的 `swid` 清零。G304 接收器实测返回 `0x00` 而不是
     /// 请求里的 `0x0A`，此时标准 HID++ 的 swid 校验必须关掉，只按设备索引
     /// 和功能索引匹配；其他型号保持严格校验，挡住接收器上别的软件的应答。
@@ -108,32 +110,20 @@ impl HidppLayout {
     }
 }
 
-/// G304 的板载布局。2026-10-31 在真机上验证：扇区 255 字节（`info` 报
-/// `0x00FF`），末尾两字节 CRC16；设备拒绝从 240 起读，尾部从 239 读并
-/// 丢掉重复的第一个字节。见 `docs/logitech-g304.md`。
-pub const G304: HidppLayout = HidppLayout {
-    model: "G304",
-    name_contains: "g304",
-    sector_len: 255,
-    tail_read_at: 239,
-    tail_overlap: 1,
-    read_chunk: 16,
-    write_chunk: 16,
-    report_rate_at: 0,
-    default_index_at: 1,
-    dpi_at: 3,
-    stages: 5,
-    caps: Caps::MOUSE_STAGES,
-    zeroed_reply_swid: true,
-};
-
 /// 把布局声明的能力和这次 feature discovery 的结果合起来。
 ///
-/// 布局描述"这个型号理论上有什么"，feature 描述"这台设备实际应答了什么"；
-/// 两者都成立才在界面上开放对应控件。未验证布局按 DPI-only 处理，电池始终
-/// 由 `0x1000` 是否出现决定。
-fn caps_for(layout: Option<&HidppLayout>, has_dpi: bool, has_battery: bool) -> Caps {
-    let base = layout.map(|l| l.caps).unwrap_or(Caps::MOUSE_DPI);
+/// `base` 来自注册表 `[device.caps]`，描述"这个型号理论上有什么"；feature
+/// 描述"这台设备实际应答了什么"；两者都成立才在界面上开放对应控件。未验证
+/// 布局按 DPI-only 处理，电池始终由 `0x1000` 是否出现决定。
+/// 这一帧是不是写类命令：`func<<4 | swid` 的高半字节 ≥ 6 是扇区写入/提交。
+///
+/// HID++ 2.0 的板载 profile 功能号里，0–5 是读、6 以上是写。回放测试用它
+/// 证明只读会话没有写过设备。
+pub(crate) fn is_write_frame(frame: &[u8]) -> bool {
+    frame.get(3).is_some_and(|b| b >> 4 >= 6)
+}
+
+fn caps_for(base: Caps, has_dpi: bool, has_battery: bool) -> Caps {
     let pick = |access: Access, present: bool| {
         if present {
             access
@@ -181,6 +171,9 @@ pub struct Hidpp {
     /// 专有的；`None` 表示未验证，只能改当前 DPI，不碰扇区。
     layout: Option<&'static HidppLayout>,
     limits: Limits,
+    /// 注册表声明的能力块，来自 `[device.caps]`。feature discovery 之后由
+    /// [`caps_for`] 与本机实际应答取交集，未验证型号再降级成只读。
+    caps: Caps,
     /// Last profile read: DPI stages, report rate, default index. Kept so a
     /// burst of edits does not re-read the whole sector per command.
     stages: Vec<u16>,
@@ -228,8 +221,9 @@ impl Hidpp {
         path: &[u16],
         layout: Option<&'static HidppLayout>,
         limits: Limits,
+        caps: Caps,
     ) -> Result<Hidpp, String> {
-        Self::open_with(path, layout, limits, false, true)
+        Self::open_with(path, layout, limits, caps, false, true)
     }
 
     /// 未验证型号的入口：传输与普通会话完全相同（保留同步回退），但能力位
@@ -239,9 +233,10 @@ impl Hidpp {
         path: &[u16],
         layout: Option<&'static HidppLayout>,
         limits: Limits,
+        caps: Caps,
         writable: bool,
     ) -> Result<Hidpp, String> {
-        Self::open_with(path, layout, limits, false, writable)
+        Self::open_with(path, layout, limits, caps, false, writable)
     }
 
     /// 只读诊断入口：打开只做 feature discovery、名称和扇区读取。`apply` /
@@ -251,16 +246,18 @@ impl Hidpp {
         path: &[u16],
         layout: Option<&'static HidppLayout>,
         limits: Limits,
+        caps: Caps,
     ) -> Result<Hidpp, ReadFailure> {
         let io: Box<dyn HidTransport> =
             Box::new(OverlappedHid::open_strict(path, REPORT_LEN).map_err(ReadFailure::Failed)?);
-        Self::with_transport(io, Arc::new(SystemClock), layout, limits, true, false)
+        Self::with_transport(io, Arc::new(SystemClock), layout, limits, caps, true, false)
     }
 
     fn open_with(
         path: &[u16],
         layout: Option<&'static HidppLayout>,
         limits: Limits,
+        caps: Caps,
         read_only: bool,
         writable: bool,
     ) -> Result<Hidpp, String> {
@@ -274,6 +271,7 @@ impl Hidpp {
             Arc::new(SystemClock),
             layout,
             limits,
+            caps,
             read_only,
             writable,
         )
@@ -396,6 +394,7 @@ impl Hidpp {
         clock: Arc<dyn Clock>,
         layout: Option<&'static HidppLayout>,
         limits: Limits,
+        caps: Caps,
         read_only: bool,
         writable: bool,
     ) -> Result<Hidpp, ReadFailure> {
@@ -413,6 +412,7 @@ impl Hidpp {
             profile_sector: None,
             layout: None,
             limits,
+            caps,
             stages: Vec::new(),
             default_index: 0,
             pending_default: None,
@@ -1482,7 +1482,7 @@ impl Hidpp {
     }
 
     fn current_caps(&self) -> Caps {
-        let caps = caps_for(self.layout, self.f_dpi.is_some(), self.f_battery.is_some());
+        let caps = caps_for(self.caps, self.f_dpi.is_some(), self.f_battery.is_some());
         // 未验证型号一律只读：这份结果同时驱动界面控件与写入校验，不能只
         // 在一处生效。
         if self.writable {
@@ -2060,11 +2060,26 @@ impl Driver for Hidpp {
 mod tests {
     use super::*;
 
+    /// 从注册表取 G304 的布局：布局是数据，测试也不能再引用一个 Rust 常量，
+    /// 否则数据文件改错时测试照样通过。
+    fn g304_spec() -> crate::driver::DriverSpec {
+        crate::driver::profile(0x046D, 0xC53F)
+            .and_then(|p| p.driver)
+            .expect("Lightspeed 注册项必须带驱动")
+    }
+
+    fn g304() -> &'static HidppLayout {
+        let crate::driver::Layout::Hidpp(Some(layout)) = g304_spec().protocol.layout() else {
+            panic!("G304 必须有已验证的 HID++ 布局");
+        };
+        layout
+    }
+
     /// Control sector read from the G304: profile 1 at sector 1, then fill,
     /// then the CRC the device stored.
     fn shipped_sector() -> Vec<u8> {
         let mut sector = vec![0x00, 0x01, 0x01, 0x00, 0xFF, 0xFF, 0x00, 0x00];
-        sector.resize(G304.sector_len - 2, 0xFF);
+        sector.resize(g304().sector_len - 2, 0xFF);
         sector.extend_from_slice(&[0x58, 0x7C]);
         sector
     }
@@ -2086,7 +2101,7 @@ mod tests {
         assert!(sector_crc_valid(&good));
 
         let mut flipped = good.clone();
-        flipped[G304.dpi_at] ^= 0x01;
+        flipped[g304().dpi_at] ^= 0x01;
         assert!(!sector_crc_valid(&flipped));
 
         let crc_at = good.len() - 2;
@@ -2109,44 +2124,60 @@ mod tests {
         assert_eq!(3200u16.clamp(DPI_MIN, DPI_MAX), 3200);
     }
 
-    /// 能力位必须同时受布局和 feature discovery 约束，不能因为“是鼠标”
-    /// 就假设有 DPI/电量。没有 0x2201 时 `dpi=false`，UI 不会再放一个
-    /// 写了也没效果的编辑框。
+    /// 能力位必须同时受数据声明的能力和 feature discovery 约束，不能因为
+    /// “是鼠标”就假设有 DPI/电量。没有 0x2201 时 `dpi=false`，UI 不会再放
+    /// 一个写了也没效果的编辑框。
     #[test]
     fn caps_follow_feature_discovery() {
-        let none = caps_for(None, false, false);
+        let none = caps_for(Caps::default(), false, false);
         assert!(!none.dpi.write);
         assert!(!none.dpi_stages.write);
         assert!(!none.polling.write);
         assert!(!none.has_sensor_settings());
         assert!(!none.battery.read);
 
-        let dpi_only = caps_for(None, true, true);
+        let dpi_only = caps_for(Caps::MOUSE_DPI, true, true);
         assert!(dpi_only.dpi.write);
         assert!(!dpi_only.dpi_stages.write);
         assert!(!dpi_only.polling.write);
         assert!(dpi_only.battery.read);
 
-        let full = caps_for(Some(&G304), true, true);
-        assert_eq!(full, G304.caps);
+        let full = caps_for(Caps::MOUSE_STAGES, true, true);
+        assert_eq!(full, Caps::MOUSE_STAGES);
         assert!(full.battery.read);
 
-        let no_battery = caps_for(Some(&G304), true, false);
+        let no_battery = caps_for(Caps::MOUSE_STAGES, true, false);
         assert!(no_battery.dpi_stages.write);
         assert!(!no_battery.battery.read);
 
-        let no_dpi = caps_for(Some(&G304), false, true);
+        let no_dpi = caps_for(Caps::MOUSE_STAGES, false, true);
         assert!(!no_dpi.dpi.write);
         assert!(!no_dpi.dpi_stages.write);
         assert!(no_dpi.polling.write);
+    }
+
+    /// 写帧判定：功能号高半字节 ≥ 6 是写。0–5 的读命令必须放过，边界 5/6
+    /// 也要对上——差一位就会让只读断言永远通过。
+    #[test]
+    fn write_frames_are_told_apart_from_reads() {
+        let frame = |func_swid: u8| [0x11u8, 0x01, 0x07, func_swid];
+        for read in [0x00u8, 0x10, 0x50, 0x5A] {
+            assert!(!is_write_frame(&frame(read)), "{read:#04X} 是读");
+        }
+        for write in [0x60u8, 0x70, 0x90, 0x6A] {
+            assert!(is_write_frame(&frame(write)), "{write:#04X} 是写");
+        }
+        // 短帧不能 panic，也不能被当成写。
+        assert!(!is_write_frame(&[0x11, 0x01, 0x07]));
+        assert!(!is_write_frame(&[]));
     }
 
     /// 接收器是通用的：只有 G304 的扇区布局验证过，其他型号必须降级。
     /// 同时钉住布局内部自洽，避免偏移/长度改错后测试仍然通过。
     #[test]
     fn g304_layout_is_internally_consistent() {
-        let l = &G304;
-        assert_eq!(l.model, "G304");
+        let l = g304();
+        assert_eq!(l.name_contains, "g304");
         assert!(l.supports_name("G304 Lightspeed Wireless Gaming Mouse"));
         assert!(l.supports_name("g304 lightspeed"));
         assert!(!l.supports_name("G502 HERO"));
@@ -2167,7 +2198,6 @@ mod tests {
         assert!(l.tail_overlap < REPORT_LEN - 4);
         assert!(l.read_chunk > 0);
         assert!(l.write_chunk > 0);
-        assert_eq!(l.caps, Caps::MOUSE_STAGES);
         // 这台固件把应答的 swid 清零；匹配策略必须跟着型号走。
         assert!(l.zeroed_reply_swid);
         // 与真机扇区一致的边界：255 = 15×16 + 15。
@@ -2195,7 +2225,7 @@ mod tests {
     #[test]
     fn block_ranges_never_drop_the_tail() {
         let lens = |n: usize| {
-            block_ranges(n, G304.write_chunk)
+            block_ranges(n, g304().write_chunk)
                 .map(|r| r.len())
                 .collect::<Vec<_>>()
         };
@@ -2207,8 +2237,8 @@ mod tests {
         full.push(15);
         assert_eq!(lens(255), full);
         assert_eq!(
-            block_ranges(255, G304.write_chunk).map(|r| r.end).max(),
-            Some(G304.sector_len)
+            block_ranges(255, g304().write_chunk).map(|r| r.end).max(),
+            Some(g304().sector_len)
         );
     }
 
@@ -2216,43 +2246,45 @@ mod tests {
     /// 一次尾读（设备拒绝从 240 起读）。
     #[test]
     fn sector_reads_cover_the_whole_sector() {
-        let head: Vec<usize> = (0..=G304.tail_read_at).step_by(G304.read_chunk).collect();
-        let offsets: Vec<usize> = sector_read_offsets(&G304).collect();
+        let head: Vec<usize> = (0..=g304().tail_read_at)
+            .step_by(g304().read_chunk)
+            .collect();
+        let offsets: Vec<usize> = sector_read_offsets(g304()).collect();
         assert_eq!(offsets.len(), head.len() + 1);
         assert_eq!(&offsets[..head.len()], head.as_slice());
-        assert_eq!(offsets[head.len()], G304.tail_read_at);
+        assert_eq!(offsets[head.len()], g304().tail_read_at);
         // 前 15 次各 16 字节，尾读从 239 起 15 字节（239 与上一块重复）。
         assert_eq!(
-            head.len() * G304.read_chunk + (REPORT_LEN - 4 - G304.tail_overlap),
-            G304.sector_len
+            head.len() * g304().read_chunk + (REPORT_LEN - 4 - g304().tail_overlap),
+            g304().sector_len
         );
     }
 
     /// profile 扇区的字段偏移：回报率、默认档位、五个小端 DPI 槽。
     #[test]
     fn parses_profile_fields_from_the_sector() {
-        let mut sector = vec![0u8; G304.sector_len];
-        sector[G304.report_rate_at] = 4;
-        sector[G304.default_index_at] = 2;
+        let mut sector = vec![0u8; g304().sector_len];
+        sector[g304().report_rate_at] = 4;
+        sector[g304().default_index_at] = 2;
         for (i, v) in [400u16, 800, 1600, 0, 0].into_iter().enumerate() {
-            let at = G304.dpi_at + i * 2;
+            let at = g304().dpi_at + i * 2;
             sector[at..at + 2].copy_from_slice(&v.to_le_bytes());
         }
-        let p = parse_profile(&sector, &G304);
+        let p = parse_profile(&sector, g304());
         assert_eq!(p.stages, vec![400, 800, 1600]);
         assert_eq!(p.default_index, 2);
         assert_eq!(p.polling_hz, 250);
 
         // 回报率为 0 时退化到 1 ms，UI 才不会除零。
-        sector[G304.report_rate_at] = 0;
-        assert_eq!(parse_profile(&sector, &G304).polling_hz, 1000);
+        sector[g304().report_rate_at] = 0;
+        assert_eq!(parse_profile(&sector, g304()).polling_hz, 1000);
     }
 
     /// 写完 CRC 之后，改过的扇区必须重新通过校验。
     #[test]
     fn stamping_the_crc_makes_a_modified_sector_valid() {
         let mut sector = shipped_sector();
-        sector[G304.dpi_at] ^= 0x11;
+        sector[g304().dpi_at] ^= 0x11;
         assert!(!sector_crc_valid(&sector));
         stamp_crc(&mut sector);
         assert!(sector_crc_valid(&sector));
@@ -2263,19 +2295,19 @@ mod tests {
     #[test]
     fn pending_stage_travels_with_any_sector_write() {
         let mut sector = shipped_sector();
-        assert_eq!(sector[G304.default_index_at], 1);
+        assert_eq!(sector[g304().default_index_at], 1);
         assert_eq!(
-            carry_pending_stage(&mut sector, Some(2), G304.default_index_at),
+            carry_pending_stage(&mut sector, Some(2), g304().default_index_at),
             Some(2)
         );
-        assert_eq!(sector[G304.default_index_at], 2);
+        assert_eq!(sector[g304().default_index_at], 2);
         // 扇区里已经是这一档：不算改动，也不重复记账。
         assert_eq!(
-            carry_pending_stage(&mut sector, Some(2), G304.default_index_at),
+            carry_pending_stage(&mut sector, Some(2), g304().default_index_at),
             None
         );
         assert_eq!(
-            carry_pending_stage(&mut sector, None, G304.default_index_at),
+            carry_pending_stage(&mut sector, None, g304().default_index_at),
             None
         );
     }
@@ -2373,7 +2405,7 @@ mod tests {
                     5 => {
                         let off = u16::from_be_bytes([report[6], report[7]]) as usize;
                         if off < dev.sector.len() {
-                            let end = (off + G304.read_chunk).min(dev.sector.len());
+                            let end = (off + g304().read_chunk).min(dev.sector.len());
                             reply[4..4 + (end - off)].copy_from_slice(&dev.sector[off..end]);
                         }
                         dev.replies.push_back(reply);
@@ -2402,8 +2434,8 @@ mod tests {
                         }
                         dev.sector_writes += 1;
                         if dev.reload_on_commit && !dev.swallow_commit {
-                            let idx = dev.sector[G304.default_index_at] as usize;
-                            let at = G304.dpi_at + idx * 2;
+                            let idx = dev.sector[g304().default_index_at] as usize;
+                            let at = g304().dpi_at + idx * 2;
                             dev.dpi = u16::from_le_bytes([dev.sector[at], dev.sector[at + 1]]);
                         }
                         // 扇区已经改完、传感器也重载了，只是这一帧应答丢了。
@@ -2449,14 +2481,14 @@ mod tests {
     }
 
     fn fake_sector() -> Vec<u8> {
-        let mut sector = vec![0u8; G304.sector_len];
-        sector[G304.report_rate_at] = 1;
-        sector[G304.default_index_at] = 0;
+        let mut sector = vec![0u8; g304().sector_len];
+        sector[g304().report_rate_at] = 1;
+        sector[g304().default_index_at] = 0;
         for (i, dpi) in [400u16, 800, 1600, 3200, 6400].into_iter().enumerate() {
-            let at = G304.dpi_at + i * 2;
+            let at = g304().dpi_at + i * 2;
             sector[at..at + 2].copy_from_slice(&dpi.to_le_bytes());
         }
-        for b in &mut sector[G304.dpi_at + 10..G304.sector_len - 2] {
+        for b in &mut sector[g304().dpi_at + 10..g304().sector_len - 2] {
             *b = 0xFF;
         }
         stamp_crc(&mut sector);
@@ -2481,11 +2513,9 @@ mod tests {
             f_dpi: Some(3),
             f_onboard: Some(7),
             profile_sector: Some(1),
-            layout: Some(&G304),
-            limits: crate::driver::profile(0x046D, 0xC53F)
-                .and_then(|p| p.driver)
-                .expect("Lightspeed 注册项必须带驱动")
-                .limits,
+            layout: Some(g304()),
+            limits: g304_spec().limits,
+            caps: g304_spec().caps,
             stages: vec![400, 800, 1600, 3200, 6400],
             default_index: 0,
             pending_default: None,
@@ -2917,8 +2947,8 @@ mod tests {
         state.lock().unwrap().dpi_read_timeout = true;
         let mut dev = test_hidpp(io);
         let err = dev
-            .update_profile(&G304, |data| {
-                data[G304.report_rate_at] = 4;
+            .update_profile(g304(), |data| {
+                data[g304().report_rate_at] = 4;
                 true
             })
             .unwrap_err();
@@ -2940,8 +2970,8 @@ mod tests {
         let mut dev = test_hidpp(io);
 
         let err = dev
-            .update_profile(&G304, |data| {
-                data[G304.report_rate_at] = 4;
+            .update_profile(g304(), |data| {
+                data[g304().report_rate_at] = 4;
                 true
             })
             .unwrap_err();
@@ -2951,7 +2981,7 @@ mod tests {
         {
             let mut s = state.lock().unwrap();
             assert_eq!(s.sector_writes, 1);
-            assert_eq!(s.sector[G304.report_rate_at], 4);
+            assert_eq!(s.sector[g304().report_rate_at], 4);
             assert_eq!(s.dpi, 400, "提交应按默认档位重载传感器");
             s.dpi_set_fails = false;
         }
@@ -2971,8 +3001,8 @@ mod tests {
         let mut dev = test_hidpp(io);
 
         let err = dev
-            .update_profile(&G304, |data| {
-                data[G304.report_rate_at] = 4;
+            .update_profile(g304(), |data| {
+                data[g304().report_rate_at] = 4;
                 true
             })
             .unwrap_err();
@@ -2982,7 +3012,7 @@ mod tests {
         assert_eq!(dev.pending_restore, None, "当场恢复成功就不该留尾巴");
         let s = state.lock().unwrap();
         assert_eq!(s.sector_writes, 1, "提交确实送到了设备");
-        assert_eq!(s.sector[G304.report_rate_at], 4, "扇区已经落盘");
+        assert_eq!(s.sector[g304().report_rate_at], 4, "扇区已经落盘");
         assert_eq!(s.dpi, 800, "传感器要回到提交前的值，而不是扇区默认档位");
     }
 
@@ -2998,8 +3028,8 @@ mod tests {
         let mut dev = test_hidpp(io);
 
         let err = dev
-            .update_profile(&G304, |data| {
-                data[G304.report_rate_at] = 4;
+            .update_profile(g304(), |data| {
+                data[g304().report_rate_at] = 4;
                 true
             })
             .unwrap_err();
@@ -3056,8 +3086,8 @@ mod tests {
         state.lock().unwrap().dpi_set_fails = true;
         let mut dev = test_hidpp(io);
         let _ = dev
-            .update_profile(&G304, |data| {
-                data[G304.report_rate_at] = 4;
+            .update_profile(g304(), |data| {
+                data[g304().report_rate_at] = 4;
                 true
             })
             .unwrap_err();
@@ -3096,8 +3126,8 @@ mod tests {
         let mut dev = test_hidpp(io);
 
         let _ = dev
-            .update_profile(&G304, |data| {
-                data[G304.report_rate_at] = 4;
+            .update_profile(g304(), |data| {
+                data[g304().report_rate_at] = 4;
                 true
             })
             .unwrap_err();
@@ -3128,7 +3158,7 @@ mod tests {
 
         let s = state.lock().unwrap();
         assert_eq!(s.sector_writes, 1);
-        assert_eq!(s.sector[G304.default_index_at], 2);
+        assert_eq!(s.sector[g304().default_index_at], 2);
         assert_eq!(s.dpi, 800);
     }
 
@@ -3228,14 +3258,14 @@ mod tests {
         let s = state.lock().unwrap();
         assert_eq!(s.sector_writes, 1, "整轮只提交一次");
         assert_eq!(
-            u16::from_le_bytes([s.sector[G304.dpi_at + 2], s.sector[G304.dpi_at + 3]]),
+            u16::from_le_bytes([s.sector[g304().dpi_at + 2], s.sector[g304().dpi_at + 3]]),
             900
         );
         assert_eq!(
-            u16::from_le_bytes([s.sector[G304.dpi_at + 4], s.sector[G304.dpi_at + 5]]),
+            u16::from_le_bytes([s.sector[g304().dpi_at + 4], s.sector[g304().dpi_at + 5]]),
             1700
         );
-        assert_eq!(s.sector[G304.report_rate_at], 4, "扇区仍存毫秒间隔");
+        assert_eq!(s.sector[g304().report_rate_at], 4, "扇区仍存毫秒间隔");
         assert_eq!(dev.polling_hz, 250);
         assert_eq!(snap.polling_hz, 250);
     }
@@ -3298,16 +3328,16 @@ mod tests {
         assert_eq!(snap.dpi_current, Some(1700));
     }
 
-    /// 布局把字段声明为只读后，写入口必须在发第一帧之前拒绝整批命令：
+    /// 数据把字段声明为只读后，写入口必须在发第一帧之前拒绝整批命令：
     /// 界面会隐藏控件，但过期页面或程序调用不受界面约束。
     #[test]
     fn read_only_layout_fields_reject_writes_before_the_device() {
         let (io, state) = FakeIo::new(fake_sector(), 800);
         let mut dev = test_hidpp(io);
-        let mut layout = G304;
-        layout.caps.polling = Access::READ_ONLY;
-        layout.caps.dpi = Access::READ_ONLY;
-        dev.layout = Some(Box::leak(Box::new(layout)));
+        let mut caps = Caps::MOUSE_STAGES;
+        caps.polling = Access::READ_ONLY;
+        caps.dpi = Access::READ_ONLY;
+        dev.caps = caps;
         let mut snap = Snapshot {
             caps: Caps::MOUSE_STAGES,
             polling_hz: 1000,
@@ -3345,7 +3375,7 @@ mod tests {
         dev.f_battery = Some(5);
         assert_eq!(dev.read_only_battery().expect("回放电量"), Some(30));
         assert_eq!(log.sent().len(), expected, "回放表必须恰好用完");
-        log.assert_hidpp_read_only();
+        log.assert_read_only(g304_spec().protocol);
     }
 
     /// 回放用的单交换会话。`responses` 是 JSON 片段：裸帧字符串沿用交换级
@@ -3428,7 +3458,7 @@ mod tests {
         dev.f_battery = Some(5);
         let err = dev.read_only_battery().unwrap_err();
         assert!(err.contains("错误 0x01"), "{err}");
-        log.assert_hidpp_read_only();
+        log.assert_read_only(g304_spec().protocol);
     }
 
     /// 回放完整只读诊断会话：打开、身份复核、设备名、两块扇区、当前 DPI
@@ -3446,9 +3476,16 @@ mod tests {
             .expect("Lightspeed 注册项必须带驱动")
             .limits;
         let clock = transport.clock();
-        let mut dev =
-            Hidpp::with_transport(Box::new(transport), clock, Some(&G304), limits, true, false)
-                .expect("回放完整只读会话");
+        let mut dev = Hidpp::with_transport(
+            Box::new(transport),
+            clock,
+            Some(g304()),
+            limits,
+            g304_spec().caps,
+            true,
+            false,
+        )
+        .expect("回放完整只读会话");
         let _ = dev.read_only_snapshot().expect("回放只读快照");
         let (frames, dropped) = crate::driver::trace::take();
 
@@ -3483,9 +3520,16 @@ mod tests {
             .expect("Lightspeed 注册项必须带驱动")
             .limits;
         let clock = transport.clock();
-        let mut dev =
-            Hidpp::with_transport(Box::new(transport), clock, Some(&G304), limits, true, false)
-                .expect("回放完整只读会话");
+        let mut dev = Hidpp::with_transport(
+            Box::new(transport),
+            clock,
+            Some(g304()),
+            limits,
+            g304_spec().caps,
+            true,
+            false,
+        )
+        .expect("回放完整只读会话");
 
         let snap = dev.read_only_snapshot().expect("回放只读快照");
         assert_eq!(snap.model, "G304 Lightspeed Wireless Gaming Mouse");
@@ -3495,7 +3539,7 @@ mod tests {
         assert_eq!(snap.dpi_current, Some(800));
         assert_eq!(dev.read_only_battery().expect("回放电量"), Some(30));
         assert_eq!(log.sent().len(), expected, "回放表必须恰好用完");
-        log.assert_hidpp_read_only();
+        log.assert_read_only(g304_spec().protocol);
     }
 
     /// 只读诊断入口不得触发补偿写入：即使驱动里还有未落盘档位和未恢复
@@ -3528,7 +3572,7 @@ mod tests {
 
         let caps = dev.current_caps();
         // 读能力必须与验证等级无关：降级只清写入位。
-        let expected = caps_for(dev.layout, dev.f_dpi.is_some(), dev.f_battery.is_some());
+        let expected = caps_for(dev.caps, dev.f_dpi.is_some(), dev.f_battery.is_some());
         assert_eq!(caps.dpi.read, expected.dpi.read);
         assert_eq!(caps.battery.read, expected.battery.read);
         assert!(caps.dpi.read, "未验证型号仍要显示当前 DPI");
@@ -3645,7 +3689,11 @@ mod tests {
             };
             dev.apply_batch(&[Cmd::Polling(hz)], &mut snap).unwrap();
             let s = state.lock().unwrap();
-            assert_eq!(s.sector[G304.report_rate_at], ms, "{hz} Hz 应写成 {ms} ms");
+            assert_eq!(
+                s.sector[g304().report_rate_at],
+                ms,
+                "{hz} Hz 应写成 {ms} ms"
+            );
         }
     }
 
@@ -3759,7 +3807,7 @@ mod tests {
         let mut dev = hidpp_with(io);
         dev.f_fw = Some(F_FW);
         dev.unit_id = Some("3412A70C".into());
-        dev.layout = Some(&G304);
+        dev.layout = Some(g304());
         dev.profile_sector = Some(1);
 
         let err = dev.confirm_identity_after_open().unwrap_err();
@@ -3879,7 +3927,7 @@ mod tests {
         let (io, state) = FakeIo::new(fake_sector(), 800);
         // 破坏 CRC：扇区读取成功但校验失败，update_profile 会在开始写之前
         // 返回 Rejected；此时传感器已经被 Activate 切过。
-        state.lock().unwrap().sector[G304.sector_len - 1] ^= 0xFF;
+        state.lock().unwrap().sector[g304().sector_len - 1] ^= 0xFF;
         let mut dev = test_hidpp(io);
         let mut snap = Snapshot {
             dpi: vec![400, 800, 1600, 3200, 6400],
@@ -4004,7 +4052,7 @@ mod tests {
         dev.settle_default_stage();
         assert_eq!(dev.pending_default, None);
         assert!(dev.save_error.is_none());
-        assert_eq!(state.lock().unwrap().sector[G304.default_index_at], 2);
+        assert_eq!(state.lock().unwrap().sector[g304().default_index_at], 2);
     }
 
     /// 默认档位保存失败后，改回报率等修改会顺带把档位写进扇区；这次合并
@@ -4019,8 +4067,8 @@ mod tests {
         assert!(dev.save_error.is_some());
 
         state.lock().unwrap().fail_start_write = false;
-        dev.update_profile(&G304, |data| {
-            data[G304.report_rate_at] = 4;
+        dev.update_profile(g304(), |data| {
+            data[g304().report_rate_at] = 4;
             true
         })
         .unwrap();
@@ -4029,6 +4077,6 @@ mod tests {
         assert!(dev.save_error.is_none(), "合并保存成功后不能残留旧错误");
         assert_eq!(dev.save_failures, 0);
         assert_eq!(dev.save_retry_at, None);
-        assert_eq!(state.lock().unwrap().sector[G304.default_index_at], 2);
+        assert_eq!(state.lock().unwrap().sector[g304().default_index_at], 2);
     }
 }

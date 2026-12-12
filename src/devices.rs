@@ -8,7 +8,8 @@ use eframe::egui;
 
 use crate::demo;
 use crate::driver::{
-    self, ConfirmResult, DeviceType, Driver, DriverSpec, Limits, WriteError, WriteOutcome,
+    self, ConfirmResult, DeviceType, Driver, DriverSpec, Limits, Verification, WriteError,
+    WriteOutcome,
 };
 
 pub use crate::driver::{Cmd, Snapshot};
@@ -114,6 +115,9 @@ pub struct DeviceInfo {
     /// 是否可以写入。`has_config` 只说明有驱动（能读配置）；未验证型号
     /// 有驱动但不可写，配置页按这个字段禁用控件并说明原因。
     pub writable: bool,
+    /// 该型号的验证等级。界面据此区分"能写"和"写得进去且断电后还在"：
+    /// 只有 `write_verified` 会在配置页多一句持久化提示。
+    pub evidence: Option<Verification>,
     /// 该型号的取值范围，配置页的步进/下拉都从这里取。
     pub limits: Limits,
     /// 只读原因：没有驱动时说明为什么只能列出来，有驱动但未验证时说明
@@ -416,7 +420,7 @@ fn spawn_worker(
     let worker_busy = busy.clone();
     let worker_abort = abort.clone();
     let handle = std::thread::Builder::new()
-        .name(format!("{:?}-worker", spec.protocol.kind()))
+        .name(format!("{}-worker", spec.protocol.name()))
         .spawn(move || {
             real_worker(
                 path,
@@ -2505,6 +2509,7 @@ impl DeviceManager {
                     connection: dev.connection,
                     has_config: has_worker,
                     writable: dev.writable,
+                    evidence: dev.evidence,
                     limits: dev.limits,
                     reason: dev.reason,
                 },
@@ -3086,6 +3091,7 @@ mod tests {
                 connection,
                 has_config: false,
                 writable: false,
+                evidence: None,
                 limits: Limits::default(),
                 reason: None,
             },

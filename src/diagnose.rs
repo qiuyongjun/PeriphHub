@@ -13,8 +13,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::driver::{
-    fallback, profile, trace, DeviceType, Hidpp, HidppLayout, Limits, Protocol, Rapoo, RapooLayout,
-    ReadFailure, Snapshot,
+    fallback, profile, trace, Caps, DeviceType, Hidpp, HidppLayout, Layout, Limits, Protocol,
+    Rapoo, RapooLayout, ReadFailure, Snapshot,
 };
 use crate::hid::{self, ConnectionType, HidDevice};
 
@@ -387,11 +387,9 @@ fn device_report(session: u32, dev: &HidDevice, observed: Observation) -> Device
     }
 }
 
+/// 协议名直接用注册表里的族名：新增协议族不用回来补一行 match。
 fn protocol_code(protocol: Protocol) -> &'static str {
-    match protocol {
-        Protocol::Rapoo(_) => "rapoo",
-        Protocol::Hidpp(_) => "hidpp",
-    }
+    protocol.name()
 }
 
 fn kind_code(kind: DeviceType) -> &'static str {
@@ -434,15 +432,22 @@ fn read_device(dev: &HidDevice) -> Vec<ReadEntry> {
             "没有可用的厂商配置通道，未发送厂商命令",
         )];
     };
-    match spec.protocol {
-        Protocol::Rapoo(layout) => read_rapoo(dev, layout, spec.limits),
-        Protocol::Hidpp(layout) => read_hidpp(dev, layout, spec.limits),
+    // 只读入口是驱动的固有方法（不在 `Driver` trait 上），所以这里必须按
+    // 布局变体分派。新协议族要在这一步补一个分支——见 onboarding 第 1 步。
+    match spec.protocol.layout() {
+        Layout::Rapoo(layout) => read_rapoo(dev, layout, spec.limits, spec.caps),
+        Layout::Hidpp(layout) => read_hidpp(dev, layout, spec.limits, spec.caps),
     }
 }
 
-fn read_rapoo(dev: &HidDevice, layout: &'static RapooLayout, limits: Limits) -> Vec<ReadEntry> {
+fn read_rapoo(
+    dev: &HidDevice,
+    layout: &'static RapooLayout,
+    limits: Limits,
+    caps: Caps,
+) -> Vec<ReadEntry> {
     let mut out = Vec::new();
-    let mut driver = match Rapoo::open_read_only(&dev.path, layout, limits) {
+    let mut driver = match Rapoo::open_read_only(&dev.path, layout, limits, caps) {
         Ok(driver) => driver,
         Err(e) => return vec![ReadEntry::from_failure("open", e)],
     };
@@ -450,7 +455,7 @@ fn read_rapoo(dev: &HidDevice, layout: &'static RapooLayout, limits: Limits) -> 
         Ok(snap) => push_snapshot(&mut out, &snap),
         Err(e) => out.push(ReadEntry::from_failure("snapshot", e)),
     }
-    if layout.caps.battery.read {
+    if caps.battery.read {
         match driver.read_only_battery() {
             Ok(Some(level)) => out.push(ReadEntry::ok("battery", json!(level))),
             Ok(None) => out.push(ReadEntry::unknown("battery", "设备未返回有效电量")),
@@ -466,9 +471,10 @@ fn read_hidpp(
     dev: &HidDevice,
     layout: Option<&'static HidppLayout>,
     limits: Limits,
+    caps: Caps,
 ) -> Vec<ReadEntry> {
     let mut out = Vec::new();
-    let mut driver = match Hidpp::open_read_only(&dev.path, layout, limits) {
+    let mut driver = match Hidpp::open_read_only(&dev.path, layout, limits, caps) {
         Ok(driver) => driver,
         Err(e) => return vec![ReadEntry::from_failure("open", e)],
     };
