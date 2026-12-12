@@ -1,6 +1,6 @@
 # 0.3.0-beta.5 版本基线
 
-本文件记录保留的 beta.5 基线；beta.6 的 GPW 上游适配见
+本文件记录保留的 beta.5 基线；beta.6 有线版本与当前 beta.7 GPW 接收器适配见
 [gpw-adaptation.md](gpw-adaptation.md)。
 
 冻结日期：2026-12-12。状态：冻结预览基线，已完成 Release 构建与演示启动检查；
@@ -47,6 +47,6 @@ pwsh scripts/package.ps1 -SkipBuild
 本地 Git tag `v0.3.0-beta.5` 指向冻结提交，可通过 `git show v0.3.0-beta.5`
 查看基线；源码 zip 由该 tag 导出。后续修改应基于这份基线独立提交。
 
-下一批优先参考成熟开源实现适配 GPW 有线模式，范围见
+该基线的下一批计划已推进到 beta.6 有线与 beta.7 C539 接收器运行态适配，范围见
 [gpw-adaptation.md](gpw-adaptation.md)。逐项记录来源、自动验证和“本项目未实测”
 状态；不要求维护者买齐设备或亲自测试每个型号。

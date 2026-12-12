@@ -91,3 +91,12 @@ tests/fixtures/
 
 fixture 只保留协议帧。设备实例路径、ContainerId、序列号、用户名和通用
 键鼠输入报文一律不写入；设备用 `device` 元数据描述。
+
+诊断 trace 最多保留 256 帧。Unit UUID 使用占位脱敏：同一编号的占位稳定，
+不同编号使用不同占位。转成 fixture 时，每个占位分别换成不同的测试编号，
+不要全部换成同一个值，否则会丢失接收器槽位和身份变化的关系。
+
+GPW 的有线与 C539 接收器 fixtures 目前均为 `synthetic`，不是本项目真机抓包。
+来源固定为 libratbag `f77322f9c8fa3d6ef27685628a5bed8080954ac9` 和 Solaar
+`e7304c4c451cc9bb4f206a914844525e67856a28`；协议事实与独立实现的边界见
+[GPW 适配说明](../../docs/gpw-adaptation.md)。

@@ -329,26 +329,12 @@ impl Panel {
             .list()
             .iter()
             .filter_map(|e| {
-                let snap = e.state.snap.as_ref()?;
-                if !snap.caps.dpi.read || snap.dpi.is_empty() {
-                    return None;
-                }
-                // 身份与快照必须来自同一次读取：读不到一致的身份就不记基线，
-                // 否则会把这只鼠标的档位记到另一只同型号的设备名下。
-                if !baseline_matches(&e.info, snap) {
-                    return None;
-                }
-                let key = dpi_baseline_key(&e.info);
-                if self.cfg.dpi_baseline.contains_key(&key) {
-                    return None;
-                }
-                // 有实例编号时新键才有第三段，才可能出现“旧键还在”的情况。
-                let legacy = e
-                    .info
-                    .unit_id
-                    .as_ref()
-                    .map(|_| format!("{}|{}", e.info.id.0, e.info.model));
-                Some((key, legacy, snap.dpi.clone()))
+                dpi_baseline_candidate(
+                    &e.info,
+                    e.state.snap.as_deref()?,
+                    e.is_receiver_bound(),
+                    &self.cfg.dpi_baseline,
+                )
             })
             .collect();
         if pending.is_empty() {
@@ -838,6 +824,10 @@ impl Panel {
     /// the titlebar (with its back arrow) and its own scroll position per
     /// device, so returning to a device resumes where the user left off.
     fn show_config_page(&mut self, ui: &mut Ui, id: &DeviceId, p: &'static theme::Palette) {
+        let receiver_bound = self
+            .manager
+            .entry(id)
+            .is_some_and(|e| e.is_receiver_bound());
         let entry = self
             .manager
             .entry(id)
@@ -847,6 +837,9 @@ impl Panel {
         // 也不能把别人的出厂档位当成这只鼠标的。
         let baseline = entry.as_ref().and_then(|(info, state)| {
             let snap = state.snap.as_ref()?;
+            if receiver_bound && !receiver_baseline_ready(info, snap) {
+                return None;
+            }
             if !baseline_matches(info, snap) {
                 return None;
             }
@@ -1753,6 +1746,35 @@ fn baseline_matches(info: &DeviceInfo, snap: &crate::driver::Snapshot) -> bool {
     snap.unit_id == info.unit_id
 }
 
+/// 配对鼠标必须已获授权且具有有效实例编号，初始值才可用于恢复。
+fn receiver_baseline_ready(info: &DeviceInfo, snap: &crate::driver::Snapshot) -> bool {
+    info.writable
+        && snap.unit_id.as_ref().is_some_and(|id| !id.is_empty())
+        && baseline_matches(info, snap)
+}
+
+/// 新绑定接收器不迁移旧只读缓存，避免把另一只同名鼠标的 DPI 当作初始值。
+fn dpi_baseline_candidate(
+    info: &DeviceInfo,
+    snap: &crate::driver::Snapshot,
+    receiver_bound: bool,
+    stored: &BTreeMap<String, Vec<u16>>,
+) -> Option<(String, Option<String>, Vec<u16>)> {
+    if !snap.caps.dpi.read || snap.dpi.is_empty() || !baseline_matches(info, snap) {
+        return None;
+    }
+    if receiver_bound && !receiver_baseline_ready(info, snap) {
+        return None;
+    }
+    let key = dpi_baseline_key(info);
+    if stored.contains_key(&key) {
+        return None;
+    }
+    let legacy = (!receiver_bound && info.unit_id.is_some())
+        .then(|| format!("{}|{}", info.id.0, info.model));
+    Some((key, legacy, snap.dpi.clone()))
+}
+
 /// 设备基线键：container id 在重插后仍稳定，型号能区分同一接收器下换过的
 /// 鼠标，实例编号再区分**同型号**的换配——只看型号时，换一只同型号鼠标
 /// 会沿用前一只的初始档位，把它当成自己的出厂值恢复回去。
@@ -2293,6 +2315,66 @@ mod tests {
         // 一边有、一边没有同样不算同一实例。
         snap.unit_id = Some("3412A70C".into());
         assert!(!baseline_matches(&no_id, &snap));
+    }
+
+    /// 旧只读接收器缓存可能属于另一只同名鼠标，不能成为新实例的恢复目标。
+    #[test]
+    fn bound_receiver_uses_current_instance_instead_of_legacy_cache() {
+        let mut device = info(Some("AABBCCDD"));
+        device.model = "G Pro Wireless".into();
+        let legacy = format!("{}|{}", device.id.0, device.model);
+        let mut stored = BTreeMap::from([(legacy.clone(), vec![800])]);
+        let snap = crate::driver::Snapshot {
+            unit_id: device.unit_id.clone(),
+            caps: crate::driver::Caps::MOUSE_DPI,
+            dpi: vec![1600],
+            ..Default::default()
+        };
+        let (key, migration, values) =
+            dpi_baseline_candidate(&device, &snap, true, &stored).expect("新实例的初始值");
+        assert!(migration.is_none());
+        stored.insert(key.clone(), values);
+        assert_eq!(stored[&key], [1600]);
+        assert_eq!(stored[&legacy], [800], "保留旧数据，不迁移到新鼠标");
+    }
+
+    /// 只读或实例编号缺失时不采集，避免之后授权时带入不可靠的恢复值。
+    #[test]
+    fn bound_receiver_baseline_requires_authorized_instance() {
+        let mut device = info(Some("AABBCCDD"));
+        let mut snap = crate::driver::Snapshot {
+            unit_id: device.unit_id.clone(),
+            caps: crate::driver::Caps::MOUSE_DPI,
+            dpi: vec![1600],
+            ..Default::default()
+        };
+        let stored = BTreeMap::new();
+        device.writable = false;
+        assert!(dpi_baseline_candidate(&device, &snap, true, &stored).is_none());
+        device.writable = true;
+        for unit_id in [None, Some(String::new())] {
+            device.unit_id = unit_id.clone();
+            snap.unit_id = unit_id;
+            assert!(dpi_baseline_candidate(&device, &snap, true, &stored).is_none());
+            assert!(!receiver_baseline_ready(&device, &snap));
+        }
+    }
+
+    /// 原有 G304 升级路径仍保留旧初始值，不受新接收器规则影响。
+    #[test]
+    fn unbound_driver_keeps_legacy_baseline_migration() {
+        let device = info(Some("AABBCCDD"));
+        let legacy = format!("{}|{}", device.id.0, device.model);
+        let stored = BTreeMap::from([(legacy.clone(), vec![800])]);
+        let snap = crate::driver::Snapshot {
+            unit_id: device.unit_id.clone(),
+            caps: crate::driver::Caps::MOUSE_DPI,
+            dpi: vec![1600],
+            ..Default::default()
+        };
+        let (_, migration, _) =
+            dpi_baseline_candidate(&device, &snap, false, &stored).expect("原有升级路径");
+        assert_eq!(migration, Some(legacy));
     }
 
     /// 100% 屏保存、换到任意缩放的屏上恢复：落回去的物理位置必须一样。

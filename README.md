@@ -6,8 +6,8 @@
 [![License](https://img.shields.io/github/license/qiuyongjun/PeriphHub)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 
-> **v0.3.0-beta.6 预览**：新增 Logitech G Pro Wireless 有线模式的上游适配，读取设备声明的 DPI 范围，调整运行态 DPI；回报率按实际特性开放。
-> GPW **本项目未实测**，不承诺断电保存；来源与范围见 [GPW 适配说明](docs/gpw-adaptation.md)。原有 beta.5 冻结基线保留，见 [版本基线](docs/version-baseline.md)。
+> **v0.3.0-beta.7 预览**：在 GPW 有线适配基础上，增加 `046D:C539` 通用 Lightspeed 接收器路径。扫描配对槽位 `1..6`，确认 GPW 无线身份与设备编号后，才开放运行态 DPI 和设备支持的 125–1000 Hz 回报率；其他鼠标只读。
+> GPW **本项目未实测**，不承诺断电保存，不提供板载档位、配对或固件功能；来源与范围见 [GPW 适配说明](docs/gpw-adaptation.md)。beta.5 冻结基线与 beta.6 有线版本保留，见 [版本基线](docs/version-baseline.md) 和 [验证记录](docs/verification.md)。
 > 变更明细见 [CHANGELOG.md](CHANGELOG.md)。
 
 <p align="center">
@@ -58,6 +58,7 @@
 | 狼蛛 F87（含 2.4G 接收器） | `3554:FA09` | 只读：显示设备与连接方式 |
 | RK98（含 2.4G 接收器） | `25A7:FA70` | 只读：显示设备 |
 | 通用有线键盘（F87 / RK98 插线后） | `258A:010C` | 只读：显示设备 |
+| 通用 Lightspeed 接收器上的 GPW | `046D:C539`（接收器） | 上游适配，本项目未实测：匹配无线逻辑 ID `4079`、非零且一致的 Unit UUID，设备声明 USB ID 时还需为 `C088`；才开放运行态 DPI、设备支持的 125/250/500/1000 Hz，其他配对设备只读 |
 
 表里没有的鼠标键盘也会列出来，标成“未适配”，只显示身份和连接状态，不会乱写参数。内置触摸板、虚拟 HID 等系统设备会被自动过滤。
 
@@ -90,6 +91,8 @@ PeriphHubDiagnose inspect --device 1 --json --output report.json
 里面还带这次只读查询的**原始报文**（最多 256 帧，含时延，异常应答标注处理结果），
 维护者可以据此直接复现，不用拿到同一台设备。设备申请与测试记录用对应的 issue 模板，流程见 [CONTRIBUTING.md](CONTRIBUTING.md)。
 
+接收器报告中，同一设备编号使用稳定占位，不同编号使用不同占位；转为测试报文时要保留这种对应关系。
+
 **怎么卸载？**
 在设置里关掉“开机自启动”，退出程序，删掉 `PeriphHub.exe`。想彻底清理，再删上面的两个目录。
 
@@ -119,14 +122,14 @@ cargo build --release        # 产物：PeriphHub.exe 与 PeriphHubDiagnose.exe
 版本号只在 `Cargo.toml` 维护。改完版本号提交，然后打 tag：
 
 ```powershell
-git tag v0.3.0-beta.6
-git push origin v0.3.0-beta.6
+git tag v0.3.0-beta.7
+git push origin v0.3.0-beta.7
 ```
 
 推送 `v*` tag 后，GitHub Actions 会跑测试、构建、生成带校验和的 zip 并创建 Release。
 本地手动打包：`pwsh scripts/package.ps1`（产物在 `dist\`，加 `-SkipBuild` 可复用已有构建）。
 
-> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.6` ↔ `version = "0.3.0-beta.6"`），否则工作流会失败。
+> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.7` ↔ `version = "0.3.0-beta.7"`），否则工作流会失败。
 
 ## 许可证
 

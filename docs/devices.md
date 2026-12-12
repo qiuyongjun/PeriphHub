@@ -11,13 +11,15 @@
 `[[hidpp_layout]]` 里（纯数值，同一个型号的接收器与插线共用一份）。schema 4
 增加 `[[hidpp_runtime_layout]]` 与独立的 `write_policy = "upstream_runtime"`，
 用于只修改运行态的上游适配；通用回退仍不允许写入。
+beta.7 在运行态布局增加可选 `wireless_pid` / `usb_pid`，schema 保持 4；
+接收器的潜在能力不等于当前配对设备的实际写入权限。
 新增同协议型号不需要写 Rust；接新协议族的步骤见
 [protocol-onboarding.md](protocol-onboarding.md)。
 
 执行批次、首批型号与验收标准见 [设备适配执行方案](open-source-adaptation-plan.md)。
 
-> 当前预览为 `0.3.0-beta.6`：新增 GPW 有线运行态适配，本项目未实测；
-> beta.5 冻结基线保留。GPW 的无线模式、板载档位和持久化仍在后续范围，
+> 当前预览为 `0.3.0-beta.7`：在 GPW 有线适配基础上增加 C539 接收器路径，本项目未实测；
+> beta.5 冻结基线与 beta.6 有线版本保留。板载档位、持久化、配对与固件功能仍未提供，
 > 详情见 [gpw-adaptation.md](gpw-adaptation.md)。
 
 ## 状态定义
@@ -26,8 +28,9 @@
 方式通过，不自动推广到另一个；一个字段通过，不开放整组参数。
 
 注册表里的 `evidence` 取值与下表一一对应。`imported` 表示证据来自上游，
-不表示本项目已实测；缺省只读。明确设置 `upstream_runtime` 策略的具体有线鼠标
-可开放有依据的运行态功能，不能借此开放板载档位或持久化写入。
+不表示本项目已实测；缺省只读。明确设置 `upstream_runtime` 策略的具体有线鼠标，
+以及绑定明确无线身份的接收器，可按真实能力开放有依据的运行态功能，不能借此
+开放通用回退、板载档位或持久化写入。
 
 `write_verified` 与 `persist_verified` 的区别只在**有没有断电证据**：两者都
 允许写入，配置页会在前者的页首多一句"保存未验证"提示（重启后可能回到旧值），
@@ -74,9 +77,13 @@
 | 设备 | 连接方式 | VID:PID | 开放范围 | 来源 |
 | --- | --- | --- | --- | --- |
 | Logitech G Pro Wireless | 有线 | `046D:C088` | 当前 DPI 读取与调整；`0x8060` 存在时按支持列表读取和调整回报率；电量按实际特性提供 | [固定上游来源与验收范围](gpw-adaptation.md) |
+| 通用 Lightspeed 接收器上的 GPW | 2.4G 接收器 | `046D:C539`（接收器） | 扫描槽位 `1..6`；匹配 WPID `4079`、非零且一致的 Unit UUID，声明 USB ID 时还需为 `C088`，才开放当前 DPI 和设备支持的 125/250/500/1000 Hz；其他配对设备只读 | [固定上游来源与验收范围](gpw-adaptation.md) |
 
 DPI 范围、步进或离散值由设备声明。该路径不编辑板载档位，不承诺断电保存，
-也不套用 G304 扇区布局。上游无线逻辑身份 `046D:4079` 未作为接收器 USB PID 登记。
+也不套用 G304 扇区布局。`4079` 是配对 GPW 的无线逻辑身份，不作为接收器
+USB PID 登记；C539 是通用接收器，不能只凭它或设备名称开放写入。
+静态枚举保持只读，实际匹配后由快照开放能力；身份变化时撤销写入。
+已打开非 GPW 只读槽位后，不自动切换到另一槽位新配 GPW，需重新扫描或重插。
 
 ## 通用 HID++ 回退（只读）
 
@@ -90,7 +97,7 @@ DPI 范围、步进或离散值由设备声明。该路径不编辑板载档位�
 能读到什么由设备自己声明的特性号决定：`0x1000` 电量、`0x2201` 当前 DPI。
 **写入全部关闭**——能力位在驱动层降级为只读，配置页只显示当前值，卡片和
 配置页都标“未验证”。这条通道不做型号匹配，因此不会覆盖本文件里任何一条
-已验证记录；GPW 的明确有线注册项由上节独立处理。
+已验证记录；GPW 的明确有线与 C539 接收器注册项由上节独立处理。
 
 读到错误数值属于只读缺陷：可以在 issue 里附诊断报告修正，不会影响设备设置。
 
@@ -105,7 +112,7 @@ DPI 范围、步进或离散值由设备声明。该路径不编辑板载档位�
 
 | 型号 | 目标 | 参考 | 需要什么 |
 | --- | --- | --- | --- |
-| Logitech G Pro Wireless 无线模式 / GPX 一代 | 后续扩展无线身份匹配与板载能力；GPW 有线运行态适配见上节 | [libratbag 型号定义](https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/data/devices/logitech-g-pro-wireless.device) | 后续用户的准确身份、固件和连接方式反馈 |
+| Logitech GPX 一代 / GPW 其他接收器 | 后续独立扩展；不借 C539 的 GPW 策略开放写入，GPW 有线与 C539 运行态适配见上节 | [libratbag 型号定义](https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/data/devices/logitech-g-pro-wireless.device) | 后续用户的准确身份、固件和连接方式反馈 |
 | SteelSeries Aerox 3 Wireless | 第二个协议族 | [rivalcfg](https://github.com/flozz/rivalcfg)、[Aerox 3 Wireless 文档](https://flozz.github.io/rivalcfg/devices/aerox3_wireless.html) | 同上 |
 | VXE R1 SE+ | Aerox 3 的替换候选（社区先提供真机与报文时） | [R1 SE+ 协议与工具](https://github.com/mAbhishek0/vxe-r1se-plus-driver-decomp) | 同上；一次只推进一个新协议族 |
 

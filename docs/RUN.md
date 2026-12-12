@@ -109,7 +109,7 @@ pwsh scripts/package.ps1 -SkipBuild  # 复用已有的 release 构建
 `PeriphHub-v<版本>-win-x64-setup.exe` 并一并计入校验和，否则只出便携版。
 推送 `v*` tag 后，`.github/workflows/release.yml` 会在 Windows runner 上
 运行 `cargo test`、执行同一个打包脚本，并自动创建 GitHub Release 附加 zip 和校验和。
-**tag 必须与 `Cargo.toml` 的 `version` 一致**（如 `v0.3.0-beta.6` ↔ `0.3.0-beta.6`），否则工作流直接失败。
+**tag 必须与 `Cargo.toml` 的 `version` 一致**（如 `v0.3.0-beta.7` ↔ `0.3.0-beta.7`），否则工作流直接失败。
 
 当前未做代码签名，用户首次运行会看到 SmartScreen“未知发布者”提示；如果以后接入证书，
 在打包脚本之后、创建 Release 之前加一步 `signtool sign /fd SHA256 /tr <时间戳服务> ...` 即可。
@@ -338,9 +338,19 @@ PeriphHubDiagnose inspect --device 1 --json --output report.json
   `accepted`/`stale`/`late`/`short`/`busy`/`error` 等处理结果），可按
   [fixtures 说明](../tests/fixtures/README.md) 转成回放用例。
 - 报告默认不含 HID 路径、ContainerId、序列号与按键输入，设备用本次运行的会话编号区分。
+- Unit UUID 会脱敏：同一编号使用稳定占位，不同编号使用不同占位；转为 fixture
+  时分别换成不同测试编号，保留接收器多槽位的对应关系。
 - 退出码：`0` 成功，`1` 运行失败，`2` 用法错误。超时/无应答在报告里记为 `unknown`，
   不算失败；其它错误才是 `failed`。
 - 报告结构版本见 `src/diagnose.rs` 的 `SCHEMA_VERSION`，新增字段不改变旧字段语义。
+
+beta.7 的 C539 是通用 Lightspeed 接收器：`list` 中静态权限仍为只读，
+`inspect` 扫描槽位 `1..6` 后只读取设备信息，不发送设置命令。主界面只有在
+匹配 WPID `4079`、非零且一致的 Unit UUID，且设备声明 USB ID 时匹配 `C088`，
+才开放 GPW 的实际运行态 DPI 和设备支持的 125/250/500/1000 Hz。
+其他配对设备只读；不提供板载持久化、配对或固件功能，本项目未实测。
+已打开另一只只读鼠标后，新配 GPW 不会自动切换，需重新扫描或重插接收器。
+完整范围与固定来源见 [gpw-adaptation.md](gpw-adaptation.md)。
 
 `examples/` 下另有四个开发探针，编译方式与主程序一致，用于协议排查和新设备适配。
 **运行前先关掉面板**——同一设备共用应答 buffer，两边同时轮询会互相读到对方的应答。

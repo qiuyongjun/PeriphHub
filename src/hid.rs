@@ -91,8 +91,7 @@ pub struct HidDevice {
     /// 该设备的验证等级；`None` 表示完全未登记（连通用回退都不适用）。
     /// 配置页据此标注"未验证，仅读取"。
     pub evidence: Option<Verification>,
-    /// 面板是否可以写这台设备。有驱动不等于能写：未验证型号走通用通道，
-    /// 读得到电量，但一个字段也不写。
+    /// 面板是否已确认可以写入；接收器静态枚举无法确认配对型号，先保持只读。
     pub writable: bool,
     /// 该型号允许的取值范围；只读设备使用默认值，仅用于未用到的 UI 路径。
     pub limits: Limits,
@@ -212,6 +211,7 @@ const NO_CHANNEL_REASON: &str =
 
 /// 有驱动但不允许写入时的兜底原因（未验证型号）。
 const UNVERIFIED_REASON: &str = "该型号尚未完成真机验证：只显示读取到的参数，不写入设备设置。";
+const RECEIVER_READ_ONLY_REASON: &str = "接收器当前没有确认可调整的配对鼠标，仅提供读取。";
 
 /// Windows 的虚拟/内置 HID 树（ROOT/VHF/ACPI/SWD）不是外设；列出来只会给
 /// 工作台添噪音。只过滤这几类系统总线，真实 USB/蓝牙设备仍保留。
@@ -626,6 +626,15 @@ fn vendor_fallback(
     Some(entry)
 }
 
+/// 接收器的 USB 身份不能证明配对型号，读取实际快照前不宣称可写。
+fn metadata_writable(spec: DriverSpec) -> bool {
+    spec.writable
+        && !matches!(
+            spec.protocol.layout(),
+            driver::Layout::HidppRuntime(layout) if layout.wireless_pid.is_some()
+        )
+}
+
 fn enumerate_once() -> Result<Vec<HidDevice>, String> {
     use std::collections::BTreeMap;
 
@@ -695,7 +704,7 @@ fn enumerate_once() -> Result<Vec<HidDevice>, String> {
         let has_config = channel.is_some();
         // 可写状态取本次实际选中的配置通道。只枚举到普通键鼠集合时
         // driver=None，注册表声明可写也不能报“可配置”。
-        let writable = channel.is_some_and(|(s, _)| s.writable);
+        let writable = channel.is_some_and(|(s, _)| metadata_writable(s));
         let evidence = profile
             .map(|p| p.evidence)
             .or_else(|| fallback.map(|f| f.evidence));
@@ -703,6 +712,8 @@ fn enumerate_once() -> Result<Vec<HidDevice>, String> {
             // 有驱动但不可写（未验证型号）：把边界说清楚，配置页据此提示。
             if writable {
                 None
+            } else if channel.is_some_and(|(spec, _)| spec.writable && !metadata_writable(spec)) {
+                Some(RECEIVER_READ_ONLY_REASON)
             } else {
                 Some(fallback.map_or(UNVERIFIED_REASON, |f| f.reason))
             }
@@ -848,6 +859,27 @@ pub fn watch(ctx: &egui::Context, changed: Arc<AtomicBool>) -> Option<DeviceWatc
 mod tests {
     use super::*;
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::CM_NOTIFY_ACTION_DEVICEQUERYREMOVE;
+
+    /// 元数据不能知道接收器上的配对型号，但有线与既有验证型号仍沿用原权限。
+    #[test]
+    fn receiver_metadata_is_read_only_until_the_paired_model_is_read() {
+        let receiver = driver::profile(0x046D, 0xC539)
+            .and_then(|profile| profile.driver)
+            .expect("GPW 接收器");
+        assert!(receiver.writable, "驱动保留受身份约束的潜在权限");
+        assert!(!metadata_writable(receiver), "静态接收器身份不能开放写入");
+        assert_eq!(
+            classify_connection("USB\\VID_046D&PID_C539", 0x046D, 0xC539, "USB Receiver"),
+            ConnectionType::Wireless24G
+        );
+        for pid in [0xC088, 0xC53F] {
+            let spec = driver::profile(0x046D, pid)
+                .and_then(|profile| profile.driver)
+                .unwrap();
+            assert!(metadata_writable(spec), "有线或已验证型号保持原权限");
+        }
+        assert!(!metadata_writable(driver::fallback(0x046D).unwrap().spec));
+    }
 
     /// 订阅本身必须能建起来：它是"拔掉就消失"的唯一驱动源。订阅失败只能
     /// 手动重扫，所以把这条钉成测试，别让某次重构把它悄悄弄坏。

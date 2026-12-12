@@ -36,6 +36,12 @@ try {
     $name = "PeriphHub-v$Version-win-x64"
     $dist = Join-Path $root 'dist'
     $stage = Join-Path $dist $name
+    # 清理前限定临时目录，版本字符串不能把递归删除带出打包目录。
+    $distPath = [IO.Path]::GetFullPath($dist).TrimEnd([IO.Path]::DirectorySeparatorChar)
+    $stage = [IO.Path]::GetFullPath($stage)
+    if (-not $stage.StartsWith($distPath + [IO.Path]::DirectorySeparatorChar, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "临时打包目录超出 dist：$stage"
+    }
     if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
     New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force | Out-Null
 

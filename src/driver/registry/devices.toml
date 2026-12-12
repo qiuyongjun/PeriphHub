@@ -19,10 +19,10 @@
 #   * persist_verified 必须引用已验证的布局（hidpp 不能用 none）：
 #     没有布局只能改运行态，无法兑现“持久化已验证”；
 #   * 缺省写入由 evidence 决定；上游运行态适配单独声明 write_policy，
-#     只允许具体有线鼠标的 DPI / 回报率，不开放板载档位与传感器配置。
+#     只允许具体有线鼠标或绑定无线型号的接收器调整 DPI / 回报率，不开放板载设置。
 #     五档保留原证据含义：
 #       identified       只读：实机元数据匹配
-#       imported         只读：协议来自上游资料，本机没验证过
+#       imported         缺省只读：协议来自上游资料，本机没验证过
 #       read_verified    只读：本机真机核对了读取值
 #       write_verified   可写：真机完成单项写入与回读，未验证断电持久化
 #       persist_verified 可写：断电/重连后值仍正确
@@ -262,6 +262,35 @@ source = "libratbag（MIT），提交 f77322f9c8fa3d6ef27685628a5bed8080954ac9�
 
 [device.limits]
 # 仅用于初始化；可写范围、步进及回报率列表必须由设备特性读取确认。
+dpi = [100, 25600]
+polling_hz = [125, 250, 500, 1000]
+
+[device.caps]
+dpi = "rw"
+polling = "rw"
+battery = "r"
+
+# 同一接收器可配不同鼠标；静态枚举只读，驱动复核 4079 与实例编号后才开放。
+[[hidpp_runtime_layout]]
+name = "gpw-receiver"
+name_contains = "pro wireless"
+wireless_pid = 0x4079
+usb_pid = 0xC088
+
+[[device]]
+vid = 0x046D
+pid = 0xC539
+brand = "Logitech"
+model = "Lightspeed 接收器"
+kind = "receiver"
+wired = false
+protocol = "hidpp"
+layout = "gpw-receiver"
+evidence = "imported"
+write_policy = "upstream_runtime"
+source = "Solaar 接收器与 HID++ 身份字段：https://github.com/pwr-Solaar/Solaar/blob/e7304c4c451cc9bb4f206a914844525e67856a28/lib/logitech_receiver/base_usb.py；libratbag GPW 逻辑身份与运行态协议，提交 f77322f9c8fa3d6ef27685628a5bed8080954ac9；本项目未实测"
+
+[device.limits]
 dpi = [100, 25600]
 polling_hz = [125, 250, 500, 1000]
 

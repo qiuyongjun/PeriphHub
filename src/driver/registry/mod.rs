@@ -318,6 +318,10 @@ struct HidppLayoutEntry {
 struct HidppRuntimeLayoutEntry {
     name: String,
     name_contains: String,
+    /// 接收器只对该无线逻辑身份开放运行态写入；缺省为有线模式。
+    wireless_pid: Option<u16>,
+    /// 配对鼠标在设备信息里声明的 USB 型号，不是接收器的 USB PID。
+    usb_pid: Option<u16>,
 }
 
 /// 能力位的数据写法：只认 `"r"` / `"rw"`，缺省表示没有这项能力。
@@ -404,9 +408,19 @@ fn parse(text: &str) -> Result<Registry, String> {
                 i + 1
             ));
         }
+        if entry.wireless_pid == Some(0) {
+            return Err(format!(
+                "hidpp_runtime_layout {name:?}：wireless_pid 不能为 0"
+            ));
+        }
+        if entry.usb_pid == Some(0) {
+            return Err(format!("hidpp_runtime_layout {name:?}：usb_pid 不能为 0"));
+        }
         let built = Box::leak(Box::new(hidpp::runtime::RuntimeLayout {
             name: leak(name),
             name_contains: leak(&entry.name_contains.trim().to_ascii_lowercase()),
+            wireless_pid: entry.wireless_pid,
+            usb_pid: entry.usb_pid,
         }));
         if layouts.insert(name, Layout::HidppRuntime(built)).is_some() {
             return Err(format!("布局名 {name:?} 重复"));
@@ -546,13 +560,20 @@ fn permits_upstream_runtime(
     if evidence != Verification::Imported {
         return Err("upstream_runtime 必须保留 evidence = imported，不代表本项目真机验证".into());
     }
-    if !matches!(protocol.layout(), Layout::HidppRuntime(_)) {
+    let Layout::HidppRuntime(layout) = protocol.layout() else {
         return Err(
             "upstream_runtime 必须引用 hidpp_runtime_layout，不能使用板载或通用布局".into(),
         );
+    };
+    if entry.vid == 0 || entry.pid == 0 {
+        return Err("upstream_runtime 必须明确 VID:PID".into());
     }
-    if kind != DeviceType::Mouse || !entry.wired || entry.vid == 0 || entry.pid == 0 {
-        return Err("upstream_runtime 只允许明确 VID:PID 的有线鼠标".into());
+    let bound_transport = match layout.wireless_pid {
+        None => kind == DeviceType::Mouse && entry.wired,
+        Some(_) => kind == DeviceType::Receiver && !entry.wired,
+    };
+    if !bound_transport {
+        return Err("upstream_runtime 只允许有线鼠标，或绑定无线逻辑身份的接收器".into());
     }
     if !entry.source.contains("https://") {
         return Err("upstream_runtime 的 source 必须包含可追溯的 HTTPS 上游链接".into());
@@ -1149,9 +1170,12 @@ mod tests {
     fn write_policy_follows_verification() {
         for p in profiles() {
             let Some(spec) = p.driver else { continue };
-            if let Layout::HidppRuntime(_) = spec.protocol.layout() {
+            if let Layout::HidppRuntime(layout) = spec.protocol.layout() {
                 assert_eq!(p.evidence, Verification::Imported);
-                assert!(p.wired && p.kind == DeviceType::Mouse);
+                match layout.wireless_pid {
+                    None => assert!(p.wired && p.kind == DeviceType::Mouse),
+                    Some(_) => assert!(!p.wired && p.kind == DeviceType::Receiver),
+                }
                 assert!(spec.writable);
                 assert!(!spec.caps.dpi_stages.read);
                 assert!(!spec.caps.has_sensor_settings());
@@ -1426,7 +1450,7 @@ battery = "r"
 
     /// 真机证据保持 imported，具体有线型号的运行态授权才能打开写入。
     #[test]
-    fn gpw_runtime_is_explicit_and_does_not_register_a_receiver_pid() {
+    fn gpw_wired_runtime_does_not_register_a_logical_id_as_usb() {
         let gpw = profile(0x046D, 0xC088).expect("GPW 有线型号");
         let spec = gpw.driver.expect("GPW 运行态驱动");
         assert_eq!(gpw.evidence, Verification::Imported);
@@ -1437,6 +1461,8 @@ battery = "r"
         };
         assert_eq!(layout.name, "gpw-runtime");
         assert_eq!(layout.name_contains, "pro wireless");
+        assert_eq!(layout.wireless_pid, None);
+        assert_eq!(layout.usb_pid, None);
         assert!(spec.caps.dpi.write && spec.caps.polling.write);
         assert!(!spec.caps.dpi_stages.read);
         assert!(!spec.caps.has_sensor_settings());
@@ -1444,6 +1470,60 @@ battery = "r"
             profile(0x046D, 0x4079).is_none(),
             "逻辑无线 ID 不是接收器 USB PID"
         );
+    }
+
+    /// 接收器 USB 身份与无线逻辑身份分开，权限仍由实际配对快照确认。
+    #[test]
+    fn gpw_receiver_has_a_bound_model_and_potential_runtime_permission() {
+        let receiver = profile(0x046D, 0xC539).expect("C539 接收器");
+        let spec = receiver.driver.expect("接收器运行态驱动");
+        assert_eq!(receiver.evidence, Verification::Imported);
+        assert!(receiver.kind == DeviceType::Receiver && !receiver.wired);
+        assert!(spec.writable);
+        let Layout::HidppRuntime(layout) = spec.protocol.layout() else {
+            panic!("接收器不能套用板载布局");
+        };
+        assert_eq!(layout.wireless_pid, Some(0x4079));
+        assert_eq!(layout.usb_pid, Some(0xC088));
+        assert!(profile(0x046D, 0x4079).is_none());
+        assert!(!spec.caps.dpi_stages.read && !spec.caps.has_sensor_settings());
+    }
+
+    /// 基于已有有线测试片段构造接收器，只改变运输方式与明确的逻辑身份。
+    fn runtime_receiver_entry() -> String {
+        runtime_mouse_entry()
+            .replace(
+                "name_contains = \"Pro Wireless\"",
+                "name_contains = \"Pro Wireless\"\nwireless_pid = 0x4079\nusb_pid = 0xC088",
+            )
+            .replace("\npid = 0xC088\n", "\npid = 0xC539\n")
+            .replace("kind = \"mouse\"", "kind = \"receiver\"")
+            .replace("wired = true", "wired = false")
+    }
+
+    /// 没有逻辑身份的接收器不能借上游策略给所有配对设备开放写入。
+    #[test]
+    fn runtime_receiver_policy_requires_a_model_binding() {
+        assert!(parse_one(&runtime_receiver_entry()).is_ok());
+        for body in [
+            runtime_receiver_entry().replace("wireless_pid = 0x4079\n", ""),
+            runtime_receiver_entry().replace("kind = \"receiver\"", "kind = \"mouse\""),
+            runtime_receiver_entry().replace("wired = false", "wired = true"),
+            runtime_receiver_entry().replace("wireless_pid = 0x4079", "wireless_pid = 0"),
+            runtime_receiver_entry().replace("usb_pid = 0xC088", "usb_pid = 0"),
+        ] {
+            assert!(parse_one(&body).is_err(), "缺失或矛盾的身份约束必须拒绝");
+        }
+    }
+
+    /// 无线上游布局默认仍只读，不能单靠逻辑型号声明写入。
+    #[test]
+    fn receiver_layout_without_write_policy_stays_read_only() {
+        let body = runtime_receiver_entry()
+            .replace("write_policy = \"upstream_runtime\"\n", "")
+            .replace("\"rw\"", "\"r\"");
+        let registry = parse_one(&body).expect("只读接收器布局");
+        assert!(!registry.devices[0].driver.unwrap().writable);
     }
 
     /// 缺少任一身份或证据前提，都不能通过写入策略绕过默认只读。

@@ -323,6 +323,16 @@ pub struct Entry {
     reconnect_note: Option<String>,
 }
 
+impl Entry {
+    /// 绑定接收器的初始值属于配对鼠标，不能沿用接收器级缓存。
+    pub(crate) fn is_receiver_bound(&self) -> bool {
+        matches!(
+            self.spec.map(|spec| spec.protocol.layout()),
+            Some(driver::Layout::HidppRuntime(layout)) if layout.wireless_pid.is_some()
+        )
+    }
+}
+
 /// 已被替换、等待退出的采集线程。
 ///
 /// `JoinHandle` 不能直接丢弃：丢弃等于分离线程，旧线程可能在退出排空阶段
@@ -1963,6 +1973,17 @@ fn refresh_info(entry: &mut Entry, dev: &hid::HidDevice) {
     }
 }
 
+/// 仅对绑定无线型号的接收器更新权限，允许匹配成功后从初始只读恢复。
+fn receiver_writable(spec: Option<DriverSpec>, caps: driver::Caps) -> Option<bool> {
+    let spec = spec?;
+    match spec.protocol.layout() {
+        driver::Layout::HidppRuntime(layout) if layout.wireless_pid.is_some() => {
+            Some(spec.writable && (caps.dpi.write || caps.polling.write))
+        }
+        _ => None,
+    }
+}
+
 /// 一轮枚举的结果。失败时必须保留现有设备表，不能把空/部分列表当成
 /// “设备都已移除”。
 type ScanResult = Result<Vec<hid::HidDevice>, String>;
@@ -2579,6 +2600,7 @@ impl DeviceManager {
             changed |= self.scan_rx.is_some();
         }
         for entry in &mut self.entries {
+            let receiver_bound = entry.is_receiver_bound();
             let mut died = false;
             if let Some(rx) = &entry.rx {
                 loop {
@@ -2587,6 +2609,12 @@ impl DeviceManager {
                             changed = true;
                             match msg {
                                 DeviceMsg::Snapshot { snap, settled } => {
+                                    let writable = receiver_writable(entry.spec, snap.caps);
+                                    // 旧快照不能回滚编辑，但只读信息必须立即撤销权限；
+                                    // 重新授权仍要等当前编辑结算后的快照。
+                                    if writable == Some(false) {
+                                        entry.info.writable = false;
+                                    }
                                     // 读取发生在最新编辑之前时，这份快照描述的是
                                     // 用户已经越过的状态，应用它会把编辑回滚。
                                     if settled >= entry.sent {
@@ -2603,6 +2631,12 @@ impl DeviceManager {
                                         // 实例编号跟着快照走：换配同型号鼠标时
                                         // 名字不变，只有它能让上层重新采集基线。
                                         entry.info.unit_id = snap.unit_id.clone();
+                                        if let Some(writable) = writable {
+                                            entry.info.writable = writable;
+                                            if writable {
+                                                entry.info.kind = DeviceType::Mouse;
+                                            }
+                                        }
                                         entry.state.editor = EditorState::from_snapshot(&snap);
                                         entry.state.snap = Some(Arc::new(snap));
                                         entry.state.synced = Some(Instant::now());
@@ -2621,6 +2655,9 @@ impl DeviceManager {
                                 DeviceMsg::Battery(b) => entry.state.battery = Some(b),
                                 DeviceMsg::Link(link) => {
                                     if matches!(link, Link::Offline(_)) {
+                                        if receiver_bound {
+                                            entry.info.writable = false;
+                                        }
                                         entry.state.writing = false;
                                         entry.state.pending_confirm = false;
                                         entry.unacked.clear();
@@ -3143,6 +3180,232 @@ mod tests {
             needs_start: false,
             reconnect_note: None,
         }
+    }
+
+    /// 用真实注册规格与假消息通道检查权限接管，不启动 HID 采集线程。
+    fn receiver_manager() -> (DeviceManager, mpsc::Sender<DeviceMsg>) {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry(
+            "c:receiver",
+            "Lightspeed 接收器",
+            ConnectionType::Wireless24G,
+        );
+        entry.info.kind = DeviceType::Receiver;
+        entry.info.has_config = true;
+        entry.info.evidence = Some(Verification::Imported);
+        entry.spec = driver::profile(0x046D, 0xC539).and_then(|profile| profile.driver);
+        let (tx, rx) = mpsc::channel();
+        entry.rx = Some(rx);
+        manager.entries.push(entry);
+        (manager, tx)
+    }
+
+    /// 实际能力可以恢复初始只读，也可以撤销写入；旧布尔值不能成为永久门槛。
+    #[test]
+    fn receiver_permission_follows_each_accepted_snapshot() {
+        let (mut manager, messages) = receiver_manager();
+        assert!(!manager.list()[0].info.writable);
+        let writable = driver::Caps {
+            dpi: driver::Access::READ_WRITE,
+            battery: driver::Access::READ_ONLY,
+            ..driver::Caps::default()
+        };
+        for (caps, expected) in [
+            (writable, true),
+            (writable.read_only(), false),
+            (writable, true),
+        ] {
+            messages
+                .send(DeviceMsg::Snapshot {
+                    snap: Snapshot {
+                        model: "PRO Wireless Gaming Mouse".into(),
+                        unit_id: Some("00112233".into()),
+                        caps,
+                        dpi: vec![800],
+                        dpi_current: Some(800),
+                        stage_count: 1,
+                        ..Snapshot::default()
+                    },
+                    settled: 0,
+                })
+                .unwrap();
+            manager.poll();
+            assert_eq!(manager.list()[0].info.writable, expected);
+        }
+    }
+
+    /// 旧快照不能恢复权限，只有当前编辑已结算的快照才可授权。
+    #[test]
+    fn stale_receiver_snapshot_does_not_unlock_writes() {
+        let (mut manager, messages) = receiver_manager();
+        manager.entries[0].sent = 1;
+        let snap = Snapshot {
+            caps: driver::Caps::MOUSE_DPI,
+            ..Snapshot::default()
+        };
+        messages
+            .send(DeviceMsg::Snapshot {
+                snap: snap.clone(),
+                settled: 0,
+            })
+            .unwrap();
+        manager.poll();
+        assert!(!manager.list()[0].info.writable);
+        messages
+            .send(DeviceMsg::Snapshot { snap, settled: 1 })
+            .unwrap();
+        manager.poll();
+        assert!(manager.list()[0].info.writable);
+    }
+
+    /// 撤销权限不等编辑结算，旧快照仍不能覆盖参数或重新授权。
+    #[test]
+    fn stale_read_only_receiver_snapshot_withdraws_permission_immediately() {
+        let (mut manager, messages) = receiver_manager();
+        let original = Snapshot {
+            model: "PRO Wireless Gaming Mouse".into(),
+            unit_id: Some("00112233".into()),
+            caps: driver::Caps::MOUSE_DPI,
+            dpi: vec![800],
+            dpi_current: Some(800),
+            stage_count: 1,
+            ..Snapshot::default()
+        };
+        messages
+            .send(DeviceMsg::Snapshot {
+                snap: original.clone(),
+                settled: 0,
+            })
+            .unwrap();
+        manager.poll();
+        assert!(manager.list()[0].info.writable);
+        manager.entries[0].sent = 1;
+
+        let mut readonly = original.clone();
+        readonly.caps = readonly.caps.read_only();
+        readonly.unit_id = Some("44556677".into());
+        readonly.dpi = vec![400];
+        readonly.dpi_current = Some(400);
+        messages
+            .send(DeviceMsg::Snapshot {
+                snap: readonly,
+                settled: 0,
+            })
+            .unwrap();
+        manager.poll();
+        let entry = &manager.list()[0];
+        assert!(!entry.info.writable, "撤销不能被未结算编辑阻挡");
+        assert_eq!(entry.state.snap.as_ref().unwrap().current_dpi(), Some(800));
+        assert_eq!(entry.info.unit_id.as_deref(), Some("00112233"));
+
+        let mut updated = original;
+        updated.unit_id = Some("44556677".into());
+        updated.dpi = vec![1600];
+        updated.dpi_current = Some(1600);
+        messages
+            .send(DeviceMsg::Snapshot {
+                snap: updated.clone(),
+                settled: 0,
+            })
+            .unwrap();
+        manager.poll();
+        assert!(!manager.list()[0].info.writable, "旧可写快照不能重新授权");
+        assert_eq!(
+            manager.list()[0].state.snap.as_ref().unwrap().current_dpi(),
+            Some(800)
+        );
+
+        messages
+            .send(DeviceMsg::Snapshot {
+                snap: updated,
+                settled: 1,
+            })
+            .unwrap();
+        manager.poll();
+        let entry = &manager.list()[0];
+        assert!(entry.info.writable, "当前快照才能重新授权");
+        assert_eq!(entry.state.snap.as_ref().unwrap().current_dpi(), Some(1600));
+        assert_eq!(entry.info.unit_id.as_deref(), Some("44556677"));
+    }
+
+    /// 驱动的只读规格不能被快照里的写位覆盖。
+    #[test]
+    fn receiver_snapshot_cannot_override_a_read_only_spec() {
+        let (mut manager, messages) = receiver_manager();
+        manager.entries[0].spec.as_mut().unwrap().writable = false;
+        messages
+            .send(DeviceMsg::Snapshot {
+                snap: Snapshot {
+                    caps: driver::Caps::MOUSE_DPI,
+                    ..Snapshot::default()
+                },
+                settled: 0,
+            })
+            .unwrap();
+        manager.poll();
+        assert!(!manager.list()[0].info.writable);
+    }
+
+    /// 已验证型号的元数据策略保留，动态接管只针对有无线型号约束的布局。
+    #[test]
+    fn receiver_permission_update_does_not_change_g304_metadata_policy() {
+        let (mut manager, messages) = receiver_manager();
+        manager.entries[0].spec =
+            driver::profile(0x046D, 0xC53F).and_then(|profile| profile.driver);
+        manager.entries[0].info.writable = true;
+        messages
+            .send(DeviceMsg::Snapshot {
+                snap: Snapshot::default(),
+                settled: 0,
+            })
+            .unwrap();
+        manager.poll();
+        assert!(manager.list()[0].info.writable);
+    }
+
+    /// 逻辑会话失效后立即撤销旧权限，重开期间不能把旧快照当成新配对的授权。
+    #[test]
+    fn receiver_disconnect_withdraws_old_write_permission() {
+        let (mut manager, messages) = receiver_manager();
+        assert!(manager.list()[0].is_receiver_bound());
+        messages
+            .send(DeviceMsg::Snapshot {
+                snap: Snapshot {
+                    caps: driver::Caps::MOUSE_DPI,
+                    ..Snapshot::default()
+                },
+                settled: 0,
+            })
+            .unwrap();
+        manager.poll();
+        assert!(manager.list()[0].info.writable);
+        messages
+            .send(DeviceMsg::Link(Link::Offline("配对身份变化".into())))
+            .unwrap();
+        manager.poll();
+        assert!(!manager.list()[0].info.writable);
+        messages.send(DeviceMsg::Link(Link::Connecting)).unwrap();
+        manager.poll();
+        assert!(!manager.list()[0].info.writable, "重新获得快照后才可授权");
+    }
+
+    /// 已绑定鼠标的形态由协议确定，设备别名不必包含英文 mouse。
+    #[test]
+    fn bound_receiver_alias_is_displayed_as_a_mouse() {
+        let (mut manager, messages) = receiver_manager();
+        messages
+            .send(DeviceMsg::Snapshot {
+                snap: Snapshot {
+                    model: "G Pro Wireless".into(),
+                    caps: driver::Caps::MOUSE_DPI,
+                    unit_id: Some("AABBCCDD".into()),
+                    ..Snapshot::default()
+                },
+                settled: 0,
+            })
+            .unwrap();
+        manager.poll();
+        assert_eq!(manager.list()[0].info.kind, DeviceType::Mouse);
     }
 
     /// 一台复合设备插上会连着报好几条接口通知；它们必须合成一轮扫描，而且

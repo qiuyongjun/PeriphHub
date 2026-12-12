@@ -153,6 +153,13 @@ fn caps_for(base: Caps, has_dpi: bool, has_battery: bool) -> Caps {
     }
 }
 
+/// 只在内部固定已探测的槽位；原入口仍使用既有设备发现流程。
+struct SessionOptions {
+    read_only: bool,
+    writable: bool,
+    device_idx: Option<u8>,
+}
+
 pub struct Hidpp {
     io: Box<dyn HidTransport>,
     dev_idx: u8,
@@ -400,6 +407,37 @@ impl Hidpp {
         read_only: bool,
         writable: bool,
     ) -> Result<Hidpp, ReadFailure> {
+        Self::with_transport_options(
+            io,
+            clock,
+            layout,
+            limits,
+            caps,
+            SessionOptions {
+                read_only,
+                writable,
+                device_idx: None,
+            },
+        )
+    }
+
+    /// 重新初始化指定槽位的全部特性，不能沿用另一只配对设备的功能索引。
+    fn with_transport_options(
+        io: Box<dyn HidTransport>,
+        clock: Arc<dyn Clock>,
+        layout: Option<&'static HidppLayout>,
+        limits: Limits,
+        caps: Caps,
+        options: SessionOptions,
+    ) -> Result<Hidpp, ReadFailure> {
+        let SessionOptions {
+            read_only,
+            writable,
+            device_idx,
+        } = options;
+        if device_idx.is_some_and(|index| !(1..=6).contains(&index)) {
+            return Err(ReadFailure::Failed("接收器槽位超出支持范围".into()));
+        }
         let mut dev = Hidpp {
             io,
             clock: clock.clone(),
@@ -431,9 +469,12 @@ impl Hidpp {
             writable,
             sw_id: SW_ID,
         };
-        dev.dev_idx = dev.find_device()?.ok_or_else(|| {
-            ReadFailure::NoResponse("接收器上没有设备应答（鼠标可能已关机或休眠）".into())
-        })?;
+        dev.dev_idx = match device_idx {
+            Some(index) => index,
+            None => dev.find_device()?.ok_or_else(|| {
+                ReadFailure::NoResponse("接收器上没有设备应答（鼠标可能已关机或休眠）".into())
+            })?,
+        };
         // 功能发现失败（超时/错误帧）不能当成“没有这个功能”：那是暂时性
         // 通信问题，交给上层重连；只有设备明确回索引 0 才算不支持。
         dev.f_name = dev.feature(F_DEVICE_NAME)?;
@@ -625,6 +666,18 @@ impl Hidpp {
             // 只有“像是本次请求的应答、只是被截断”才值得在超时后改报协议
             // 异常；别家设备的短帧、别人的迟到帧都只是噪声。
             saw_short |= short && !is_error && same_device && same_feature && same_func && same_sw;
+            if same_device
+                && !is_error
+                && self.f_fw == buf.get(2).copied()
+                && buf.get(3).is_some_and(|function| function >> 4 == 0)
+                && buf.len() >= 9
+            {
+                // 完整型号信息需要17字节，9字节残片仍可能泄漏新配对设备的UUID。
+                let id = [buf[5], buf[6], buf[7], buf[8]];
+                if id.iter().any(|byte| *byte != 0) {
+                    crate::driver::trace::redact_id(id);
+                }
+            }
             crate::driver::trace::push_in(&buf, outcome);
             if accept {
                 return Ok(Some(buf));

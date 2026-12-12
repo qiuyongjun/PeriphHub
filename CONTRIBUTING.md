@@ -1,12 +1,18 @@
 # 参与贡献
 
 PeriphHub 是非官方工具：直接通过 USB HID 厂商协议读写外设参数，不装厂商
-驱动。能适配哪些设备、每项功能验证到什么程度，都以真机证据为准；没有证据
-的型号与字段默认只读。明确引用上游实现的具体有线鼠标，可通过独立的
+驱动。设备支持按资料来源与本项目验证程度分别记录；没有明确协议依据的型号
+与字段默认只读。明确引用上游实现的具体有线鼠标，以及绑定明确无线身份的
+接收器，可通过独立的
 `upstream_runtime` 策略开放 DPI / 回报率运行态调整，并标明“本项目未实测”；
 该策略不能用于通用回退、板载档位或持久化设置。已验证接收器上配对的未知
 鼠标仍沿用现有运行态 DPI 边界。适配路线与验收标准见
 [docs/open-source-adaptation-plan.md](docs/open-source-adaptation-plan.md)。
+
+当前 `0.3.0-beta.7` 的 C539 路径只在匹配 GPW 的 WPID `4079`、非零且一致的
+Unit UUID，并核对设备声明的可选 USB ID `C088` 后，按实际特性开放运行态
+DPI 和 125/250/500/1000 Hz；其他配对鼠标只读。维护者无需购买设备或亲测，
+代码侧使用 `synthetic` 验证，不能据此提升本项目真机验证等级。
 
 ## 环境
 
@@ -37,6 +43,8 @@ cargo test --locked
 `src/driver/registry/devices.toml`，不要把寄存器偏移或能力假设写回通用层。
 两个协议的寄存器/扇区结构都是数据：`[[rapoo_layout]]` / `[[hidpp_layout]]`
 命名表，注册项用 `layout = "名字"` 引用；同一个型号的接收器与插线共用一份。
+GPW 使用 schema 4 的 `[[hidpp_runtime_layout]]`；有线与接收器各自引用布局，
+接收器明确填写 `wireless_pid` / `usb_pid`，不要把无线逻辑 ID 当成 USB PID。
 
 ## 两条贡献路径
 
@@ -50,7 +58,8 @@ cargo test --locked
    布局按名字引用；`cargo test` 会校验重复 VID:PID、能力与证据是否一致、
    布局是否自洽、取值范围、键盘只读等约束。
 3. 复用现有协议布局前，必须完成真机验证；不能仅凭型号名、VID/PID 或同系列
-   名称认定布局相同。
+   名称认定布局相同。独立的上游运行态适配按明确来源、精确身份与实际能力
+   单独验收；不套用已验证设备的板载布局，始终标明本项目未实测。
 4. 一次只开放已经验证的字段：先身份/电量/当前 DPI 等读取，再单项写入，
    最后才是持久化。
 
@@ -108,11 +117,16 @@ cargo test --locked
 PR 里注明来源与提交版本：
 
 - [libratbag](https://github.com/libratbag/libratbag)：MIT
+- [Solaar 固定参考](https://github.com/pwr-Solaar/Solaar/tree/e7304c4c451cc9bb4f206a914844525e67856a28)：GPL；GPW 接收器只核对协议事实，Rust 独立编写，不复制源码
 - [rivalcfg](https://github.com/flozz/rivalcfg)：WTFPL
 - [OpenRazer](https://github.com/openrazer/openrazer)、[ckb-next](https://github.com/ckb-next/ckb-next)：GPL
 
 “参考协议文档”和“复制代码”是两种不同的复用方式，GPL 代码不能直接搬进
 MIT 项目。
+
+GPW 来源固定为 Solaar `e7304c4c451cc9bb4f206a914844525e67856a28` 与 libratbag
+`f77322f9c8fa3d6ef27685628a5bed8080954ac9`，详细链接与范围见
+[docs/gpw-adaptation.md](docs/gpw-adaptation.md)。
 
 ## 提交与 PR
 

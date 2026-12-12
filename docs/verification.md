@@ -272,3 +272,49 @@ SHA256 与已检查的 Release 程序一致；两份产物的 SHA256SUMS 均核�
 beta.6 便携包与安装包生成成功。包内程序与已检查的 Release 程序 SHA256 一致，
 文档、图片和第三方许可通知齐全；产物校验和与安装器版本检查通过。
 未执行实际安装或 GPW 真机读写。本批为本地预览交付，未公开发布。
+
+## 2026-12-12：0.3.0-beta.7 GPW 接收器运行态适配（仅代码侧）
+
+范围：在 beta.6 有线 `046D:C088` 基础上增加 `046D:C539` 通用 Lightspeed
+接收器。扫描槽位 `1..6`，匹配 WPID `4079`、非零且一致的 Unit UUID，
+设备声明 USB ID 时还需匹配 `C088`；才开放实际支持的当前 DPI 和
+125/250/500/1000 Hz 回报率。C539 本身不证明配对鼠标是 GPW。
+
+- `cargo test --locked --offline --quiet`：347 项通过、0 失败、1 项真机枚举忽略，
+  测试执行耗时 6.21 秒，包含既有 VT1 Pro / G304 回归。
+- 格式化完成；`cargo clippy --all-targets --locked --offline --quiet -- -D warnings`：
+  通过，零警告。
+- 假传输与 `synthetic` 回放覆盖多槽位、完整身份字段、UUID 一致性、身份变化、
+  短帧与超时、未知/GPX 只读、实际能力授权、只读诊断、写后回读和原值边界。
+- 注册表 schema 保持 4，新增可选身份字段；C539 静态元数据为只读，实际匹配
+  后由快照开放能力。接收器基线只记录可写且有 UUID 的设备，不迁移旧无 UUID 缓存。
+- 只读快照立即撤销权限，不受未结算编辑阻挡；旧快照不能覆盖当前参数、身份或
+  重新授权，新的已结算快照才可重授。对应消息通道回归测试通过。
+- trace 最多 256 帧；同 UUID 占位稳定，不同 UUID 占位不同，保留多设备关系。
+- 来源固定为 Solaar `e7304c4c451cc9bb4f206a914844525e67856a28` 与 libratbag
+  `f77322f9c8fa3d6ef27685628a5bed8080954ac9`。Rust 独立编写，Solaar 只核对协议事实，
+  不复制 GPL 源码；完整链接见 [gpw-adaptation.md](gpw-adaptation.md)。
+
+已知边界：已打开非 GPW 只读槽位后，不自动切换到另一槽位新配 GPW，需界面
+重新扫描或重插。没有板载持久化、配对或固件功能。
+
+### beta.7 构建与交付
+
+最终 `cargo build --release --locked --offline` 成功，用时 2 分 52 秒。
+两份程序的 FileVersion / ProductVersion 均为 `0.3.0-beta.7`，复制到本批
+独立工作区后 SHA256 一致；未使用旧版本程序重包装。
+
+- `PeriphHubDiagnose --help`：退出码 0。
+- `PeriphHubDiagnose list --json --output ...`：退出码 0，报告
+  `app_version=0.3.0-beta.7`、`schema_version=3`；只枚举元数据，不发送厂商命令。
+- `scripts/package.ps1 -SkipBuild`：生成便携 ZIP 和安装包，Inno Setup 6.7.3
+  编译成功；脚本语法检查与 `git diff --check` 通过。
+- 便携包内 23 份程序、文档、图片和许可文件齐全，逐文件 SHA256 与本工作区
+  的对应文件一致；两份产物的 SHA256SUMS 核对通过。
+- 安装器 FileVersion 为 `0.3.0.0`、ProductVersion 为 `0.3.0-beta.7`。
+
+本批以本地 Git tag `v0.3.0-beta.7` 固定源码，配套源码归档由该 tag 导出。
+beta.5 与 beta.6 的历史 tag、源码和可运行包保留，便于回退。本批本地交付收尾，
+未推送或创建公开 Release。
+未执行 GPW 真机读写、GUI 验证或实际安装；构造报文与自动测试不计入真机证据。
+本批不提升 GPW 本项目验证等级，界面继续标明“上游适配，本项目未实测”。

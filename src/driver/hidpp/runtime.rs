@@ -15,6 +15,10 @@ const F_REPORT_RATE: u16 = 0x8060;
 pub struct RuntimeLayout {
     pub name: &'static str,
     pub name_contains: &'static str,
+    /// 接收器绑定的逻辑无线型号；直连保持原名称复核规则。
+    pub wireless_pid: Option<u16>,
+    /// 设备信息若同时声明USB型号，则与已知直连身份交叉核对。
+    pub usb_pid: Option<u16>,
 }
 
 impl RuntimeLayout {
@@ -33,6 +37,72 @@ struct DpiRange {
     max: u16,
     step: u16,
     values: Vec<u16>,
+}
+
+/// 同一份设备信息里的型号与实例编号，防止两次读取跨越换配时刻。
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct ReceiverIdentity {
+    wireless_pid: Option<u16>,
+    usb_pid: Option<u16>,
+    unit_id: Option<[u8; 4]>,
+}
+
+impl ReceiverIdentity {
+    /// transport 位决定各型号标识的顺序，不能假定无线标识总在第一个槽。
+    fn parse(reply: &[u8]) -> Result<Self, ReadFailure> {
+        if reply.len() < 17 {
+            return Err(ReadFailure::Failed("配对设备信息应答过短".into()));
+        }
+        let flags = reply[10] & 0x0F;
+        if flags.count_ones() > 3 {
+            return Err(ReadFailure::Failed("配对设备型号标识数量异常".into()));
+        }
+        let mut wireless_pid = None;
+        let mut usb_pid = None;
+        let mut slot = 0;
+        for bit in [1, 2, 4, 8] {
+            if flags & bit == 0 {
+                continue;
+            }
+            let offset = 11 + slot * 2;
+            if bit == 4 {
+                wireless_pid = Some(u16::from_be_bytes([reply[offset], reply[offset + 1]]));
+            } else if bit == 8 {
+                usb_pid = Some(u16::from_be_bytes([reply[offset], reply[offset + 1]]));
+            }
+            slot += 1;
+        }
+        let unit_id = [reply[5], reply[6], reply[7], reply[8]];
+        Ok(Self {
+            wireless_pid,
+            usb_pid,
+            unit_id: unit_id.iter().any(|byte| *byte != 0).then_some(unit_id),
+        })
+    }
+
+    /// 型号必须精确匹配且实例编号有效；名称仅供展示。
+    fn matches(&self, expected_pid: u16, expected_usb: Option<u16>) -> bool {
+        self.wireless_pid == Some(expected_pid)
+            && self.unit_id.is_some()
+            && self
+                .usb_pid
+                .zip(expected_usb)
+                .is_none_or(|(seen, expected)| seen == expected)
+    }
+
+    /// 与父驱动的实例编号表示保持一致。
+    fn unit_hex(&self) -> Option<String> {
+        self.unit_id
+            .map(|id| id.iter().map(|byte| format!("{byte:02X}")).collect())
+    }
+}
+
+/// 接收器本身可配其他鼠标，只有绑定到目标型号的会话才可写。
+struct ReceiverBinding {
+    expected_pid: u16,
+    expected_usb: Option<u16>,
+    identity: Option<ReceiverIdentity>,
+    bound: bool,
 }
 
 impl DpiRange {
@@ -92,6 +162,7 @@ pub struct HidppRuntime {
     dpi_range: Option<DpiRange>,
     report_feature: Option<u8>,
     polling_rates: Vec<u16>,
+    receiver: Option<ReceiverBinding>,
 }
 
 impl HidppRuntime {
@@ -134,13 +205,41 @@ impl HidppRuntime {
         layout: &'static RuntimeLayout,
         declared: Caps,
     ) -> Result<Self, ReadFailure> {
-        if !layout.supports_name(&inner.name) {
+        if layout.wireless_pid.is_some() {
+            inner = Self::select_receiver_device(inner, layout, declared)?;
+        }
+        if layout.wireless_pid.is_none() && !layout.supports_name(&inner.name) {
             return Err(ReadFailure::Failed(format!(
                 "设备名称与 {} 运行态适配不匹配：{}",
                 layout.name, inner.name
             )));
         }
-        let dpi_range = match inner.f_dpi {
+        let receiver = match layout.wireless_pid {
+            Some(expected_pid) => {
+                let identity = Self::read_receiver_identity(&mut inner).ok().flatten();
+                if let Some(seen) = identity.as_ref().and_then(ReceiverIdentity::unit_hex) {
+                    if inner.unit_id.as_ref().is_some_and(|anchor| anchor != &seen) {
+                        return Err(ReadFailure::Failed("接收器配对身份在打开期间变化".into()));
+                    }
+                    inner.unit_id = Some(seen);
+                }
+                let bound = identity
+                    .as_ref()
+                    .is_some_and(|identity| identity.matches(expected_pid, layout.usb_pid));
+                if !bound {
+                    inner.writable = false;
+                }
+                Some(ReceiverBinding {
+                    expected_pid,
+                    expected_usb: layout.usb_pid,
+                    identity,
+                    bound,
+                })
+            }
+            None => None,
+        };
+        let discover_runtime = receiver.as_ref().is_none_or(|binding| binding.bound);
+        let dpi_range = match inner.f_dpi.filter(|_| discover_runtime) {
             Some(feature) => {
                 let count = Self::read_request(&mut inner, feature, 0, &[], 5, "传感器数量")?;
                 if count[4] == 0 {
@@ -152,7 +251,11 @@ impl HidppRuntime {
             }
             None => None,
         };
-        let report_feature = inner.feature(F_REPORT_RATE)?;
+        let report_feature = if discover_runtime {
+            inner.feature(F_REPORT_RATE)?
+        } else {
+            None
+        };
         let polling_rates = match report_feature {
             Some(feature) => {
                 let list = Self::read_request(&mut inner, feature, 0, &[], 5, "回报率列表")?;
@@ -163,12 +266,22 @@ impl HidppRuntime {
             }
             None => Vec::new(),
         };
-        inner.check_identity(true);
-        if inner.identity_mismatch {
-            return Err(ReadFailure::Failed("能力发现期间设备身份发生变化".into()));
-        }
-        if !inner.identity_ok {
-            return Err(ReadFailure::NoResponse("能力发现后无法确认设备身份".into()));
+        if let Some(binding) = &receiver {
+            if binding.bound {
+                let after = Self::read_receiver_identity(&mut inner)?;
+                if after != binding.identity {
+                    return Err(ReadFailure::Failed("能力发现期间接收器配对身份变化".into()));
+                }
+                inner.identity_ok = true;
+            }
+        } else {
+            inner.check_identity(true);
+            if inner.identity_mismatch {
+                return Err(ReadFailure::Failed("能力发现期间设备身份发生变化".into()));
+            }
+            if !inner.identity_ok {
+                return Err(ReadFailure::NoResponse("能力发现后无法确认设备身份".into()));
+            }
         }
         Ok(Self {
             inner,
@@ -176,6 +289,7 @@ impl HidppRuntime {
             dpi_range,
             report_feature,
             polling_rates,
+            receiver,
         })
     }
 
@@ -191,6 +305,117 @@ impl HidppRuntime {
         inner
             .call_within_need(feature, function, params, need, TIMEOUT_MS)?
             .ok_or_else(|| ReadFailure::NoResponse(format!("读取{description}超时")))
+    }
+
+    /// 一份完整信息同时验证无线型号与 UUID，短应答不会成为写入依据。
+    fn read_receiver_identity(inner: &mut Hidpp) -> Result<Option<ReceiverIdentity>, ReadFailure> {
+        let Some(feature) = inner.f_fw else {
+            return Ok(None);
+        };
+        let reply = Self::read_request(inner, feature, 0, &[], 17, "配对设备信息")?;
+        let identity = ReceiverIdentity::parse(&reply)?;
+        if let Some(id) = identity.unit_id {
+            crate::driver::trace::redact_id(id);
+        }
+        Ok(Some(identity))
+    }
+
+    /// 原发现流程可能先找到其他鼠标，逐槽找目标；没有匹配时保留首台只读设备。
+    fn select_receiver_device(
+        mut inner: Hidpp,
+        layout: &'static RuntimeLayout,
+        declared: Caps,
+    ) -> Result<Hidpp, ReadFailure> {
+        let expected = layout.wireless_pid.expect("仅接收器调用槽位选择");
+        if Self::read_receiver_identity(&mut inner)
+            .ok()
+            .flatten()
+            .is_some_and(|identity| identity.matches(expected, layout.usb_pid))
+        {
+            return Ok(inner);
+        }
+        let original_index = inner.dev_idx;
+        let original_fw = inner.f_fw;
+        for index in 1..=6 {
+            if index == original_index {
+                continue;
+            }
+            let found = (|| {
+                inner.dev_idx = index;
+                inner.f_fw = inner.feature(super::F_DEVICE_FW_VERSION)?;
+                Self::read_receiver_identity(&mut inner)
+            })();
+            inner.dev_idx = original_index;
+            inner.f_fw = original_fw;
+            if found
+                .ok()
+                .flatten()
+                .is_some_and(|identity| identity.matches(expected, layout.usb_pid))
+            {
+                let options = super::SessionOptions {
+                    read_only: inner.read_only,
+                    writable: inner.writable,
+                    device_idx: Some(index),
+                };
+                let clock = inner.clock.clone();
+                let limits = inner.limits;
+                return Hidpp::with_transport_options(
+                    inner.io, clock, None, limits, declared, options,
+                );
+            }
+        }
+        Ok(inner)
+    }
+
+    /// 换配后丢弃旧特性索引，交给 worker 重建会话而非在旧会话上补写。
+    fn check_receiver_binding(&mut self) -> Result<bool, ReadFailure> {
+        let Some(binding) = self.receiver.as_ref() else {
+            return Ok(true);
+        };
+        if self.inner.identity_mismatch {
+            return Err(ReadFailure::Failed(
+                "接收器配对身份已变化，请重建会话".into(),
+            ));
+        }
+        let seen = match Self::read_receiver_identity(&mut self.inner) {
+            Ok(seen) => seen,
+            Err(error) => {
+                self.inner.identity_ok = false;
+                // 未绑定会话从未获得写权限，型号读失败不妨碍继续纯读取。
+                return if binding.bound { Err(error) } else { Ok(false) };
+            }
+        };
+        let changed = binding
+            .identity
+            .as_ref()
+            .is_some_and(|anchor| Some(anchor) != seen.as_ref());
+        let newly_bound = !binding.bound
+            && seen.as_ref().is_some_and(|identity| {
+                identity.matches(binding.expected_pid, binding.expected_usb)
+            });
+        if changed || newly_bound {
+            self.inner.on_identity_changed("配对无线型号或实例编号变化");
+            return Err(ReadFailure::Failed(
+                "接收器配对身份变化，已停止旧会话".into(),
+            ));
+        }
+        self.inner.identity_ok = true;
+        Ok(binding.bound)
+    }
+
+    /// 提供设备能力层面的绑定状态，诊断只读权限不改变型号识别结果。
+    pub fn has_runtime_binding(&self) -> bool {
+        self.receiver.as_ref().is_none_or(|binding| binding.bound) && !self.inner.identity_mismatch
+    }
+
+    /// 正常会话可用的写能力；诊断会话自身始终只读，不因此提升权限。
+    pub fn supports_runtime_writes(&self) -> bool {
+        self.has_runtime_binding()
+            && self.inner.identity_ok
+            && ((self.declared.dpi.write && self.dpi_range.is_some())
+                || (self.declared.polling.write
+                    && self.report_feature.is_some()
+                    && !self.polling_rates.is_empty()))
     }
 
     /// 取注册能力和设备特性的交集，不开放档位或传感器寄存器设置。
@@ -212,7 +437,13 @@ impl HidppRuntime {
             caps.polling.write = false;
         }
         caps.battery.write = false;
-        if !self.inner.writable || self.inner.read_only {
+        if !self.inner.writable
+            || self.inner.read_only
+            || self
+                .receiver
+                .as_ref()
+                .is_some_and(|binding| !binding.bound || !self.inner.identity_ok)
+        {
             caps = caps.read_only();
         }
         caps
@@ -220,7 +451,14 @@ impl HidppRuntime {
 
     /// 只读当前运行态值，不调用父驱动的补写和板载读取。
     pub fn read_only_snapshot(&mut self) -> Result<Snapshot, ReadFailure> {
-        self.inner.check_identity(false);
+        if self.receiver.is_some() {
+            if !self.check_receiver_binding()? {
+                return self.inner.read_only_snapshot();
+            }
+        } else {
+            // 接收器已核对完整型号与UUID，不能被旧的仅名称/UUID复核覆盖。
+            self.inner.check_identity(false);
+        }
         if self.inner.identity_mismatch {
             return Err(ReadFailure::Failed("设备身份已变化，请重新连接".into()));
         }
@@ -286,6 +524,9 @@ impl HidppRuntime {
 
     /// 使用父模块的纯读取入口，不触发待保存状态。
     pub fn read_only_battery(&mut self) -> Result<Option<u8>, String> {
+        if self.receiver.is_some() {
+            self.check_receiver_binding().map_err(String::from)?;
+        }
         self.inner.read_only_battery()
     }
 
@@ -294,7 +535,12 @@ impl HidppRuntime {
         if self.inner.read_only || !self.inner.writable {
             return Err(WriteError::Rejected("当前运行态会话只允许读取".into()));
         }
-        self.inner.check_identity(true);
+        if self.receiver.is_some() {
+            self.check_receiver_binding()
+                .map_err(|error| WriteError::Rejected(error.message().into()))?;
+        } else {
+            self.inner.check_identity(true);
+        }
         if self.inner.identity_mismatch || !self.inner.identity_ok {
             return Err(WriteError::Rejected(
                 "无法确认仍是同一台设备，已停止写入".into(),
@@ -442,13 +688,13 @@ impl Driver for HidppRuntime {
 
     /// 只检查现有传输句柄，不发送设备查询。
     fn link_alive(&self) -> bool {
-        self.inner.io.alive()
+        self.inner.io.alive() && !(self.receiver.is_some() && self.inner.identity_mismatch)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use std::collections::VecDeque;
+    use std::collections::{BTreeMap, VecDeque};
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
 
@@ -461,7 +707,24 @@ mod tests {
     static LAYOUT: RuntimeLayout = RuntimeLayout {
         name: "gpw-runtime",
         name_contains: "pro wireless",
+        wireless_pid: None,
+        usb_pid: None,
     };
+    static RECEIVER_LAYOUT: RuntimeLayout = RuntimeLayout {
+        name: "gpw-receiver-runtime",
+        name_contains: "pro wireless",
+        wireless_pid: Some(0x4079),
+        usb_pid: Some(0xC088),
+    };
+
+    /// 模型字段按具体槽位保存，防止测试只验证了固定slot1的巧合。
+    #[derive(Clone)]
+    struct ReceiverSlot {
+        name: String,
+        unit_id: [u8; 4],
+        transport_flags: u8,
+        model_ids: [u16; 3],
+    }
 
     struct ProbeState {
         requests: Vec<Vec<u8>>,
@@ -477,6 +740,12 @@ mod tests {
         ignore_dpi_write: bool,
         identity_reads: usize,
         drop_identity_read: Option<usize>,
+        name: String,
+        transport_flags: u8,
+        model_ids: [u16; 3],
+        receiver_slots: BTreeMap<u8, ReceiverSlot>,
+        identity_reply_len: Option<usize>,
+        switch_unit_at: Option<usize>,
     }
 
     impl Default for ProbeState {
@@ -496,6 +765,12 @@ mod tests {
                 ignore_dpi_write: false,
                 identity_reads: 0,
                 drop_identity_read: None,
+                name: "PRO Wireless Gaming Mouse".into(),
+                transport_flags: 0x0C,
+                model_ids: [0x4079, 0xC088, 0],
+                receiver_slots: BTreeMap::new(),
+                identity_reply_len: None,
+                switch_unit_at: None,
             }
         }
     }
@@ -512,6 +787,22 @@ mod tests {
             state.requests.push(request.to_vec());
             let feature = request[2];
             let function = request[3] >> 4;
+            let mut slot = if state.receiver_slots.is_empty() {
+                if request[1] != 1 {
+                    return Ok(());
+                }
+                ReceiverSlot {
+                    name: state.name.clone(),
+                    unit_id: state.unit_id,
+                    transport_flags: state.transport_flags,
+                    model_ids: state.model_ids,
+                }
+            } else {
+                let Some(slot) = state.receiver_slots.get(&request[1]).cloned() else {
+                    return Ok(());
+                };
+                slot
+            };
             let mut reply = vec![0; 20];
             reply[..4].copy_from_slice(&request[..4]);
             match (feature, function) {
@@ -539,9 +830,9 @@ mod tests {
                         _ => 0,
                     };
                 }
-                (1, 0) => reply[4] = b"PRO Wireless Gaming Mouse".len() as u8,
+                (1, 0) => reply[4] = slot.name.len() as u8,
                 (1, 1) => {
-                    let name = b"PRO Wireless Gaming Mouse";
+                    let name = slot.name.as_bytes();
                     let start = request[4] as usize;
                     for (target, source) in reply[4..7].iter_mut().zip(name.iter().skip(start)) {
                         *target = *source;
@@ -552,8 +843,24 @@ mod tests {
                     if state.drop_identity_read == Some(state.identity_reads) {
                         return Ok(());
                     }
+                    if state.switch_unit_at == Some(state.identity_reads) {
+                        slot.unit_id = [0x56, 0x78, 0xAB, 0xCD];
+                        state.unit_id = slot.unit_id;
+                        if !state.receiver_slots.is_empty() {
+                            state.receiver_slots.insert(request[1], slot.clone());
+                        }
+                    }
                     reply[4] = 1;
-                    reply[5..9].copy_from_slice(&state.unit_id);
+                    reply[5..9].copy_from_slice(&slot.unit_id);
+                    reply[10] = slot.transport_flags;
+                    for (target, model_id) in reply[11..17]
+                        .as_chunks_mut::<2>()
+                        .0
+                        .iter_mut()
+                        .zip(slot.model_ids)
+                    {
+                        target.copy_from_slice(&model_id.to_be_bytes());
+                    }
                 }
                 (3, 0) => reply[4] = 42,
                 (DPI_FEATURE, 0) => reply[4] = 1,
@@ -597,6 +904,11 @@ mod tests {
             if state.short_at == Some((feature, function)) {
                 reply.truncate(4);
             }
+            if (feature, function) == (2, 0) {
+                if let Some(length) = state.identity_reply_len {
+                    reply.truncate(length);
+                }
+            }
             self.replies.push_back(reply);
             Ok(())
         }
@@ -616,6 +928,15 @@ mod tests {
     fn open_probe(
         state: ProbeState,
         read_only: bool,
+    ) -> (Result<HidppRuntime, ReadFailure>, Arc<Mutex<ProbeState>>) {
+        open_probe_with_layout(state, read_only, &LAYOUT)
+    }
+
+    /// 直连与接收器使用同一假传输和生产构造路径。
+    fn open_probe_with_layout(
+        state: ProbeState,
+        read_only: bool,
+        layout: &'static RuntimeLayout,
     ) -> (Result<HidppRuntime, ReadFailure>, Arc<Mutex<ProbeState>>) {
         let shared = Arc::new(Mutex::new(state));
         let transport = Probe {
@@ -638,13 +959,40 @@ mod tests {
             !read_only,
         )
         .unwrap();
-        (HidppRuntime::from_inner(inner, &LAYOUT, caps), shared)
+        (HidppRuntime::from_inner(inner, layout, caps), shared)
     }
 
     /// 打开预期成功的假设备，失败由具体用例的断言报告。
     fn device(state: ProbeState, read_only: bool) -> (HidppRuntime, Arc<Mutex<ProbeState>>) {
         let (driver, shared) = open_probe(state, read_only);
         (driver.unwrap(), shared)
+    }
+
+    /// 接收器测试复用完整生产初始化，避免只测绑定布尔而漏掉设备选择。
+    fn receiver_device(
+        state: ProbeState,
+        read_only: bool,
+    ) -> (HidppRuntime, Arc<Mutex<ProbeState>>) {
+        let (driver, shared) = open_probe_with_layout(state, read_only, &RECEIVER_LAYOUT);
+        (driver.unwrap(), shared)
+    }
+
+    /// 构造不同型号的配对槽位，保持实例编号和型号是独立信息。
+    fn receiver_slot(name: &str, wireless_pid: u16, unit_id: [u8; 4]) -> ReceiverSlot {
+        ReceiverSlot {
+            name: name.into(),
+            unit_id,
+            transport_flags: 0x0C,
+            model_ids: [
+                wireless_pid,
+                if wireless_pid == 0x4079 {
+                    0xC088
+                } else {
+                    0xC094
+                },
+                0,
+            ],
+        }
     }
 
     /// 特性索引由本模型声明，不能用全局 func>=6 判定运行态写入。
@@ -842,7 +1190,9 @@ mod tests {
         assert!(!LAYOUT.supports_name("G304 Gaming Mouse"));
         assert!(!RuntimeLayout {
             name: "invalid",
-            name_contains: ""
+            name_contains: "",
+            wireless_pid: None,
+            usb_pid: None,
         }
         .supports_name("anything"));
     }
@@ -917,5 +1267,328 @@ mod tests {
             }),
             "只读回放不得写入运行态或访问板载扇区"
         );
+    }
+
+    #[test]
+    /// 无线ID位置随transport位变化，不能只读取第一个两字节槽。
+    fn receiver_model_ids_follow_transport_order() {
+        for (flags, ids) in [
+            (4, [0x4079, 0, 0]),
+            (5, [0xBEEF, 0x4079, 0]),
+            (6, [0xBEEF, 0x4079, 0]),
+            (12, [0x4079, 0xC088, 0]),
+            (14, [0xBEEF, 0x4079, 0xC088]),
+        ] {
+            let mut reply = [0; 20];
+            reply[5..9].copy_from_slice(&[1, 2, 3, 4]);
+            reply[10] = flags;
+            for (target, value) in reply[11..17].as_chunks_mut::<2>().0.iter_mut().zip(ids) {
+                target.copy_from_slice(&u16::to_be_bytes(value));
+            }
+            let identity = ReceiverIdentity::parse(&reply).unwrap();
+            assert_eq!(identity.wireless_pid, Some(0x4079));
+            assert!(identity.matches(0x4079, Some(0xC088)));
+        }
+        assert!(ReceiverIdentity::parse(&[0; 16]).is_err());
+        let mut invalid = [0; 20];
+        invalid[10] = 15;
+        assert!(ReceiverIdentity::parse(&invalid).is_err(), "只有三个型号槽");
+    }
+
+    #[test]
+    /// 名称可能是GPro别名，只有逻辑型号和实例编号决定接收器写入资格。
+    fn receiver_allows_gpw_alias_and_reads_back_runtime_changes() {
+        let (mut driver, state) = receiver_device(
+            ProbeState {
+                name: "GPro Gaming Mouse".into(),
+                ..ProbeState::default()
+            },
+            false,
+        );
+        let mut snap = driver.snapshot().unwrap();
+        assert_eq!(snap.model, "GPro Gaming Mouse");
+        assert!(snap.caps.dpi.write && driver.supports_runtime_writes());
+        driver
+            .apply_batch(&[Cmd::Dpi(0, 1600), Cmd::Polling(500)], &mut snap)
+            .unwrap();
+        assert_eq!((snap.dpi_current, snap.polling_hz), (Some(1600), 500));
+        assert_eq!(write_count(&state.lock().unwrap()), 2);
+    }
+
+    #[test]
+    /// GPX名称可能包含相同词，WPID不匹配时仍须只读展示而非套GPW设置。
+    fn receiver_rejects_similar_names_and_inconsistent_usb_ids() {
+        for ids in [[0x4080, 0xC094, 0], [0x4079, 0xC094, 0]] {
+            let (mut driver, state) = receiver_device(
+                ProbeState {
+                    model_ids: ids,
+                    ..ProbeState::default()
+                },
+                false,
+            );
+            let mut snap = driver.snapshot().unwrap();
+            assert_eq!(snap.dpi_current, Some(800));
+            assert!(!snap.caps.dpi.write && !driver.supports_runtime_writes());
+            assert_eq!(driver.read_only_battery().unwrap(), Some(42));
+            assert!(matches!(
+                driver.apply(Cmd::Dpi(0, 1600), &mut snap),
+                Err(WriteError::Rejected(_))
+            ));
+            let state = state.lock().unwrap();
+            assert_eq!(write_count(&state), 0);
+            assert!(!state
+                .requests
+                .iter()
+                .any(|request| request[2] == DPI_FEATURE && request[3] >> 4 == 1));
+        }
+    }
+
+    #[test]
+    /// 无WPID或无实例编号不能依赖USB型号和名称补猜写权限。
+    fn receiver_missing_model_or_unit_identity_remains_read_only() {
+        for state in [
+            ProbeState {
+                transport_flags: 8,
+                model_ids: [0xC088, 0, 0],
+                ..ProbeState::default()
+            },
+            ProbeState {
+                unit_id: [0; 4],
+                ..ProbeState::default()
+            },
+        ] {
+            let (mut driver, shared) = receiver_device(state, false);
+            let mut snap = driver.snapshot().unwrap();
+            assert_eq!(snap.dpi_current, Some(800));
+            assert!(!snap.caps.dpi.write);
+            assert!(matches!(
+                driver.apply(Cmd::Dpi(0, 1600), &mut snap),
+                Err(WriteError::Rejected(_))
+            ));
+            assert_eq!(write_count(&shared.lock().unwrap()), 0);
+        }
+    }
+
+    #[test]
+    /// 只有UUID残片或型号查询无应答时，仍可展示纯读取结果，但不能授权写入。
+    fn receiver_unreadable_model_identity_still_displays_read_only() {
+        for state in [
+            ProbeState {
+                identity_reply_len: Some(9),
+                ..ProbeState::default()
+            },
+            ProbeState {
+                drop_at: Some((2, 0)),
+                ..ProbeState::default()
+            },
+        ] {
+            let (mut driver, shared) = receiver_device(state, false);
+            let mut snap = driver.snapshot().unwrap();
+            assert_eq!(snap.dpi_current, Some(800));
+            assert_eq!(driver.read_only_battery().unwrap(), Some(42));
+            assert!(!snap.caps.dpi.write && !driver.supports_runtime_writes());
+            assert!(matches!(
+                driver.apply(Cmd::Dpi(0, 1600), &mut snap),
+                Err(WriteError::Rejected(_))
+            ));
+            let state = shared.lock().unwrap();
+            assert_eq!(write_count(&state), 0);
+            assert!(!state
+                .requests
+                .iter()
+                .any(|request| request[2] == DPI_FEATURE && request[3] >> 4 == 1));
+        }
+    }
+
+    #[test]
+    /// 首个应答不是GPW时继续搜索，设置只发到匹配槽位。
+    fn receiver_selects_gpw_after_another_responsive_mouse() {
+        let slots = [
+            (
+                1,
+                receiver_slot("PRO Wireless Gaming Mouse", 0x4080, [1, 2, 3, 4]),
+            ),
+            (2, receiver_slot("GPro Gaming Mouse", 0x4079, [5, 6, 7, 8])),
+        ]
+        .into_iter()
+        .collect();
+        let (mut driver, state) = receiver_device(
+            ProbeState {
+                receiver_slots: slots,
+                ..ProbeState::default()
+            },
+            false,
+        );
+        let mut snap = driver.snapshot().unwrap();
+        assert_eq!(driver.inner.dev_idx, 2);
+        assert_eq!(snap.model, "GPro Gaming Mouse");
+        assert_eq!(snap.unit_id.as_deref(), Some("05060708"));
+        driver.apply(Cmd::Dpi(0, 1600), &mut snap).unwrap();
+        let state = state.lock().unwrap();
+        assert!(state
+            .requests
+            .iter()
+            .filter(|request| request[2] == DPI_FEATURE && request[3] >> 4 == 3)
+            .all(|request| request[1] == 2));
+        assert_eq!(write_count(&state), 1);
+    }
+
+    #[test]
+    /// 全部槽位都不匹配时保留首台可读鼠标，不错误切到后面的未知设备。
+    fn receiver_without_gpw_preserves_first_read_only_mouse() {
+        let slots = [
+            (1, receiver_slot("First mouse", 0x4080, [1, 2, 3, 4])),
+            (3, receiver_slot("Second mouse", 0x4081, [5, 6, 7, 8])),
+        ]
+        .into_iter()
+        .collect();
+        let (mut driver, _) = receiver_device(
+            ProbeState {
+                receiver_slots: slots,
+                ..ProbeState::default()
+            },
+            false,
+        );
+        let snap = driver.snapshot().unwrap();
+        assert_eq!(driver.inner.dev_idx, 1);
+        assert_eq!(snap.model, "First mouse");
+        assert!(!snap.caps.dpi.write && !driver.supports_runtime_writes());
+    }
+
+    #[test]
+    /// 同型号换配也必须关闭旧会话，worker才会丢弃旧队列并重新发现。
+    fn receiver_same_model_repairing_invalidates_the_old_session() {
+        let (mut driver, state) = receiver_device(ProbeState::default(), false);
+        let mut snap = driver.snapshot().unwrap();
+        state.lock().unwrap().unit_id = [0x56, 0x78, 0xAB, 0xCD];
+        assert!(matches!(
+            driver.apply(Cmd::Dpi(0, 1600), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        assert!(!driver.link_alive());
+        assert!(driver.snapshot().is_err());
+        assert_eq!(write_count(&state.lock().unwrap()), 0);
+    }
+
+    #[test]
+    /// 睡眠导致身份读取失败时拒写，恢复后只执行新的显式修改。
+    fn receiver_identity_timeout_rejects_writes_and_recovers() {
+        let (mut driver, state) = receiver_device(ProbeState::default(), false);
+        let mut snap = driver.snapshot().unwrap();
+        state.lock().unwrap().drop_at = Some((2, 0));
+        assert!(matches!(
+            driver.apply(Cmd::Dpi(0, 1600), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        assert!(driver.link_alive());
+        assert_eq!(write_count(&state.lock().unwrap()), 0);
+        state.lock().unwrap().drop_at = None;
+        driver.apply(Cmd::Dpi(0, 1200), &mut snap).unwrap();
+        assert_eq!(write_count(&state.lock().unwrap()), 1);
+        assert_eq!(snap.dpi_current, Some(1200));
+    }
+
+    #[test]
+    /// 周期到期仍用完整型号复核，避免后续仅UUID读取覆盖绑定结果。
+    fn receiver_snapshot_keeps_complete_binding_as_identity_authority() {
+        let (mut driver, state) = receiver_device(ProbeState::default(), false);
+        driver.inner.identity_due = driver.inner.clock.now();
+        let before = state.lock().unwrap().identity_reads;
+        let snap = driver.snapshot().unwrap();
+        assert_eq!(state.lock().unwrap().identity_reads - before, 1);
+        assert!(snap.caps.dpi.write);
+    }
+
+    #[test]
+    /// 能力发现前后UUID必须一致，初始化中换配不建立可写会话。
+    fn receiver_repairing_during_discovery_rejects_open() {
+        let (result, state) = open_probe_with_layout(
+            ProbeState {
+                switch_unit_at: Some(5),
+                ..ProbeState::default()
+            },
+            false,
+            &RECEIVER_LAYOUT,
+        );
+        assert!(matches!(result, Err(ReadFailure::Failed(_))));
+        assert_eq!(write_count(&state.lock().unwrap()), 0);
+    }
+
+    #[test]
+    /// 17字节查询的9字节残片仍须脱敏，但不能因此被接受为完整型号信息。
+    fn receiver_short_identity_reply_masks_a_new_unit_without_accepting_it() {
+        let (mut driver, state) = receiver_device(ProbeState::default(), false);
+        let mut snap = driver.snapshot().unwrap();
+        crate::driver::trace::begin();
+        {
+            let mut state = state.lock().unwrap();
+            state.unit_id = [0x56, 0x78, 0xAB, 0xCD];
+            state.identity_reply_len = Some(9);
+        }
+        assert!(matches!(
+            driver.apply(Cmd::Dpi(0, 1600), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        let (frames, _) = crate::driver::trace::take();
+        assert!(frames.iter().any(|frame| frame.outcome == Some("short")));
+        assert!(frames
+            .iter()
+            .all(|frame| !frame.hex.contains("56 78 AB CD")));
+        assert_eq!(write_count(&state.lock().unwrap()), 0);
+    }
+
+    #[test]
+    /// 诊断权限和设备写能力是两件事，所有只读及退出调用仍不得发送写帧。
+    fn receiver_diagnostic_and_flush_do_not_write() {
+        let (mut driver, state) = receiver_device(ProbeState::default(), true);
+        let mut snap = driver.read_only_snapshot().unwrap();
+        assert!(driver.supports_runtime_writes());
+        assert!(!snap.caps.dpi.write);
+        assert!(matches!(
+            driver.apply(Cmd::Dpi(0, 1600), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        driver.confirm(&mut snap).unwrap();
+        driver.read_only_battery().unwrap();
+        let count = state.lock().unwrap().requests.len();
+        driver.flush().unwrap();
+        assert_eq!(state.lock().unwrap().requests.len(), count);
+        assert_eq!(write_count(&state.lock().unwrap()), 0);
+    }
+
+    #[test]
+    /// 接收器synthetic回放包括绑定与只读轮询，不能冒充真机证据。
+    fn replays_receiver_binding_without_any_write() {
+        let (transport, log) = crate::driver::replay::ReplayTransport::from_fixture(
+            "hidpp/gpw/receiver/read_runtime.json",
+        );
+        let expected = transport.expected_requests();
+        let clock = transport.clock();
+        let caps = Caps {
+            dpi: Access::READ_WRITE,
+            polling: Access::READ_WRITE,
+            battery: Access::READ_ONLY,
+            ..Caps::default()
+        };
+        let inner = Hidpp::with_transport(
+            Box::new(transport),
+            clock,
+            None,
+            Limits::default(),
+            caps,
+            true,
+            false,
+        )
+        .unwrap();
+        let mut driver = HidppRuntime::from_inner(inner, &RECEIVER_LAYOUT, caps).unwrap();
+        assert_eq!(driver.read_only_snapshot().unwrap().dpi_current, Some(800));
+        assert_eq!(driver.read_only_battery().unwrap(), Some(42));
+        driver.flush().unwrap();
+        let sent = log.sent();
+        assert_eq!(sent.len(), expected);
+        assert!(sent.iter().all(|request| !matches!(
+            (request[2], request[3] >> 4),
+            (DPI_FEATURE, 3) | (RATE_FEATURE, 2)
+        ) && request[2] != 6));
     }
 }

@@ -98,7 +98,8 @@ pub struct TraceEntry {
     pub at_ms: u64,
     /// 十六进制、空格分隔；控制端点路径的合法应答已去掉报告 ID 前缀，
     /// 被传输层丢弃的异常帧按原样保留。设备实例编号（Unit UUID）替换为
-    /// `XX XX XX XX`，同一会话内始终是同一个占位。
+    /// 非十六进制占位；首个编号为 `XX XX XX XX`，其他编号使用不同占位，
+    /// 同一编号跨帧保持一致。
     pub data: String,
     /// 接收帧的处理结果（`accepted` / `stale` / `late` / `short` / `busy` /
     /// `error` / `other-device` / `malformed`）；请求帧不输出这个字段。
@@ -310,12 +311,14 @@ fn acquire_device_access() -> Result<DeviceAccess, String> {
     }
 }
 
-/// 只读会话的观察结果。元数据模式两者都为空，报告里就不输出这两段。
+/// 只读会话的观察结果；元数据模式不包含查询或动态写能力。
 #[derive(Default)]
 struct Observation {
     reads: Option<Vec<ReadEntry>>,
     frames: Vec<trace::Frame>,
     dropped: usize,
+    /// 绑定接收器只在只读查询确认配对型号和功能后报告正常会话的写能力。
+    writable: Option<bool>,
 }
 
 impl Observation {
@@ -343,6 +346,9 @@ fn device_report(session: u32, dev: &HidDevice, observed: Observation) -> Device
     let matched = profile(dev.vid, dev.pid);
     // 先算轨迹再移动 `reads`：`trace_report` 借的是同一结构体。
     let trace = observed.trace_report();
+    let writable = dev.driver
+        .filter(|spec| matches!(spec.protocol.layout(), Layout::HidppRuntime(layout) if layout.wireless_pid.is_some()))
+        .map_or(dev.writable, |spec| spec.writable && observed.writable.unwrap_or(false));
     DeviceReport {
         session,
         vid: format!("{:04X}", dev.vid),
@@ -383,7 +389,7 @@ fn device_report(session: u32, dev: &HidDevice, observed: Observation) -> Device
                 source: fallback(dev.vid).map(|f| f.source).unwrap_or(""),
             })
         }),
-        writable: dev.writable,
+        writable,
         trace,
         reads: observed.reads,
     }
@@ -417,12 +423,22 @@ fn connection_code(connection: ConnectionType) -> &'static str {
 /// 轨迹在线程内收集，因此必须和读取在同一条线程：诊断是同步执行的，天然满足。
 fn read_device_traced(dev: &HidDevice) -> Observation {
     trace::begin();
-    let reads = read_device(dev);
+    let (reads, writable) = match dev.driver {
+        Some(spec) => match spec.protocol.layout() {
+            Layout::HidppRuntime(layout) if layout.wireless_pid.is_some() => {
+                let (reads, writable) = observe_hidpp_runtime(dev, layout, spec.limits, spec.caps);
+                (reads, Some(spec.writable && writable))
+            }
+            _ => (read_device(dev), None),
+        },
+        None => (read_device(dev), None),
+    };
     let (frames, dropped) = trace::take();
     Observation {
         reads: Some(reads),
         frames,
         dropped,
+        writable,
     }
 }
 
@@ -450,10 +466,20 @@ fn read_hidpp_runtime(
     limits: Limits,
     caps: Caps,
 ) -> Vec<ReadEntry> {
+    observe_hidpp_runtime(dev, layout, limits, caps).0
+}
+
+/// 只读观察型号和功能，写能力描述正常会话，不授权本次诊断发送设置。
+fn observe_hidpp_runtime(
+    dev: &HidDevice,
+    layout: &'static RuntimeLayout,
+    limits: Limits,
+    caps: Caps,
+) -> (Vec<ReadEntry>, bool) {
     let mut out = Vec::new();
     let mut driver = match HidppRuntime::open_read_only(&dev.path, layout, limits, caps) {
         Ok(driver) => driver,
-        Err(e) => return vec![ReadEntry::from_failure("open", e)],
+        Err(e) => return (vec![ReadEntry::from_failure("open", e)], false),
     };
     match driver.read_only_snapshot() {
         Ok(snap) => push_snapshot(&mut out, &snap),
@@ -468,7 +494,7 @@ fn read_hidpp_runtime(
     } else {
         out.push(ReadEntry::unsupported("battery", "设备没有电量功能"));
     }
-    out
+    (out, driver.supports_runtime_writes())
 }
 
 fn read_rapoo(
@@ -738,6 +764,73 @@ mod tests {
         assert!(report.writable);
         assert!(report.fallback.is_none());
         assert_eq!(report.connection, "wired");
+    }
+
+    /// 只枚举接收器无法确认配对鼠标，报告保留来源并保持静态只读。
+    #[test]
+    fn receiver_metadata_report_does_not_claim_paired_device_writes() {
+        let mut dev = fake_device();
+        let receiver = crate::driver::profile(0x046D, 0xC539).expect("C539 注册项");
+        dev.pid = receiver.pid;
+        dev.model = receiver.model.into();
+        dev.driver = receiver.driver;
+        dev.evidence = Some(receiver.evidence);
+        dev.writable = false;
+        let report = device_report(1, &dev, Observation::default());
+        let matched = report.profile.expect("接收器有明确的来源");
+        assert_eq!(matched.evidence, "imported");
+        assert!(matched
+            .source
+            .contains("e7304c4c451cc9bb4f206a914844525e67856a28"));
+        assert!(!report.writable);
+        assert!(report.fallback.is_none());
+        assert_eq!(report.connection, "wireless_2g");
+    }
+
+    /// 接收器权限来自本次身份和功能观察，不能沿用枚举时的旧权限。
+    #[test]
+    fn receiver_report_requires_current_binding_observation() {
+        let mut dev = fake_device();
+        let receiver = crate::driver::profile(0x046D, 0xC539).expect("C539 注册项");
+        dev.pid = receiver.pid;
+        dev.driver = receiver.driver;
+        dev.writable = true;
+        for (observed, expected) in [(None, false), (Some(false), false), (Some(true), true)] {
+            let report = device_report(
+                1,
+                &dev,
+                Observation {
+                    writable: observed,
+                    ..Observation::default()
+                },
+            );
+            assert_eq!(report.writable, expected);
+        }
+        dev.driver.as_mut().expect("运行态规格").writable = false;
+        let report = device_report(
+            1,
+            &dev,
+            Observation {
+                writable: Some(true),
+                ..Observation::default()
+            },
+        );
+        assert!(!report.writable, "观察结果不能覆盖只读规格");
+    }
+
+    /// 原 G304 权限策略不依赖新接收器的动态观察字段。
+    #[test]
+    fn g304_report_keeps_existing_write_policy() {
+        let dev = fake_device();
+        let report = device_report(
+            1,
+            &dev,
+            Observation {
+                writable: Some(false),
+                ..Observation::default()
+            },
+        );
+        assert!(report.writable);
     }
 
     #[test]

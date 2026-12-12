@@ -2,11 +2,18 @@
 
 制定日期：2026-12-01。适用范围：Windows 10/11、Rust、当前 PeriphHub 代码。
 
-2026-12-12 更新：beta.5 已冻结并生成可运行包；beta.6 先接入 GPW 有线运行态
-适配，具体范围见 [gpw-adaptation.md](gpw-adaptation.md)。该批引用固定上游实现，
+2026-12-12 更新：beta.5 已冻结并生成可运行包，beta.6 有线版本保留；当前 beta.7
+增加 C539 通用 Lightspeed 接收器的 GPW 运行态适配，扫描槽位 `1..6`，只在
+匹配 WPID `4079`、非零且一致的 Unit UUID，并核对设备声明的可选 USB ID `C088`
+后开放实际能力。其他配对鼠标只读，范围见 [gpw-adaptation.md](gpw-adaptation.md)。该批引用固定上游实现，
 使用独立的运行态写入策略，始终标明“本项目未实测”；维护者无需购买设备或亲测。
 下文原计划的真机要求继续用于提升本项目验证等级和板载能力，不作为本批代码侧
 交付的前提。
+
+只调整运行态 DPI 和设备支持的 125/250/500/1000 Hz，不提供板载持久化、配对
+或固件功能。来源固定为 Solaar `e7304c4c451cc9bb4f206a914844525e67856a28` 与
+libratbag `f77322f9c8fa3d6ef27685628a5bed8080954ac9`；Rust 独立编写，Solaar 仅
+核对协议事实，不复制 GPL 源码。无真机时使用 `synthetic` 验证，真机等级不提升。
 
 首个里程碑：发布包含只读诊断工具、明确支持矩阵和一款新罗技鼠标适配的 `v0.3.0`。第二个里程碑：接入一个新协议族，再评估键盘配置。
 
@@ -37,7 +44,7 @@
 
 ### 第一型号：Logitech G Pro Wireless
 
-选择原因：现有 HID++ 可复用，[libratbag 的型号定义](https://github.com/libratbag/libratbag/blob/master/data/devices/logitech-g-pro-wireless.device) 和 [HID++ 驱动](https://github.com/libratbag/libratbag/blob/master/src/driver-hidpp20.c) 可供对照。
+选择原因：现有 HID++ 可复用，[libratbag 的固定型号定义](https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/data/devices/logitech-g-pro-wireless.device) 和 [HID++ 驱动](https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/src/driver-hidpp20.c) 可供对照。
 
 开始型号读写验证前，至少获得一名拥有该型号的测试者，提供鼠标与接收器的准确型号、固件版本、连接方式和诊断报告。优先借测或社区协作。
 
@@ -46,7 +53,7 @@
 - 重新确认设备身份、特性、扇区大小和布局；不套用 G304 的偏移或取值范围。
 - DPI 范围、步进、电量特性和应答匹配策略按实际探测与型号证据确定；新增必要的读取分支，不沿用 G304 的固定常量。
 - 能力发现必须区分“不支持”“设备睡眠/超时”和“读取错误”。
-- GPW 无测试者而 GPX 一代有测试者时，可用 [GPX 一代型号定义](https://github.com/libratbag/libratbag/blob/master/data/devices/logitech-g-pro-x-wireless-superlight.device) 替换目标。替换后更新资料、布局和验收记录。
+- GPW 无测试者而 GPX 一代有测试者时，可另批参考 [GPX 一代型号定义](https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/data/devices/logitech-g-pro-x-wireless-superlight.device) 评估。GPX 不使用本批 C539 的 GPW 写入策略，仍保持只读。
 
 ### 第二协议族：SteelSeries Aerox 3 Wireless
 

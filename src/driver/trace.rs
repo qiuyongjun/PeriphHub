@@ -36,7 +36,7 @@ pub(crate) struct Frame {
     pub at_ms: u64,
     /// 十六进制、空格分隔。合法应答的写法与 `tests/fixtures` 一致；
     /// 被传输层丢弃的异常帧按设备原样保留（可能含报告 ID 前缀）。
-    /// 设备实例编号已按 [`MASK`] 替换。
+    /// 每个已知设备实例编号使用稳定、互不相同的占位。
     pub hex: String,
     /// 接收帧的处理结果：`accepted` / `stale` / `late` / `short` /
     /// `busy` / `error` / `other-device` / `malformed`。请求帧为 `None`。
@@ -45,11 +45,72 @@ pub(crate) struct Frame {
 
 /// 设备实例编号（Unit UUID）的替换标记。
 ///
-/// 会话内把编号的每一处出现都换成同一个标记：既不留真值，也保持“同一个
-/// 编号 = 同一个占位”的对应关系，回放里各帧之间的关联不会被打乱。
+/// 第一个编号沿用旧格式；其余编号使用独立占位，保留接收器多设备关系。
 /// `XX` 不是合法十六进制字节，转成 fixture 时必须显式换成测试用编号——
 /// 这也是它比“看起来像真数据”的假编号更安全的地方。
 const MASK: &str = "XX XX XX XX";
+
+struct MaskPattern {
+    pattern: String,
+    replacement: String,
+}
+
+struct MaskPatterns {
+    entries: VecDeque<MaskPattern>,
+    next_label: u64,
+}
+
+impl MaskPatterns {
+    /// 注册表跨会话保留，但最多记住一份报告容量内的近期设备。
+    const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            next_label: 1,
+        }
+    }
+
+    /// 重复登记只更新近期顺序，不改变已有设备的占位。
+    fn register(&mut self, pattern: String) -> Option<String> {
+        if let Some(index) = self
+            .entries
+            .iter()
+            .position(|entry| entry.pattern == pattern)
+        {
+            let known = self.entries.remove(index).expect("索引来自当前注册表");
+            self.entries.push_back(known);
+            return None;
+        }
+        if self.entries.len() == CAP {
+            let _ = self.entries.pop_front();
+        }
+        let replacement = self.next_replacement();
+        self.entries.push_back(MaskPattern {
+            pattern,
+            replacement: replacement.clone(),
+        });
+        Some(replacement)
+    }
+
+    /// 计数器回绕时也避开仍在使用的占位，避免把两台设备混为一台。
+    fn next_replacement(&mut self) -> String {
+        loop {
+            let number = self.next_label;
+            self.next_label = number.wrapping_add(1).max(1);
+            let replacement = if number == 1 {
+                MASK.to_string()
+            } else {
+                format!("X{number} X{number} X{number} X{number}")
+            };
+            if !self
+                .entries
+                .iter()
+                .any(|entry| entry.replacement == replacement)
+            {
+                return replacement;
+            }
+        }
+    }
+}
 
 struct Capture {
     frames: VecDeque<Frame>,
@@ -59,9 +120,8 @@ struct Capture {
 
 thread_local! {
     static CAPTURE: RefCell<Option<Capture>> = const { RefCell::new(None) };
-    /// 本线程已登记的脱敏模式。故意不随 `begin`/`take` 清空：同一线程后续
-    /// 的诊断会话对着的还是同一台设备，重新登记前记下的帧不能漏掉。
-    static MASK_PATTERN: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// 不随 begin/take 清空：下一会话仍可能收到已扫描设备的迟到应答。
+    static MASK_PATTERNS: RefCell<MaskPatterns> = const { RefCell::new(MaskPatterns::new()) };
 }
 
 /// 开始记录：重置缓冲区。重复调用等于从头开始。
@@ -101,27 +161,23 @@ pub(crate) fn push_in(data: &[u8], outcome: &'static str) {
 /// 登记本设备实例编号，后续记下的每一帧都会替换掉它的每一处出现。
 ///
 /// 端口和它在帧里的偏移由协议决定，但模式本身跨帧稳定，所以按字节模式
-/// 替换即可，不必知道帧结构。重复登记同一编号是空操作。
+/// 替换即可，不必知道帧结构。重复登记保持原占位，零编号不属于设备身份。
 pub(crate) fn redact_id(id: [u8; 4]) {
-    let pattern = hex(&id);
-    if pattern == MASK {
+    if id.iter().all(|byte| *byte == 0) {
         return;
     }
-    MASK_PATTERN.with(|m| {
-        let mut slot = m.borrow_mut();
-        if slot.as_deref() == Some(pattern.as_str()) {
-            return;
-        }
-        *slot = Some(pattern.clone());
-        // 登记之前记下的帧也要替换：编号一般在会话开头就读到，但记录顺序
-        // 不该由它保证（先读配置、后读身份同样会命中）。
-        CAPTURE.with(|c| {
-            if let Some(cap) = c.borrow_mut().as_mut() {
-                for frame in cap.frames.iter_mut() {
-                    mask_in(&mut frame.hex, &pattern);
-                }
+    let pattern = hex(&id);
+    let replacement = MASK_PATTERNS.with(|m| m.borrow_mut().register(pattern.clone()));
+    let Some(replacement) = replacement else {
+        return;
+    };
+    // 编号可能在帧被记录后才识别出来，已有帧同样需要回溯脱敏。
+    CAPTURE.with(|c| {
+        if let Some(cap) = c.borrow_mut().as_mut() {
+            for frame in cap.frames.iter_mut() {
+                mask_in(&mut frame.hex, &pattern, &replacement);
             }
-        });
+        }
     });
 }
 
@@ -136,9 +192,9 @@ fn push_frame(dir: &'static str, data: &[u8], outcome: Option<&'static str>) {
             cap.dropped += 1;
         }
         let mut text = hex(data);
-        MASK_PATTERN.with(|m| {
-            if let Some(pattern) = m.borrow().as_deref() {
-                mask_in(&mut text, pattern);
+        MASK_PATTERNS.with(|m| {
+            for entry in &m.borrow().entries {
+                mask_in(&mut text, &entry.pattern, &entry.replacement);
             }
         });
         cap.frames.push_back(Frame {
@@ -150,15 +206,24 @@ fn push_frame(dir: &'static str, data: &[u8], outcome: Option<&'static str>) {
     });
 }
 
-/// 把十六进制文本里模式的所有出现换成 [`MASK`]，返回是否命中。
+/// 只替换完整字节 token，避免 X10 等占位的数字尾部被当成新编号。
 ///
-/// 模式自身带分隔空格，空格在文本里只出现在字节边界，所以匹配不会切到
-/// 半个字节；替换后每帧的字节数、长度和其余内容都保持不变。
-fn mask_in(text: &mut String, pattern: &str) -> bool {
+/// 占位仍是四个 token，原始协议字节与收发缓冲不受影响。
+fn mask_in(text: &mut String, pattern: &str, replacement: &str) -> bool {
     let mut hit = false;
-    while let Some(at) = text.find(pattern) {
-        text.replace_range(at..at + pattern.len(), MASK);
-        hit = true;
+    let mut start = 0;
+    while let Some(offset) = text[start..].find(pattern) {
+        let at = start + offset;
+        let end = at + pattern.len();
+        let before = at == 0 || text.as_bytes()[at - 1] == b' ';
+        let after = end == text.len() || text.as_bytes()[end] == b' ';
+        if before && after {
+            text.replace_range(at..end, replacement);
+            start = at + replacement.len();
+            hit = true;
+        } else {
+            start = at + 1;
+        }
     }
     hit
 }
@@ -180,6 +245,11 @@ fn hex(data: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 明确隔离测试状态，同时保留被测 begin/take 的跨会话语义。
+    fn reset_masks() {
+        MASK_PATTERNS.with(|m| *m.borrow_mut() = MaskPatterns::new());
+    }
 
     /// 时间戳是会话内相对值：刚开启就记录的帧应该接近 0，报告里才能直接
     /// 用差值还原时延。
@@ -294,5 +364,116 @@ mod tests {
         );
         let (frames, _) = take();
         assert_eq!(frames[0].hex, "11 FF 03 00 01 XX XX XX XX");
+    }
+
+    /// 先扫描第二台设备，再收到第一台的迟到应答，仍要隐藏第一台编号。
+    #[test]
+    fn several_devices_and_late_frames_keep_distinct_masks() {
+        reset_masks();
+        let first = [0x34, 0x12, 0xA7, 0x0C];
+        let second = [0x56, 0x78, 0xAB, 0xCD];
+        begin();
+        redact_id(first);
+        redact_id(second);
+        push_in(&second, "accepted");
+        push_in(&first, "late");
+        let (frames, _) = take();
+        assert_eq!(frames[0].hex, "X2 X2 X2 X2");
+        assert_eq!(frames[1].hex, MASK);
+        assert_eq!(frames[1].outcome, Some("late"));
+    }
+
+    /// 重复登记不改占位，下一会话也保留两台设备的对应关系。
+    #[test]
+    fn repeated_ids_keep_their_masks_across_sessions() {
+        reset_masks();
+        let first = [1, 2, 3, 4];
+        let second = [5, 6, 7, 8];
+        begin();
+        redact_id(first);
+        redact_id(second);
+        redact_id(first);
+        assert_eq!(MASK_PATTERNS.with(|m| m.borrow().entries.len()), 2);
+        let _ = take();
+        begin();
+        redact_id(second);
+        push_in(&first, "accepted");
+        push_in(&second, "accepted");
+        let (frames, _) = take();
+        assert_eq!(frames[0].hex, MASK);
+        assert_eq!(frames[1].hex, "X2 X2 X2 X2");
+    }
+
+    /// 两个编号都可能在记录应答之后才识别，回溯仍须保留不同占位。
+    #[test]
+    fn registration_masks_all_devices_in_existing_frames() {
+        reset_masks();
+        begin();
+        let original = [0x11, 1, 2, 3, 4, 0x22, 5, 6, 7, 8];
+        push_in(&original, "accepted");
+        redact_id([1, 2, 3, 4]);
+        redact_id([5, 6, 7, 8]);
+        let (frames, _) = take();
+        assert_eq!(frames[0].hex, "11 XX XX XX XX 22 X2 X2 X2 X2");
+        assert_eq!(original, [0x11, 1, 2, 3, 4, 0x22, 5, 6, 7, 8]);
+    }
+
+    /// 近期设备列表有上限，重复登记的活跃设备不会被当作最旧记录移除。
+    #[test]
+    fn masks_are_bounded_and_recent_ids_stay_registered() {
+        reset_masks();
+        for value in 1..=CAP as u32 {
+            redact_id(value.to_be_bytes());
+        }
+        redact_id(1u32.to_be_bytes());
+        redact_id((CAP as u32 + 1).to_be_bytes());
+        MASK_PATTERNS.with(|m| {
+            let masks = m.borrow();
+            assert_eq!(masks.entries.len(), CAP);
+            assert!(masks
+                .entries
+                .iter()
+                .any(|entry| entry.pattern == "00 00 00 01"));
+            assert!(!masks
+                .entries
+                .iter()
+                .any(|entry| entry.pattern == "00 00 00 02"));
+        });
+        begin();
+        push_in(&1u32.to_be_bytes(), "late");
+        push_in(&2u32.to_be_bytes(), "late");
+        push_in(&(CAP as u32 + 1).to_be_bytes(), "accepted");
+        let (frames, _) = take();
+        assert_eq!(frames[0].hex, MASK);
+        assert_eq!(frames[1].hex, "00 00 00 02");
+        assert_eq!(frames[2].hex, "X257 X257 X257 X257");
+    }
+
+    /// 多位占位的数字尾部不是协议字节，不能连同其后的原始数据再次替换。
+    #[test]
+    fn numeric_mask_suffixes_are_not_treated_as_original_bytes() {
+        reset_masks();
+        for value in 1..=10 {
+            redact_id([0x11, 0x22, 0x33, value]);
+        }
+        begin();
+        push_in(&[0x11, 0x22, 0x33, 10, 0xAA, 0xBB, 0xCC], "accepted");
+        redact_id([0x10, 0xAA, 0xBB, 0xCC]);
+        let (frames, _) = take();
+        assert_eq!(frames[0].hex, "X10 X10 X10 X10 AA BB CC");
+    }
+
+    /// 全零不是唯一身份，不应占用首个占位或遮住普通配置中的零字节。
+    #[test]
+    fn zero_ids_do_not_consume_the_original_single_device_mask() {
+        reset_masks();
+        begin();
+        redact_id([0; 4]);
+        push_in(&[0; 4], "accepted");
+        redact_id([1, 2, 3, 4]);
+        push_in(&[1, 2, 3, 4], "accepted");
+        let (frames, _) = take();
+        assert_eq!(frames[0].hex, "00 00 00 00");
+        assert_eq!(frames[1].hex, MASK);
     }
 }
