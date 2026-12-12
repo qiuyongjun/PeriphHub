@@ -42,8 +42,9 @@ pwsh scripts/smoke.ps1 -RequiredFields dpi,polling_hz
 
 本次已验证：release 两份程序嵌入版本为 `0.3.0-beta.6`；便携包冒烟 PASS。
 zip SHA256 `6bd5f8c3...1c3d8b2`，setup `d85b8a69...f87ce4d32b`。
-尚未推送 tag 或创建 GitHub Release；`dist` 里旧的 beta.6 source 归档需要
-从基线提交重新导出。
+尚未推送 tag 或创建 GitHub Release。source 归档已从 `6690086` 重新导出，
+SHA256 `4b0a318a...d2639291b`；在更晚的提交上打 tag 时需按 tag 再导出。
+`dist` 里的 beta.7 产物属于并行工作，本次未改动。
 
 ## 回退与下一批
 

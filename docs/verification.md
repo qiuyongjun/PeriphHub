@@ -308,6 +308,7 @@ SHA256 与已检查的 Release 程序一致；两份产物的 SHA256SUMS 均核�
   dropped=0。
 - 解压便携包后用包内 `PeriphHubDiagnose.exe` 再跑同一冒烟：PASS。
 - 未推送 tag、未创建 GitHub Release；`v0.3.0-beta.6` tag 待确认后创建。
-- **工作树提醒**：`dist` 里仍有并行工作的 beta.7 产物和旧的 beta.6 source
-  归档（19:47–21:12）。本次未改动 beta.7；旧 beta.6 source 归档不是由
-  `de71fe8` 生成，发布前需要重新导出，避免源码包与构建包不一致。
+- **工作树提醒**：`dist` 里仍有并行工作的 beta.7 产物（20:55–21:12），本次
+  未改动它们。beta.6 source 归档已从 `6690086` 重新导出（旧文件来自
+  `e6ccc91`，已替换），SHA256 `4b0a318a...d2639291b`；若后续在更晚的提交上
+  打 tag，需要按 tag 再导出一次。
