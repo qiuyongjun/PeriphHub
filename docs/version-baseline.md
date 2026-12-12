@@ -1,4 +1,55 @@
-# 0.3.0-beta.5 版本基线
+# 0.3.0-beta.6 版本基线
+
+冻结日期：2026-12-12。状态：预览基线；在 beta.5 基础上修复雷柏控制端点短应答
+回归，并完成发布冒烟与轮询节奏调整。本轮已做真机只读复验，未执行真机写入。
+
+## 固定范围
+
+- 保留 beta.5 的全部功能、设备范围与注册项。
+- 雷柏控制端点短应答：4 字节读接受 8 字节完整应答；24 字节读仍要求 32 字节。
+- 发布前只读冒烟脚本 `scripts/smoke.ps1`。
+- 配置页失焦/最小化降为摘要的 20s 全量读；重新聚焦立即发一次只读 Refresh。
+- 电量心跳稳定后退避到 60s；设备明确不报电量时退到 5 分钟。
+
+## 纳入的修复与调整
+
+- beta.5 冻结提交把短于 32 字节的应答一律丢弃，导致 VT1 Pro 有线 `inspect`
+  全部超时。完整性判定下沉到 `Rapoo::xfer`，按请求类型检查 4+len/4/2/3 字节；
+  诊断轨迹新增 `short-ok`。真机 `inspect` 复验通过，beta.5 包同一命令失败。
+- 轮询节奏见上；Refresh 不再重建编辑器。完整变更见
+  [CHANGELOG](../CHANGELOG.md)。
+
+## 验证与限制
+
+- `cargo test --lib`：292 通过、0 失败、1 项真机枚举忽略；clippy 与 fmt 通过。
+- 真机 VT1 Pro 有线：`inspect` 读取全部字段 ok（电量 unknown 属有线既有结论）。
+- `scripts/smoke.ps1` 对修复后产物 PASS，对 beta.5 旧产物 FAIL。
+- 未验证：真机写入、轮询耗电与聚焦刷新时延、休眠恢复、写入中重扫、立即退出、
+  同型号换配。浮窗 DPI 仍保留最近一次配置读取值。
+
+## 构建与打包
+
+在 Windows MSVC 环境重新生成可运行包：
+
+```powershell
+cargo build --release --locked
+pwsh scripts/package.ps1 -SkipBuild
+pwsh scripts/smoke.ps1 -RequiredFields dpi,polling_hz
+```
+
+产物和校验和写入 `dist/`；具体提交、哈希与冒烟结果见
+[verification.md](verification.md) 的 2026-12-12 段。
+
+## 回退与下一批
+
+本地 Git tag `v0.3.0-beta.6` 指向冻结提交（待打）；beta.5 保留为历史，
+可通过 `git show v0.3.0-beta.5` 查看。下一批优先电源/会话事件、
+启动失败提示与日志开销，再继续 GPW 适配；GPW 计划见
+[gpw-adaptation.md](gpw-adaptation.md)。
+
+---
+
+# 0.3.0-beta.5 版本基线（历史）
 
 冻结日期：2026-12-12。状态：冻结预览基线，已完成 Release 构建与演示启动检查；
 本轮可靠性修复未执行真机验证。

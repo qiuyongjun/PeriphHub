@@ -6,9 +6,10 @@
 [![License](https://img.shields.io/github/license/qiuyongjun/PeriphHub)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 
-> **v0.3.0-beta.5 冻结预览基线**：修复控制端点短应答、失败写入残留和重扫线程接管，诊断报告隐藏设备实例编号。
-> 保留现有功能与设备范围。本轮可靠性修复**未执行真机验证**，已有记录见 [docs/verification.md](docs/verification.md)；冻结范围与收尾状态见 [版本基线](docs/version-baseline.md)。
-> 变更明细见 [CHANGELOG.md](CHANGELOG.md)。
+> **v0.3.0-beta.6 预览基线**：修复雷柏控制端点短应答回归（VT1 Pro 有线真机复验），
+> 新增发布前只读冒烟脚本，并让配置页失焦降频、电量心跳按读数退避。
+> 本轮未执行真机写入与轮询耗电计时，记录见 [docs/verification.md](docs/verification.md)；
+> 冻结范围与收尾状态见 [版本基线](docs/version-baseline.md)，变更明细见 [CHANGELOG.md](CHANGELOG.md)。
 
 <p align="center">
   <img src="docs/images/main.png" alt="设备工作台">
