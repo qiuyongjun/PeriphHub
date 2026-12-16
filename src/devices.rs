@@ -17,6 +17,12 @@ use crate::hid::{self, ConnectionType};
 
 pub const FULL_EVERY: Duration = Duration::from_secs(4);
 pub const BATTERY_EVERY: Duration = Duration::from_secs(20);
+/// 连续多次电量读数不变后，心跳从 20s 退到 60s；读数变化时立即回到 20s。
+/// 电量本身变化很慢，没必要一直按秒级唤醒无线设备。
+const BATTERY_SLOW_AFTER: u8 = 3;
+const BATTERY_SLOW_EVERY: Duration = Duration::from_secs(60);
+/// 设备明确不提供电量（`battery()` 返回 `None`）时，没必要每 20s 问一次。
+const BATTERY_ABSENT_EVERY: Duration = Duration::from_secs(300);
 const RETRY_EVERY: Duration = Duration::from_millis(1500);
 /// 读取失败后的快速重试间隔；预算内最多两次额外只读重试。
 const READ_RETRY: [Duration; 2] = [Duration::from_millis(250), Duration::from_millis(500)];
@@ -42,12 +48,9 @@ const WRITE_STALL: Duration = Duration::from_secs(6);
 const HOTPLUG_DEBOUNCE: Duration = Duration::from_millis(400);
 /// 退出时等采集线程收尾的总时长上限（见 `DeviceManager::shutdown`）。
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(1500);
-/// 采集线程正在执行可能写 EEPROM 的调用时，退出多等一会儿；仍不是无限
+/// 可写采集线程可能还有延迟落盘状态，退出时多给收尾时间；仍不是无限
 /// 等待，避免驱动卡死时“退出”点了没反应。
 const WRITE_SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
-/// 关通道后采样 busy 前的调度窗口：被唤醒的采集线程要取走队列里最后一批
-/// 命令并进入写序列，立刻采样会漏掉这段刚启动的写入。
-const SHUTDOWN_SETTLE: Duration = Duration::from_millis(20);
 /// 退出排空的总预算：通道关闭后把仍卡在通信保护期里的待写命令写完并确认。
 /// 必须短于 `WRITE_SHUTDOWN_WAIT`，给最后的 flush 留出时间。
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(4);
@@ -199,8 +202,8 @@ pub struct DeviceState {
     pub snap: Option<Arc<Snapshot>>,
     pub editor: EditorState,
     pub synced: Option<Instant>,
-    /// 用户操作失败（写入被拒绝、设备不可用等）。只有新操作开始或同一批
-    /// 命令全部成功时才清除，和后台同步错误互不影响。
+    /// 用户操作失败（写入被拒绝、设备不可用等）。连续在途写入共享错误，
+    /// 只有新的写入序列开始时清除，和后台同步错误互不影响。
     pub last_error: Option<String>,
     /// 后台同步错误与快照是否过期。
     pub sync: SyncState,
@@ -690,6 +693,25 @@ fn slow_every(mode: ReadMode) -> Duration {
     }
 }
 
+/// 电量心跳的稳态间隔：读数连续不变时退避，变化时重置回 20s。
+fn battery_every(unchanged: u8) -> Duration {
+    if unchanged >= BATTERY_SLOW_AFTER {
+        BATTERY_SLOW_EVERY
+    } else {
+        BATTERY_EVERY
+    }
+}
+
+/// 按读取模式选择电量心跳间隔：配置页保持 20s（用户正在看），其余模式
+/// 允许按读数稳定性退避。
+fn battery_interval(mode: ReadMode, unchanged: u8) -> Duration {
+    if mode == ReadMode::Full {
+        BATTERY_EVERY
+    } else {
+        battery_every(unchanged)
+    }
+}
+
 /// 读取快照时已经结算到的命令序号。
 ///
 /// 只要还有一条命令没结算，快照就停在它之前，避免旧值覆盖用户的乐观编辑。
@@ -749,6 +771,10 @@ struct ReadState {
     next_battery: Instant,
     guard: Instant,
     last_battery_error: Option<String>,
+    /// 上一次成功读到的电量；用来判断读数是否连续不变。
+    last_battery: Option<u8>,
+    /// 连续不变次数；读数变化时清零。
+    battery_unchanged: u8,
     sync_error: Option<String>,
     stale: bool,
     force_read: bool,
@@ -908,6 +934,8 @@ fn run_worker<F>(
             next_battery: Instant::now(),
             guard: Instant::now(),
             last_battery_error: None,
+            last_battery: None,
+            battery_unchanged: 0,
             sync_error: None,
             stale: false,
             force_read: false,
@@ -1477,25 +1505,38 @@ where
     }
 
     /// 执行一次电量心跳；失败只记日志，句柄失效时返回断开原因。
-    fn handle_battery(&mut self, d: &mut dyn Driver) -> Option<String> {
+    ///
+    /// 非配置页把稳定读数退避到 60s，避免浮窗常驻时每 20s 唤醒无线设备；
+    /// 配置页保持 20s，因为用户正在看电量。读数变化或手动刷新会重置退避。
+    fn handle_battery(&mut self, d: &mut dyn Driver, mode: ReadMode) -> Option<String> {
         let _busy = BusyGuard::new(&self.io.busy);
         let result = d.battery();
         drop(_busy);
         if let Some(t) = d.next_io_at() {
             self.read.guard = self.read.guard.max(t);
         }
-        self.read.next_battery = Instant::now() + BATTERY_EVERY;
         match result {
             Ok(Some(b)) => {
                 self.read.last_battery_error = None;
+                if self.read.last_battery == Some(b) {
+                    self.read.battery_unchanged = self.read.battery_unchanged.saturating_add(1);
+                } else {
+                    self.read.last_battery = Some(b);
+                    self.read.battery_unchanged = 0;
+                }
+                let every = battery_interval(mode, self.read.battery_unchanged);
+                self.read.next_battery = Instant::now() + every;
                 emit(&self.io.tx, &self.io.ctx, DeviceMsg::Battery(b));
                 None
             }
             Ok(None) => {
                 self.read.last_battery_error = None;
+                // 设备没有可读的电量：没必要每 20s 问一次。
+                self.read.next_battery = Instant::now() + BATTERY_ABSENT_EVERY;
                 None
             }
             Err(e) => {
+                self.read.next_battery = Instant::now() + BATTERY_EVERY;
                 if !d.link_alive() {
                     Some(e)
                 } else if is_new_error(&mut self.read.last_battery_error, &e) {
@@ -1596,6 +1637,9 @@ where
                 if matches!(q.cmd, Cmd::Refresh) {
                     self.read.manual_refresh = true;
                     self.read.force_read = true;
+                    // 手动/聚焦刷新也把电量心跳提前：用户此刻就在看，不能
+                    // 让 60s 退避把电量留在旧值上。
+                    self.read.next_battery = Instant::now();
                     resolve(
                         &self.io.tx,
                         &self.io.ctx,
@@ -1636,6 +1680,8 @@ where
                         self.read.guard = Instant::now();
                         self.conn.last_open_error = None;
                         self.read.last_battery_error = None;
+                        self.read.last_battery = None;
+                        self.read.battery_unchanged = 0;
                         self.read.sync_error = None;
                         self.read.stale = false;
                         self.read.force_read = false;
@@ -1826,7 +1872,7 @@ where
                 && !self.lifecycle.is_draining()
                 && Instant::now() >= self.read.next_battery
             {
-                if let Some(reason) = self.handle_battery(&mut **d) {
+                if let Some(reason) = self.handle_battery(&mut **d, mode) {
                     drop_reason = Some(reason);
                 }
             }
@@ -1838,6 +1884,8 @@ where
                 self.conn.link = Link::Offline(reason.clone());
                 self.read.schedule = SyncSchedule::new(Instant::now());
                 self.read.next_battery = Instant::now();
+                self.read.last_battery = None;
+                self.read.battery_unchanged = 0;
                 self.read.force_read = false;
                 self.read.manual_refresh = false;
                 self.read.stale = false;
@@ -2107,12 +2155,21 @@ impl DeviceManager {
         if mode == self.mode && same_focus {
             return;
         }
+        let previous_mode = self.mode;
         self.mode = mode;
-        self.focused = focused.cloned();
+        let focused = focused.cloned();
+        self.focused = focused.clone();
         for entry in &self.entries {
             entry
                 .read_mode
                 .store(self.mode_for(&entry.info.id) as u8, Ordering::Relaxed);
+        }
+        // 进入 Full 只发生在打开配置页或窗口重新获得焦点时：立刻刷新一次，
+        // 否则 worker 可能还按上一模式的 20s 节奏睡到下一次唤醒。
+        if mode == ReadMode::Full && (previous_mode != ReadMode::Full || !same_focus) {
+            if let Some(id) = focused {
+                self.send(&id, Cmd::Refresh);
+            }
         }
     }
 
@@ -2218,7 +2275,14 @@ impl DeviceManager {
     ///
     /// 等待有总时长上限：真卡在超时轮询里的线程不该让"退出"点了没反应。
     pub fn shutdown(&mut self) {
-        let (done_tx, done_rx) = mpsc::channel::<()>();
+        // Confirmed 可能只确认了运行值，驱动内的默认档位仍等着 flush。
+        // 上层看不到这份状态，活动可写线程必须保守地获得完整收尾预算。
+        let write_grace_needed = self.entries.iter().any(|entry| {
+            (entry.join.is_some() && entry.spec.is_some_and(|spec| spec.writable))
+                || entry.state.writing
+                || entry.state.pending_confirm
+                || !entry.unacked.is_empty()
+        });
         // 被替换的线程已经不在 entries 里，但仍可能握着 EEPROM 写序列；
         // 它们的 busy 标志随 RetiredWorker 保留，必须一起并入宽限期判断。
         let mut busy_flags: Vec<Arc<AtomicUsize>> =
@@ -2238,35 +2302,44 @@ impl DeviceManager {
         for r in self.retired.drain(..) {
             handles.push(r.join);
         }
-        let mut pending = handles.len();
-        for handle in handles {
-            let done = done_tx.clone();
-            std::thread::spawn(move || {
-                let _ = handle.join();
-                let _ = done.send(());
-            });
-        }
-        // 通道关闭会唤醒采集线程，但它可能刚取走队列里最后一批写命令；
-        // 等它进入 `BusyGuard` 后再采样，才能拿到正确的宽限期。
-        std::thread::sleep(SHUTDOWN_SETTLE);
-        let busy = busy_flags.iter().any(|b| b.load(Ordering::Relaxed) > 0);
-        let deadline = Instant::now()
-            + if busy {
+        let started = Instant::now();
+        let write_deadline = started + WRITE_SHUTDOWN_WAIT;
+        let mut deadline = started
+            + if write_grace_needed {
                 WRITE_SHUTDOWN_WAIT
             } else {
                 SHUTDOWN_WAIT
             };
-        while pending > 0 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || done_rx.recv_timeout(left).is_err() {
+        while !handles.is_empty() {
+            // 在途写入不能依赖线程何时得到调度；退出期间新进入的 flush 也
+            // 要获得宽限期，但所有线程仍共享同一个总截止点。
+            if busy_flags.iter().any(|b| b.load(Ordering::Relaxed) > 0) {
+                deadline = write_deadline;
+            }
+            let mut i = 0;
+            while i < handles.len() {
+                if handles[i].is_finished() {
+                    let _ = handles.swap_remove(i).join();
+                } else {
+                    i += 1;
+                }
+            }
+            if handles.is_empty() {
                 break;
             }
-            pending -= 1;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
         }
-        if pending > 0 {
+        if !handles.is_empty() {
             crate::log::line(
                 "WARN",
-                &format!("退出时仍有 {pending} 个采集线程没结束，只能直接终止进程"),
+                &format!(
+                    "退出时仍有 {} 个采集线程没结束，只能直接终止进程",
+                    handles.len()
+                ),
             );
         }
     }
@@ -2675,7 +2748,6 @@ impl DeviceManager {
                                     entry.state.write_reread = reread && unconfirmed;
                                 }
                                 DeviceMsg::Results(results) => {
-                                    let mut failed = false;
                                     for (seq, outcome) in results {
                                         // `AwaitingConfirm` 只是阶段反馈：命令
                                         // 还没结算，留在 `unacked` 里，“写入中”
@@ -2696,15 +2768,11 @@ impl DeviceManager {
                                             }
                                             CmdOutcome::Failed(m) | CmdOutcome::Unavailable(m) => {
                                                 entry.state.last_error = Some(m);
-                                                failed = true;
                                             }
                                         }
                                     }
                                     if entry.unacked.is_empty() {
                                         entry.state.writing = false;
-                                        if !failed && !entry.state.pending_confirm {
-                                            entry.state.last_error = None;
-                                        }
                                     }
                                 }
                             }
@@ -2732,44 +2800,46 @@ impl DeviceManager {
         let Some(entry) = self.entries.iter_mut().find(|e| &e.info.id == id) else {
             return;
         };
-        if let Some(s) = entry.state.snap.as_mut() {
-            // 界面上可能还持有本帧开始时的 Arc（配置页会 clone 一份用来
-            // 渲染），所以这里必须 make_mut：有别的读者时复制一份再改，
-            // 不能把已经画出去的数据就地改掉。
-            let s = Arc::make_mut(s);
-            match cmd {
-                Cmd::Polling(hz) => s.polling_hz = hz,
-                Cmd::Motion(v) => s.motion = v,
-                Cmd::Line(v) => s.line_corr = v,
-                Cmd::Wave(v) => s.wave_corr = v,
-                Cmd::Debounce(v, press) => {
-                    if press {
-                        s.debounce_press = v;
-                    } else {
-                        s.debounce_release = v;
-                    }
-                }
-                Cmd::Sleep(m) => s.sleep_min = m,
-                Cmd::Lod(v) => s.lod = v,
-                // 越界档位不再静默 clamp：驱动会拒绝，界面也不该先显示成
-                // 别的档位。
-                Cmd::Activate(i) => {
-                    if i < s.stage_count {
-                        s.stage_active = i;
-                        s.dpi_current = s.dpi.get(i as usize).copied();
-                    }
-                }
-                Cmd::Dpi(stage, v) => {
-                    if let Some(d) = s.dpi.get_mut(stage as usize) {
-                        *d = v;
-                        if stage == s.stage_active {
-                            s.dpi_current = Some(v);
+        if !matches!(cmd, Cmd::Refresh) {
+            if let Some(s) = entry.state.snap.as_mut() {
+                // 界面上可能还持有本帧开始时的 Arc（配置页会 clone 一份用来
+                // 渲染），所以这里必须 make_mut：有别的读者时复制一份再改，
+                // 不能把已经画出去的数据就地改掉。
+                let s = Arc::make_mut(s);
+                match cmd {
+                    Cmd::Polling(hz) => s.polling_hz = hz,
+                    Cmd::Motion(v) => s.motion = v,
+                    Cmd::Line(v) => s.line_corr = v,
+                    Cmd::Wave(v) => s.wave_corr = v,
+                    Cmd::Debounce(v, press) => {
+                        if press {
+                            s.debounce_press = v;
+                        } else {
+                            s.debounce_release = v;
                         }
                     }
+                    Cmd::Sleep(m) => s.sleep_min = m,
+                    Cmd::Lod(v) => s.lod = v,
+                    // 越界档位不再静默 clamp：驱动会拒绝，界面也不该先显示成
+                    // 别的档位。
+                    Cmd::Activate(i) => {
+                        if i < s.stage_count {
+                            s.stage_active = i;
+                            s.dpi_current = s.dpi.get(i as usize).copied();
+                        }
+                    }
+                    Cmd::Dpi(stage, v) => {
+                        if let Some(d) = s.dpi.get_mut(stage as usize) {
+                            *d = v;
+                            if stage == s.stage_active {
+                                s.dpi_current = Some(v);
+                            }
+                        }
+                    }
+                    Cmd::Refresh => {}
                 }
-                Cmd::Refresh => {}
+                entry.state.editor = EditorState::from_snapshot(s);
             }
-            entry.state.editor = EditorState::from_snapshot(s);
         }
         if let Some(tx) = &entry.tx {
             // Only a command the worker will actually see counts as pending;
@@ -2780,9 +2850,12 @@ impl DeviceManager {
                 entry.unacked.insert(seq);
                 // 刷新只是重新读配置，不冒充“写入中”。
                 if !matches!(cmd, Cmd::Refresh) {
+                    // 连续编辑可能分成多条 Results；后一条成功不能抹掉
+                    // 同一段在途写入中已经发生的失败。
+                    if !entry.state.writing && !entry.state.pending_confirm {
+                        entry.state.last_error = None;
+                    }
                     entry.state.writing = true;
-                    // 新操作开始：上一次的失败提示不该继续压着这次结果。
-                    entry.state.last_error = None;
                 }
             }
         }
@@ -2883,6 +2956,99 @@ mod tests {
         assert_eq!(ReadMode::Full.wait_ms(), 200);
     }
 
+    /// 电量心跳只在读数稳定时退避到 60s；配置页保持 20s，变化时立即回到 20s。
+    #[test]
+    fn battery_heartbeat_backs_off_only_while_the_value_is_stable() {
+        assert_eq!(battery_every(0), BATTERY_EVERY);
+        assert_eq!(battery_every(BATTERY_SLOW_AFTER - 1), BATTERY_EVERY);
+        assert_eq!(battery_every(BATTERY_SLOW_AFTER), BATTERY_SLOW_EVERY);
+        assert_eq!(battery_every(u8::MAX), BATTERY_SLOW_EVERY);
+
+        assert_eq!(battery_interval(ReadMode::Full, 0), BATTERY_EVERY);
+        assert_eq!(
+            battery_interval(ReadMode::Full, BATTERY_SLOW_AFTER),
+            BATTERY_EVERY,
+            "配置页正在展示电量，不能退避"
+        );
+        assert_eq!(
+            battery_interval(ReadMode::BatteryOnly, BATTERY_SLOW_AFTER),
+            BATTERY_SLOW_EVERY
+        );
+    }
+
+    /// 走一次真实的电量处理：连续同值退避到 60s，变化/无电量时按各自
+    /// 分支重置；Full 模式即使读数稳定也保持 20s。
+    #[test]
+    fn battery_handler_applies_the_heartbeat_backoff() {
+        struct BatteryProbe(Vec<Option<u8>>);
+        impl Driver for BatteryProbe {
+            fn snapshot(&mut self) -> Result<Snapshot, String> {
+                Ok(Snapshot::default())
+            }
+            fn battery(&mut self) -> Result<Option<u8>, String> {
+                Ok(self.0.remove(0))
+            }
+            fn apply(
+                &mut self,
+                _cmd: Cmd,
+                _snap: &mut Snapshot,
+            ) -> Result<WriteOutcome, WriteError> {
+                Err(WriteError::Rejected("test".into()))
+            }
+            fn confirm(&mut self, _snap: &mut Snapshot) -> Result<ConfirmResult, String> {
+                Ok(ConfirmResult::ReadOnly)
+            }
+            fn link_alive(&self) -> bool {
+                true
+            }
+        }
+
+        let mut worker = selector_worker();
+        let mut probe = BatteryProbe(vec![Some(80), Some(80), Some(80), Some(80), Some(79)]);
+
+        // 第一次读数只建立基线；之后再读到同值才累计。
+        for _ in 0..BATTERY_SLOW_AFTER {
+            worker.handle_battery(&mut probe, ReadMode::BatteryOnly);
+        }
+        assert_eq!(worker.read.battery_unchanged, 2);
+        let before = Instant::now();
+        worker.handle_battery(&mut probe, ReadMode::BatteryOnly);
+        assert_eq!(worker.read.battery_unchanged, BATTERY_SLOW_AFTER);
+        assert!(
+            worker.read.next_battery >= before + BATTERY_SLOW_EVERY,
+            "连续同值应退避到 60s"
+        );
+
+        let before = Instant::now();
+        worker.handle_battery(&mut probe, ReadMode::BatteryOnly);
+        assert_eq!(worker.read.battery_unchanged, 0, "读数变化必须重置退避");
+        assert!(
+            worker.read.next_battery < before + BATTERY_SLOW_EVERY,
+            "变化后的下一轮回到 20s"
+        );
+
+        // 配置页即使连续同值也保持 20s，避免用户正在看电量时读到旧值。
+        worker.read.battery_unchanged = BATTERY_SLOW_AFTER;
+        worker.read.last_battery = Some(70);
+        let mut full_probe = BatteryProbe(vec![Some(70)]);
+        let before = Instant::now();
+        worker.handle_battery(&mut full_probe, ReadMode::Full);
+        assert_eq!(worker.read.battery_unchanged, BATTERY_SLOW_AFTER + 1);
+        assert!(
+            worker.read.next_battery < before + BATTERY_SLOW_EVERY,
+            "Full 模式不能退避"
+        );
+
+        // 设备明确不提供电量：5 分钟内不必再问。
+        let mut absent = BatteryProbe(vec![None]);
+        let before = Instant::now();
+        worker.handle_battery(&mut absent, ReadMode::BatteryOnly);
+        assert!(
+            worker.read.next_battery >= before + BATTERY_ABSENT_EVERY,
+            "没有电量读数时走长退避"
+        );
+    }
+
     /// 配置页只该让当前设备高频刷新；其他设备继续摘要频率，避免打开一台
     /// 设备的配置页就把所有设备的 EEPROM 都反复叫醒。
     #[test]
@@ -2903,6 +3069,29 @@ mod tests {
         manager.set_read_mode(ReadMode::BatteryOnly, None);
         assert_eq!(manager.entries[0].read_mode.load(Ordering::Relaxed), 0);
         assert_eq!(manager.entries[1].read_mode.load(Ordering::Relaxed), 0);
+    }
+
+    /// 进入 Full（打开配置页/窗口重新聚焦）立刻发一次只读 Refresh，
+    /// 否则 worker 还按上一模式的 20s 节奏睡；策略没变时不能重复发。
+    #[test]
+    fn entering_full_mode_requests_an_immediate_refresh() {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        entry.info.has_config = true;
+        entry.state.snap = Some(Arc::new(Snapshot::default()));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        entry.tx = Some(cmd_tx);
+        let (_msg_tx, msg_rx) = mpsc::channel();
+        entry.rx = Some(msg_rx);
+        manager.entries.push(entry);
+        let id = DeviceId(Arc::from("c:abc"));
+
+        manager.set_read_mode(ReadMode::Full, Some(&id));
+        let queued = cmd_rx.try_recv().expect("进入 Full 应发送 Refresh");
+        assert!(matches!(queued.cmd, Cmd::Refresh), "刷新不能伪装成写入");
+
+        manager.set_read_mode(ReadMode::Full, Some(&id));
+        assert!(cmd_rx.try_recv().is_err(), "策略未变不能重复刷新");
     }
 
     /// 鼠标休眠时电量轮询会一遍遍返回同一个错误；日志只在内容变化时写一条，
@@ -3036,6 +3225,100 @@ mod tests {
         assert_eq!(cmds.len(), 2);
         assert!(matches!(cmds[0].cmd, Cmd::Polling(500)));
         assert!(matches!(cmds[1].cmd, Cmd::Activate(1)));
+    }
+
+    /// 调度延迟超过原来的 20ms 采样窗口时，已排队写入仍要获得完整收尾预算。
+    #[test]
+    fn shutdown_waits_for_pending_writes_before_the_worker_is_busy() {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let worker_busy = busy.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = finished.clone();
+        entry.tx = Some(cmd_tx);
+        entry.busy = Some(busy);
+        entry.join = Some(std::thread::spawn(move || {
+            let queued = cmd_rx.recv().expect("应收到待写命令");
+            assert!(matches!(queued.cmd, Cmd::Polling(500)));
+            assert!(cmd_rx.recv().is_err(), "退出应关闭命令通道");
+            std::thread::sleep(SHUTDOWN_WAIT + Duration::from_millis(100));
+            let _busy = BusyGuard::new(&worker_busy);
+            std::thread::sleep(Duration::from_millis(80));
+            worker_finished.store(true, Ordering::SeqCst);
+        }));
+        manager.entries.push(entry);
+        manager.send(&DeviceId(Arc::from("c:abc")), Cmd::Polling(500));
+
+        manager.shutdown();
+
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "worker 尚未进入 busy 不能把已排队写入的预算缩短为 1.5 秒"
+        );
+        assert!(manager.entries.is_empty());
+    }
+
+    /// 写入已确认但驱动仍需延迟落盘时，UI 已清空在途状态也不能缩短收尾预算。
+    #[test]
+    fn shutdown_waits_for_delayed_flush_after_a_confirmed_write() {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        entry.spec = driver::profile(0x046D, 0xC53F)
+            .expect("G304 应有注册资料")
+            .driver;
+        assert!(entry.spec.is_some_and(|spec| spec.writable));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (confirmed_tx, confirmed_rx) = mpsc::channel();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let worker_busy = busy.clone();
+        let flushed = Arc::new(AtomicBool::new(false));
+        let worker_flushed = flushed.clone();
+        entry.tx = Some(cmd_tx);
+        entry.rx = Some(msg_rx);
+        entry.busy = Some(busy.clone());
+        entry.join = Some(std::thread::spawn(move || {
+            let mut probe = FlushProbe {
+                flushed: worker_flushed,
+                error: None,
+            };
+            let queued = cmd_rx.recv().expect("应收到切档命令");
+            assert!(matches!(queued.cmd, Cmd::Activate(1)));
+            assert_eq!(
+                probe.apply(queued.cmd, &mut Snapshot::default()),
+                Ok(WriteOutcome::Confirmed)
+            );
+            msg_tx
+                .send(DeviceMsg::Results(vec![(
+                    queued.seq,
+                    CmdOutcome::Confirmed,
+                )]))
+                .unwrap();
+            confirmed_tx.send(()).unwrap();
+            assert!(cmd_rx.recv().is_err(), "退出应关闭命令通道");
+            std::thread::sleep(SHUTDOWN_WAIT + Duration::from_millis(100));
+            let _busy = BusyGuard::new(&worker_busy);
+            probe.flush().expect("延迟落盘应完成");
+        }));
+        manager.entries.push(entry);
+        manager.send(&DeviceId(Arc::from("c:abc")), Cmd::Activate(1));
+        confirmed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("切档应先确认");
+        manager.poll();
+        assert!(!manager.list()[0].state.writing);
+        assert!(!manager.list()[0].state.pending_confirm);
+        assert!(manager.list()[0].unacked.is_empty());
+        assert_eq!(busy.load(Ordering::Relaxed), 0);
+
+        manager.shutdown();
+
+        assert!(
+            flushed.load(Ordering::SeqCst),
+            "运行值已确认不能让仍在驱动内的延迟落盘被提前终止"
+        );
     }
 
     /// 枚举结果走通道回到 UI 线程：结果没到之前保持"扫描中"，到了以后结束
@@ -3655,6 +3938,95 @@ mod tests {
             .unwrap();
         manager.poll();
         assert!(!manager.list()[0].state.writing, "结果回来应结束写入中");
+    }
+
+    /// 失败与后续成功分属不同消息或不同帧时，同一段在途写入都要保留失败。
+    #[test]
+    fn later_results_keep_the_failure_of_pending_writes() {
+        for poll_between in [false, true] {
+            let mut manager = test_manager();
+            let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+            let (cmd_tx, _cmd_rx) = mpsc::channel();
+            let (msg_tx, msg_rx) = mpsc::channel();
+            entry.tx = Some(cmd_tx);
+            entry.rx = Some(msg_rx);
+            manager.entries.push(entry);
+            let id = DeviceId(Arc::from("c:abc"));
+            manager.send(&id, Cmd::Polling(500));
+            manager.send(&id, Cmd::Motion(true));
+            msg_tx
+                .send(DeviceMsg::Results(vec![(
+                    1,
+                    CmdOutcome::Failed("回报率写入失败".into()),
+                )]))
+                .unwrap();
+            if poll_between {
+                manager.poll();
+                assert!(manager.list()[0].state.writing);
+            }
+            msg_tx
+                .send(DeviceMsg::Results(vec![(2, CmdOutcome::Confirmed)]))
+                .unwrap();
+            manager.poll();
+
+            assert!(!manager.list()[0].state.writing);
+            assert_eq!(
+                manager.list()[0].state.last_error.as_deref(),
+                Some("回报率写入失败"),
+                "另一批成功不能清掉前一批失败，poll_between={poll_between}"
+            );
+
+            manager.send(&id, Cmd::Polling(500));
+            msg_tx
+                .send(DeviceMsg::Results(vec![(3, CmdOutcome::Confirmed)]))
+                .unwrap();
+            manager.poll();
+            assert!(
+                manager.list()[0].state.last_error.is_none(),
+                "上一段写入结算后，新写入应能恢复正常状态"
+            );
+        }
+    }
+
+    /// 后续编辑仍加入未结算的写入序列时，不能在发送阶段清掉已有失败。
+    #[test]
+    fn continued_edits_keep_the_failure_until_the_queue_settles() {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        entry.tx = Some(cmd_tx);
+        entry.rx = Some(msg_rx);
+        manager.entries.push(entry);
+        let id = DeviceId(Arc::from("c:abc"));
+        manager.send(&id, Cmd::Polling(500));
+        manager.send(&id, Cmd::Motion(true));
+        msg_tx
+            .send(DeviceMsg::Results(vec![(
+                1,
+                CmdOutcome::Failed("回报率写入失败".into()),
+            )]))
+            .unwrap();
+        manager.poll();
+
+        manager.send(&id, Cmd::Line(true));
+
+        assert_eq!(
+            manager.list()[0].state.last_error.as_deref(),
+            Some("回报率写入失败")
+        );
+        msg_tx
+            .send(DeviceMsg::Results(vec![
+                (2, CmdOutcome::Confirmed),
+                (3, CmdOutcome::Confirmed),
+            ]))
+            .unwrap();
+        manager.poll();
+        assert!(!manager.list()[0].state.writing);
+        assert_eq!(
+            manager.list()[0].state.last_error.as_deref(),
+            Some("回报率写入失败")
+        );
     }
 
     /// 提交只是阶段反馈：确认回来之前命令还没结算，界面不能提前结束
@@ -4724,6 +5096,8 @@ mod tests {
                 next_battery: Instant::now(),
                 guard: Instant::now(),
                 last_battery_error: None,
+                last_battery: None,
+                battery_unchanged: 0,
                 sync_error: None,
                 stale: false,
                 force_read: false,

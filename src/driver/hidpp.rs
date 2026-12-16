@@ -106,9 +106,13 @@ pub struct HidppLayout {
 }
 
 impl HidppLayout {
+    /// 只有明确的型号条件才能确认配对设备的布局。
     pub fn supports_name(&self, name: &str) -> bool {
-        name.to_ascii_lowercase()
-            .contains(&self.name_contains.to_ascii_lowercase())
+        let expected = self.name_contains.trim();
+        !expected.is_empty()
+            && name
+                .to_ascii_lowercase()
+                .contains(&expected.to_ascii_lowercase())
     }
 }
 
@@ -125,7 +129,8 @@ pub(crate) fn is_write_frame(frame: &[u8]) -> bool {
     frame.get(3).is_some_and(|b| b >> 4 >= 6)
 }
 
-fn caps_for(base: Caps, has_dpi: bool, has_battery: bool) -> Caps {
+/// 能力必须同时有注册表声明、实际特性和所需的板载布局支持。
+fn caps_for(base: Caps, has_dpi: bool, has_battery: bool, has_profile: bool) -> Caps {
     let pick = |access: Access, present: bool| {
         if present {
             access
@@ -135,21 +140,15 @@ fn caps_for(base: Caps, has_dpi: bool, has_battery: bool) -> Caps {
     };
     Caps {
         dpi: pick(base.dpi, has_dpi),
-        dpi_stages: pick(base.dpi_stages, has_dpi),
-        polling: base.polling,
-        lod: base.lod,
-        motion_sync: base.motion_sync,
-        line_corr: base.line_corr,
-        wave_corr: base.wave_corr,
-        debounce_press: base.debounce_press,
-        debounce_release: base.debounce_release,
-        sleep: base.sleep,
+        dpi_stages: pick(base.dpi_stages, has_dpi && has_profile),
+        polling: pick(base.polling, has_profile),
         // 电量只看 `0x1000` 是否应答；协议没有写入电量的命令。
         battery: if has_battery {
             Access::READ_ONLY
         } else {
             Access::NONE
         },
+        ..Caps::default()
     }
 }
 
@@ -311,7 +310,7 @@ impl Hidpp {
             return Ok(None);
         };
         // [level%, levelStatus, chargingStatus, externalPower]
-        Ok(r.get(4).copied().map(|v| v.min(100)))
+        Ok(r.get(4).copied().filter(|&v| v <= 100))
     }
 
     /// 当前板载默认档索引；未读到扇区时为 `None`。只供诊断/自检读取基线。
@@ -1089,6 +1088,12 @@ impl Hidpp {
         fi: u8,
         sector: u16,
     ) -> Result<Vec<u8>, ReadFailure> {
+        if layout.read_chunk != REPORT_LEN - 4
+            || layout.tail_overlap >= REPORT_LEN - 4
+            || layout.sector_len > u16::MAX as usize
+        {
+            return Err(ReadFailure::Failed("配置扇区布局超出协议范围".into()));
+        }
         let mut out = Vec::with_capacity(layout.sector_len);
         let deadline = self.clock.now() + Duration::from_millis(SECTOR_BUDGET_MS);
         for off in sector_read_offsets(layout) {
@@ -1124,7 +1129,9 @@ impl Hidpp {
                     .ok_or_else(|| ReadFailure::Failed(short.into()))?,
             );
         }
-        debug_assert_eq!(out.len(), layout.sector_len);
+        if out.len() != layout.sector_len {
+            return Err(ReadFailure::Failed("配置扇区长度与布局不一致".into()));
+        }
         Ok(out)
     }
 
@@ -1165,8 +1172,12 @@ impl Hidpp {
         data: &[u8],
     ) -> Result<(), WriteError> {
         let n = data.len();
-        if n == 0 {
-            return Err(WriteError::Rejected("扇区数据为空".into()));
+        if n != layout.sector_len
+            || n == 0
+            || n > u16::MAX as usize
+            || layout.write_chunk != REPORT_LEN - 4
+        {
+            return Err(WriteError::Rejected("配置扇区长度或写入块大小非法".into()));
         }
         let start = [hi(sector), lo(sector), 0, 0, hi(n as u16), lo(n as u16)];
         // startWrite 还没写任何数据块：只有发送阶段明确失败或设备回错误帧
@@ -1202,6 +1213,11 @@ impl Hidpp {
             _ => return Err(ReadFailure::Failed("设备没有板载配置".into())),
         };
         let data = self.read_sector(layout, fi, sector)?;
+        if !sector_crc_valid(&data) {
+            return Err(ReadFailure::Failed(
+                "配置扇区 CRC 校验失败，未更新配置".into(),
+            ));
+        }
         let profile = parse_profile(&data, layout);
         self.default_index = profile.default_index;
         self.polling_hz = profile.polling_hz;
@@ -1540,7 +1556,14 @@ impl Hidpp {
     }
 
     fn current_caps(&self) -> Caps {
-        let caps = caps_for(self.caps, self.f_dpi.is_some(), self.f_battery.is_some());
+        let has_profile =
+            self.layout.is_some() && self.f_onboard.is_some() && self.profile_sector.is_some();
+        let caps = caps_for(
+            self.caps,
+            self.f_dpi.is_some(),
+            self.f_battery.is_some(),
+            has_profile,
+        );
         // 未验证型号一律只读：这份结果同时驱动界面控件与写入校验，不能只
         // 在一处生效。
         if self.writable {
@@ -1600,7 +1623,7 @@ fn error_message(reply: &[u8]) -> String {
 /// 扇区读取的起始偏移：从 0 开始每 `read_chunk` 字节一次，再补一次尾读。
 /// G304 拒绝从 240 起读，尾部 15 字节靠与上一块重叠一个字节取回。
 fn sector_read_offsets(layout: &HidppLayout) -> impl Iterator<Item = usize> {
-    (0..=layout.tail_read_at)
+    (0..layout.tail_read_at)
         .step_by(layout.read_chunk)
         .chain(std::iter::once(layout.tail_read_at))
 }
@@ -1681,7 +1704,9 @@ fn lo(v: u16) -> u8 {
 /// 扇区最后两字节（大端）必须覆盖前面的全部内容。读回的数据用这个判定，
 /// 写回前不通过就不碰设备。
 fn sector_crc_valid(data: &[u8]) -> bool {
-    let crc_at = data.len() - 2;
+    let Some(crc_at) = data.len().checked_sub(2) else {
+        return false;
+    };
     data[crc_at..] == crc16(&data[..crc_at]).to_be_bytes()
 }
 
@@ -1722,7 +1747,7 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Read
         None => None,
     };
     let current = live.unwrap_or_else(|| *dev.stages.first().unwrap_or(&0));
-    let stages = if dev.stages.is_empty() {
+    let stages = if dev.layout.is_none() || dev.stages.is_empty() {
         vec![current]
     } else {
         dev.stages.clone()
@@ -1751,7 +1776,7 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Read
         model: dev.name.clone(),
         unit_id: dev.unit_id.clone(),
         caps,
-        polling_hz: dev.polling_hz,
+        polling_hz: if caps.polling.read { dev.polling_hz } else { 0 },
         lod: 0,
         motion: false,
         stage_count: stages.len() as u8,
@@ -1809,7 +1834,7 @@ impl Driver for Hidpp {
             return Ok(None);
         };
         // [level%, levelStatus, chargingStatus, externalPower]
-        Ok(r.get(4).copied().map(|v| v.min(100)))
+        Ok(r.get(4).copied().filter(|&v| v <= 100))
     }
 
     fn apply(&mut self, cmd: Cmd, snap: &mut Snapshot) -> Result<WriteOutcome, WriteError> {
@@ -2190,31 +2215,123 @@ mod tests {
     /// 一个写了也没效果的编辑框。
     #[test]
     fn caps_follow_feature_discovery() {
-        let none = caps_for(Caps::default(), false, false);
+        let none = caps_for(Caps::default(), false, false, false);
         assert!(!none.dpi.write);
         assert!(!none.dpi_stages.write);
         assert!(!none.polling.write);
         assert!(!none.has_sensor_settings());
         assert!(!none.battery.read);
 
-        let dpi_only = caps_for(Caps::MOUSE_DPI, true, true);
+        let dpi_only = caps_for(Caps::MOUSE_DPI, true, true, false);
         assert!(dpi_only.dpi.write);
         assert!(!dpi_only.dpi_stages.write);
         assert!(!dpi_only.polling.write);
         assert!(dpi_only.battery.read);
 
-        let full = caps_for(Caps::MOUSE_STAGES, true, true);
+        let full = caps_for(Caps::MOUSE_STAGES, true, true, true);
         assert_eq!(full, Caps::MOUSE_STAGES);
         assert!(full.battery.read);
 
-        let no_battery = caps_for(Caps::MOUSE_STAGES, true, false);
+        let no_battery = caps_for(Caps::MOUSE_STAGES, true, false, true);
         assert!(no_battery.dpi_stages.write);
         assert!(!no_battery.battery.read);
 
-        let no_dpi = caps_for(Caps::MOUSE_STAGES, false, true);
+        let no_dpi = caps_for(Caps::MOUSE_STAGES, false, true, true);
         assert!(!no_dpi.dpi.write);
         assert!(!no_dpi.dpi_stages.write);
         assert!(no_dpi.polling.write);
+    }
+
+    /// 特性还在但板载布局失效时，不再承诺档位和回报率。
+    #[test]
+    fn profile_capabilities_require_a_verified_layout_and_sector() {
+        for missing in 0..3 {
+            let (io, _) = FakeIo::new(fake_sector(), 800);
+            let mut dev = test_hidpp(io);
+            dev.f_battery = Some(5);
+            match missing {
+                0 => dev.layout = None,
+                1 => dev.f_onboard = None,
+                _ => dev.profile_sector = None,
+            }
+            let caps = dev.current_caps();
+            assert!(caps.dpi.write);
+            assert!(caps.battery.read);
+            assert_eq!(caps.dpi_stages, Access::NONE);
+            assert_eq!(caps.polling, Access::NONE);
+        }
+    }
+
+    /// 取消布局后，旧缓存不能继续伪装成当前型号的档位和回报率。
+    #[test]
+    fn layout_downgrade_reports_only_live_dpi() {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        dev.layout = None;
+        let mut snap = dev.read_only_snapshot().unwrap();
+        assert_eq!(snap.dpi, vec![800]);
+        assert_eq!(snap.polling_hz, 0);
+        assert_eq!(snap.caps.polling, Access::NONE);
+        let before = state.lock().unwrap().sent.len();
+        assert!(matches!(
+            dev.apply(Cmd::Polling(500), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        assert_eq!(state.lock().unwrap().sent.len(), before);
+    }
+
+    /// 损坏的读取不更新缓存，下一次正常读取仍能恢复。
+    #[test]
+    fn corrupt_profile_read_keeps_the_last_valid_configuration() {
+        let mut sector = fake_sector();
+        sector[g304().report_rate_at] = 4;
+        stamp_crc(&mut sector);
+        let (io, state) = FakeIo::new(sector.clone(), 800);
+        let mut dev = test_hidpp(io);
+        let before = dev.stages.clone();
+        state.lock().unwrap().sector[g304().sector_len - 1] ^= 0xFF;
+        assert!(matches!(
+            dev.load_profile(g304()),
+            Err(ReadFailure::Failed(_))
+        ));
+        assert_eq!(dev.stages, before);
+        assert_eq!(dev.polling_hz, 1000);
+        state.lock().unwrap().sector = sector;
+        dev.load_profile(g304()).unwrap();
+        assert_eq!(dev.polling_hz, 250);
+        assert_eq!(state.lock().unwrap().sector_writes, 0);
+    }
+
+    /// 空条件不能把任何接收器配对型号确认成已验证布局。
+    #[test]
+    fn empty_layout_identity_never_matches_a_device() {
+        let mut layout = *g304();
+        for name in ["", "   "] {
+            layout.name_contains = name;
+            assert!(!layout.supports_name("G304"));
+        }
+    }
+
+    /// 非百分比字节不能被夹成满电，正常边界值保持原样。
+    #[test]
+    fn invalid_battery_percentage_is_unknown_in_both_read_paths() {
+        for read_only in [false, true] {
+            for level in [0, 100, 101, 255] {
+                let mut frame = vec![0; REPORT_LEN];
+                frame[..5].copy_from_slice(&[0x11, 1, 5, 0, level]);
+                let (io, sends) = ScriptIo::script(vec![Some(frame)]);
+                let mut dev = hidpp_with(io);
+                dev.f_battery = Some(5);
+                let battery = if read_only {
+                    dev.read_only_battery()
+                } else {
+                    dev.battery()
+                }
+                .unwrap();
+                assert_eq!(battery, (level <= 100).then_some(level));
+                assert_eq!(*sends.lock().unwrap(), 1);
+            }
+        }
     }
 
     /// 写帧判定：功能号高半字节 ≥ 6 是写。0–5 的读命令必须放过，边界 5/6
@@ -2318,6 +2435,19 @@ mod tests {
         assert_eq!(
             head.len() * g304().read_chunk + (REPORT_LEN - 4 - g304().tail_overlap),
             g304().sector_len
+        );
+    }
+
+    /// 对齐的尾读只执行一次，避免重复拼接末块。
+    #[test]
+    fn aligned_sector_tail_is_read_once() {
+        let mut layout = *g304();
+        layout.sector_len = 256;
+        layout.tail_read_at = 240;
+        layout.tail_overlap = 0;
+        assert_eq!(
+            sector_read_offsets(&layout).collect::<Vec<_>>(),
+            (0..256).step_by(16).collect::<Vec<_>>()
         );
     }
 
@@ -3633,7 +3763,12 @@ mod tests {
 
         let caps = dev.current_caps();
         // 读能力必须与验证等级无关：降级只清写入位。
-        let expected = caps_for(dev.caps, dev.f_dpi.is_some(), dev.f_battery.is_some());
+        let expected = caps_for(
+            dev.caps,
+            dev.f_dpi.is_some(),
+            dev.f_battery.is_some(),
+            dev.layout.is_some() && dev.f_onboard.is_some() && dev.profile_sector.is_some(),
+        );
         assert_eq!(caps.dpi.read, expected.dpi.read);
         assert_eq!(caps.battery.read, expected.battery.read);
         assert!(caps.dpi.read, "未验证型号仍要显示当前 DPI");

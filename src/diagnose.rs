@@ -561,16 +561,21 @@ fn push_snapshot(out: &mut Vec<ReadEntry>, snap: &Snapshot) {
         // 有运行态读数时，档位值必须与它一致才算确认的活动档。鼠标侧
         // DPI 键改过值又没落到任何档位时，活动档报“未知”，不能回退成
         // 默认档。只读配置区的驱动没有运行态值，保留配置档位，用
-        // `current: null` 标明未经运行态确认。
-        let active = match snap.dpi_current {
-            Some(current) => (snap.dpi.get(snap.stage_active as usize) == Some(&current))
-                .then_some(snap.stage_active),
-            None => Some(snap.stage_active),
+        // `current: null` 标明未经运行态确认；运行态驱动不声明板载档位，
+        // 不能把运行值伪装成档位。
+        let active = if !snap.caps.dpi_stages.read {
+            None
+        } else {
+            match snap.dpi_current {
+                Some(current) => (snap.dpi.get(snap.stage_active as usize) == Some(&current))
+                    .then_some(snap.stage_active),
+                None => Some(snap.stage_active),
+            }
         };
         out.push(ReadEntry::ok(
             "dpi",
             json!({
-                "stages": snap.dpi,
+                "stages": if snap.caps.dpi_stages.read { snap.dpi.clone() } else { Vec::new() },
                 "active": active,
                 "current": snap.dpi_current,
                 "min": snap.dpi_min,
@@ -690,6 +695,33 @@ mod tests {
             limits: Limits::default(),
             reason: None,
         }
+    }
+
+    /// 运行态读数不代表板载档位，即使旧缓存中还有档位数据。
+    #[test]
+    fn runtime_dpi_reports_no_onboard_stages() {
+        let snap = Snapshot {
+            caps: Caps::MOUSE_DPI.read_only(),
+            dpi_current: Some(800),
+            dpi: vec![400, 800],
+            stage_active: 1,
+            dpi_min: 100,
+            dpi_max: 25600,
+            ..Snapshot::default()
+        };
+        let mut entries = Vec::new();
+        push_snapshot(&mut entries, &snap);
+        let dpi = entries
+            .iter()
+            .find(|entry| entry.field == "dpi")
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap();
+        assert_eq!(dpi["current"], 800);
+        assert_eq!(dpi["stages"], json!([]));
+        assert!(dpi["active"].is_null());
+        assert!(!entries.iter().any(|entry| entry.field == "polling_hz"));
     }
 
     /// `trace` 段只在真的抓到帧时输出：元数据报告（`list`）不该凭空多一段

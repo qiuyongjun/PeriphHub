@@ -26,6 +26,7 @@ use super::{
 ///    插线两条注册项引用同一份，雷柏布局也不再是 Rust 常量。
 /// 4：运行态 HID++ 布局与上游写入策略独立声明，不提升真机证据等级。
 const SCHEMA: u32 = 4;
+const HIDPP_PAYLOAD_LEN: usize = 16;
 
 /// 编译期嵌入的注册表；改这里也要同步 `docs/devices.md`。
 const DEVICES_TOML: &str = include_str!("devices.toml");
@@ -521,6 +522,17 @@ fn build_device(
                 evidence.label()
             ));
         }
+        // 可写 HID++ 布局必须限定具体型号，不能仅凭接收器通用身份开放写入。
+        if let Some(spec) = driver {
+            if let Layout::Hidpp(Some(layout)) = spec.protocol.layout() {
+                if layout.name_contains.trim().is_empty() {
+                    return Err(
+                        "可写 HID++ 布局必须提供非空 name_contains，不能仅凭接收器身份开放写入"
+                            .into(),
+                    );
+                }
+            }
+        }
     }
 
     // 配置域只覆盖鼠标（含承载鼠标的接收器）：键盘拿到驱动就会渲染一个
@@ -755,13 +767,31 @@ fn hidpp_layout(entry: &HidppLayoutEntry) -> Result<&'static hidpp::HidppLayout,
     if entry.sector_len < 4 {
         return Err(format!("sector_len 太小：{}（至少 4）", entry.sector_len));
     }
-    if entry.read_chunk == 0 || entry.write_chunk == 0 {
-        return Err("read_chunk / write_chunk 不能为 0".into());
+    if entry.sector_len > u16::MAX as usize {
+        return Err("sector_len 超出 HID++ 的 16 位扇区长度".into());
+    }
+    if entry.read_chunk != HIDPP_PAYLOAD_LEN {
+        return Err(format!(
+            "read_chunk 必须为 {HIDPP_PAYLOAD_LEN}（当前 HID++ 长报文载荷）"
+        ));
+    }
+    if entry.write_chunk != HIDPP_PAYLOAD_LEN {
+        return Err(format!(
+            "write_chunk 必须为 {HIDPP_PAYLOAD_LEN}，仅最后一块允许不足载荷长度"
+        ));
     }
     if entry.stages == 0 {
         return Err("stages 不能为 0".into());
     }
-    if entry.dpi_at + entry.stages * 2 > entry.sector_len {
+    if entry.stages > u8::MAX as usize {
+        return Err("stages 超出配置命令与快照的 8 位档位范围".into());
+    }
+    let dpi_end = entry
+        .stages
+        .checked_mul(2)
+        .and_then(|len| entry.dpi_at.checked_add(len))
+        .ok_or("DPI 表越界：dpi_at / stages 计算溢出")?;
+    if dpi_end > entry.sector_len {
         return Err(format!(
             "DPI 表越界：dpi_at {} + {} 档 × 2 > sector_len {}",
             entry.dpi_at, entry.stages, entry.sector_len
@@ -776,17 +806,34 @@ fn hidpp_layout(entry: &HidppLayoutEntry) -> Result<&'static hidpp::HidppLayout,
             return Err(format!("{field} 超出扇区：{value} ≥ {}", entry.sector_len));
         }
     }
-    if entry.tail_read_at + entry.tail_overlap >= entry.sector_len {
+    if entry.tail_overlap >= HIDPP_PAYLOAD_LEN {
+        return Err("tail_overlap 必须小于 HID++ 载荷长度 16".into());
+    }
+    let tail_end = entry
+        .tail_read_at
+        .checked_add(HIDPP_PAYLOAD_LEN)
+        .ok_or("tail_read_at 计算溢出")?;
+    if tail_end != entry.sector_len {
         return Err(format!(
-            "tail_overlap {} 越过扇区末尾（tail_read_at {}）",
-            entry.tail_overlap, entry.tail_read_at
+            "尾读必须恰好覆盖扇区末尾：tail_read_at {} + 16 != sector_len {}",
+            entry.tail_read_at, entry.sector_len
         ));
     }
-    if entry.tail_read_at + entry.read_chunk < entry.sector_len {
-        return Err(format!(
-            "尾读覆盖不到扇区末尾：tail_read_at {} + read_chunk {} < {}",
-            entry.tail_read_at, entry.read_chunk, entry.sector_len
-        ));
+    // 头部不含尾地址；尾读只丢弃确实重复的字节，避免拼接出错位的配置扇区。
+    let head_end = entry
+        .tail_read_at
+        .checked_add(HIDPP_PAYLOAD_LEN - 1)
+        .map(|end| end / HIDPP_PAYLOAD_LEN)
+        .and_then(|count| count.checked_mul(HIDPP_PAYLOAD_LEN))
+        .ok_or("tail_read_at 头部覆盖长度计算溢出")?;
+    if entry.tail_overlap != head_end - entry.tail_read_at {
+        return Err("tail_overlap 与头部实际重叠长度不一致".into());
+    }
+    let assembled_len = head_end
+        .checked_add(HIDPP_PAYLOAD_LEN - entry.tail_overlap)
+        .ok_or("扇区拼接长度计算溢出")?;
+    if assembled_len != entry.sector_len {
+        return Err("扇区拼接长度与 sector_len 不一致".into());
     }
     Ok(Box::leak(Box::new(hidpp::HidppLayout {
         name_contains: leak(entry.name_contains.as_deref().map(str::trim).unwrap_or("")),
@@ -1629,6 +1676,7 @@ battery = "r"
             r#"
 [[hidpp_layout]]
 name = "{name}"
+name_contains = "test mouse"
 sector_len = 255
 tail_read_at = 239
 tail_overlap = 1
@@ -1640,6 +1688,119 @@ dpi_at = 3
 stages = 5
 "#
         )
+    }
+
+    /// 从内置合法布局建立边界测试，避免测试数据与真实注册表各自演化。
+    fn test_hidpp_layout() -> HidppLayoutEntry {
+        let file: File = toml::from_str(DEVICES_TOML).expect("内置注册表语法");
+        file.hidpp_layouts
+            .into_iter()
+            .next()
+            .expect("内置 HID++ 布局")
+    }
+
+    /// 接收器身份不能证明配对鼠标型号，可写布局必须有明确身份条件。
+    #[test]
+    fn writable_hidpp_layouts_require_a_name_constraint() {
+        for evidence in ["write_verified", "persist_verified"] {
+            for name in [None, Some(""), Some("   ")] {
+                let mut body = read_only_mouse_entry(0x1111, 0x2222, evidence).replace(
+                    "protocol = \"hidpp\"",
+                    "protocol = \"hidpp\"\nlayout = \"test\"",
+                );
+                body.push_str(&mouse_caps("rw"));
+                let layout =
+                    hidpp_layout_block("test").replace("name_contains = \"test mouse\"\n", "");
+                body.push_str(&layout);
+                if let Some(name) = name {
+                    body.push_str(&format!("name_contains = \"{name}\"\n"));
+                }
+                let err = parse_one(&body).expect_err("可写布局缺少身份条件必须拒绝");
+                assert!(err.contains("非空 name_contains"), "{err}");
+            }
+        }
+    }
+
+    /// 未验证布局只读时不需要写入身份条件，已有通用读取仍可工作。
+    #[test]
+    fn read_only_hidpp_layouts_may_omit_a_name_constraint() {
+        let mut body = read_only_mouse_entry(0x1111, 0x2222, "imported").replace(
+            "protocol = \"hidpp\"",
+            "protocol = \"hidpp\"\nlayout = \"test\"",
+        );
+        body.push_str(&mouse_caps("r"));
+        body.push_str(&hidpp_layout_block("test").replace("name_contains = \"test mouse\"\n", ""));
+        let registry = parse_one(&body).expect("只读布局可以没有写入身份条件");
+        assert!(!registry.devices[0].driver.expect("只读驱动").writable);
+    }
+
+    /// 正常尾读和恰好对齐的尾读都必须完整拼接，型号条件先去除空白。
+    #[test]
+    fn hidpp_layouts_accept_aligned_tail_reads_and_trim_names() {
+        for (sector_len, tail_read_at, tail_overlap) in [(255, 239, 1), (256, 240, 0)] {
+            let mut entry = test_hidpp_layout();
+            entry.sector_len = sector_len;
+            entry.tail_read_at = tail_read_at;
+            entry.tail_overlap = tail_overlap;
+            entry.name_contains = Some("  G304  ".into());
+            let layout = hidpp_layout(&entry).expect("完整覆盖的尾读必须合法");
+            assert_eq!(layout.name_contains, "G304");
+            assert_eq!(layout.write_chunk, HIDPP_PAYLOAD_LEN);
+        }
+    }
+
+    /// 非协议载荷大小会造成漏读或写入截断，必须在设备打开前拒绝。
+    #[test]
+    fn hidpp_layouts_reject_unsupported_chunk_sizes() {
+        for read_chunk in [0, 8, 32, usize::MAX] {
+            let mut entry = test_hidpp_layout();
+            entry.read_chunk = read_chunk;
+            let err = hidpp_layout(&entry).expect_err("错误读块大小必须拒绝");
+            assert!(err.contains("read_chunk"), "{err}");
+        }
+        for write_chunk in [0, 1, 8, 15, 17, usize::MAX] {
+            let mut entry = test_hidpp_layout();
+            entry.write_chunk = write_chunk;
+            let err = hidpp_layout(&entry).expect_err("可能补零或截断写入的块大小必须拒绝");
+            assert!(err.contains("write_chunk"), "{err}");
+        }
+    }
+
+    /// 错误的尾读覆盖或重叠不能生成错位扇区，极端值也不能导致算术 panic。
+    #[test]
+    fn hidpp_layouts_reject_invalid_tail_coverage_and_overlap() {
+        for (tail_read_at, tail_overlap) in [
+            (238, 2),
+            (240, 0),
+            (239, 0),
+            (239, 16),
+            (239, usize::MAX),
+            (usize::MAX, 1),
+        ] {
+            let mut entry = test_hidpp_layout();
+            entry.tail_read_at = tail_read_at;
+            entry.tail_overlap = tail_overlap;
+            assert!(
+                hidpp_layout(&entry).is_err(),
+                "尾读 {tail_read_at}/{tail_overlap} 必须拒绝"
+            );
+        }
+    }
+
+    /// 社区数据的超大偏移与档位数只能报校验错误，不能溢出或截断成协议长度。
+    #[test]
+    fn hidpp_layouts_reject_overflowing_sizes_and_offsets() {
+        for field in ["stages", "dpi_at", "sector_len"] {
+            let mut entry = test_hidpp_layout();
+            match field {
+                "stages" => entry.stages = usize::MAX,
+                "dpi_at" => entry.dpi_at = usize::MAX,
+                "sector_len" => entry.sector_len = usize::MAX,
+                _ => unreachable!(),
+            }
+            let err = hidpp_layout(&entry).expect_err("超大布局参数必须拒绝");
+            assert!(err.contains(field) || err.contains("DPI 表越界"), "{err}");
+        }
     }
 
     fn read_only_entry(vid: u16, pid: u16) -> String {
