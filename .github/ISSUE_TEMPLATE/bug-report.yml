@@ -13,8 +13,8 @@ body:
     id: app_version
     attributes:
       label: 应用版本
-      description: 下载包文件名里带有版本，例如 v0.3.0-beta.7；不清楚可填“不确定”。
-      placeholder: v0.3.0-beta.7
+      description: 下载包文件名里带有版本，例如 v0.3.0-beta.8；不清楚可填“不确定”。
+      placeholder: v0.3.0-beta.8
     validations:
       required: true
   - type: input

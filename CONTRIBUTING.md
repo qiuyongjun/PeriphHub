@@ -9,7 +9,7 @@ PeriphHub 是非官方工具：直接通过 USB HID 厂商协议读写外设参�
 鼠标仍沿用现有运行态 DPI 边界。适配路线与验收标准见
 [docs/open-source-adaptation-plan.md](docs/open-source-adaptation-plan.md)。
 
-当前 `0.3.0-beta.7` 的 C539 路径只在匹配 GPW 的 WPID `4079`、非零且一致的
+当前 `0.3.0-beta.8` 的 C539 路径只在匹配 GPW 的 WPID `4079`、非零且一致的
 Unit UUID，并核对设备声明的可选 USB ID `C088` 后，按实际特性开放运行态
 DPI 和 125/250/500/1000 Hz；其他配对鼠标只读。维护者无需购买设备或亲测，
 代码侧使用 `synthetic` 验证，不能据此提升本项目真机验证等级。

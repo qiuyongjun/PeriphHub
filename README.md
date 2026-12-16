@@ -6,8 +6,8 @@
 [![License](https://img.shields.io/github/license/qiuyongjun/PeriphHub)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 
-> **v0.3.0-beta.7 预览**：在 GPW 有线适配基础上，增加 `046D:C539` 通用 Lightspeed 接收器路径。扫描配对槽位 `1..6`，确认 GPW 无线身份与设备编号后，才开放运行态 DPI 和设备支持的 125–1000 Hz 回报率；其他鼠标只读。
-> GPW **本项目未实测**，不承诺断电保存，不提供板载档位、配对或固件功能；来源与范围见 [GPW 适配说明](docs/gpw-adaptation.md)。beta.5 冻结基线与 beta.6 有线版本保留，见 [版本基线](docs/version-baseline.md) 和 [验证记录](docs/verification.md)。
+> **v0.3.0-beta.8 预览（未发布）**：在 beta.7 的 GPW 有线 / `046D:C539` 通用 Lightspeed 接收器运行态适配基础上，整合 beta.6 线的稳定性修复（可取消异步发送、退出收尾、CRC 与注册表校验等）。GPW 仍只开放运行态 DPI 与设备声明的 125–1000 Hz 回报率；其他鼠标只读。
+> GPW **本项目未实测**，不承诺断电保存，不提供板载档位、配对或固件功能；来源与范围见 [GPW 适配说明](docs/gpw-adaptation.md)。beta.5 冻结基线与 beta.7 产物保留，见 [版本基线](docs/version-baseline.md) 和 [验证记录](docs/verification.md)。
 > 变更明细见 [CHANGELOG.md](CHANGELOG.md)。
 
 <p align="center">
@@ -133,8 +133,8 @@ cargo build --release        # 产物：PeriphHub.exe 与 PeriphHubDiagnose.exe
 版本号只在 `Cargo.toml` 维护。改完版本号提交，然后打 tag：
 
 ```powershell
-git tag v0.3.0-beta.7
-git push origin v0.3.0-beta.7
+git tag v0.3.0-beta.8
+git push origin v0.3.0-beta.8
 ```
 
 推送 `v*` tag 后，GitHub Actions 会跑测试、构建、生成带校验和的 zip 并创建 Release。
@@ -144,7 +144,7 @@ git push origin v0.3.0-beta.7
 冻结便携 ZIP 与版本专用 SHA256SUMS。脚本复用冻结程序、补充使用说明，输出独立的
 `PeriphHub-v<版本>-trial-kit.zip` 与校验文件，保留原便携包和安装包。
 
-> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.7` ↔ `version = "0.3.0-beta.7"`），否则工作流会失败。
+> tag 必须和 `Cargo.toml` 的版本一致（`v0.3.0-beta.8` ↔ `version = "0.3.0-beta.8"`），否则工作流会失败。
 
 ## 许可证
 

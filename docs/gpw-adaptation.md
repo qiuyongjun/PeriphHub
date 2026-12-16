@@ -1,9 +1,11 @@
 # Logitech G Pro Wireless 上游适配
 
-状态：当前为 `0.3.0-beta.7`，新增接收器路径。代码侧测试 347 项通过、0 失败、
-1 项真机枚举忽略，格式检查、全目标 Clippy、Release 构建和本地打包校验通过，
-详见 [verification.md](verification.md)。本项目没有 GPW 真机，未验证真实固件、
-无线读写或断电行为。beta.5 冻结基线与 beta.6 有线版本保留。
+状态：当前为 `0.3.0-beta.8`（未发布），在 beta.7 的 GPW 有线与 C539 接收器路径上
+整合 beta.6 线稳定性修复。主线自动检查：`cargo test --locked` 379 项通过、0 失败、
+1 项真机枚举忽略，格式检查与全目标 Clippy 通过，详见 [verification.md](verification.md)。
+本次整合后未重跑 Release 构建与本地打包（现有 `dist/` 仍为 beta.7 产物，不包含稳定性
+修复）。本项目没有 GPW 真机，未验证真实固件、无线读写或断电行为。beta.5 冻结基线
+与 beta.6 有线版本保留。
 
 ## 本批目标
 
