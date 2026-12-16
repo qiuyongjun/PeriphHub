@@ -46,7 +46,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $stage 'docs') -Force | Out-Null
 
     Copy-Item $exe, $diagnose $stage
-    Copy-Item 'README.md', 'LICENSE', 'CONTRIBUTING.md', 'CHANGELOG.md' $stage
+    Copy-Item 'README.md', 'LICENSE', 'CONTRIBUTING.md', 'CHANGELOG.md', 'TRIAL.md', 'TRIAL.txt' $stage
     Copy-Item 'docs\*' (Join-Path $stage 'docs') -Recurse
 
     $zip = Join-Path $dist "$name.zip"
