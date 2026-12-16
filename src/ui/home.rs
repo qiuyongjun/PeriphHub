@@ -701,11 +701,11 @@ fn sync_text(
 
 /// 空列表页那句"支持范围"文案，从设备总表生成。
 fn supported_summary() -> String {
-    let names = |writable: bool| -> Vec<String> {
+    let names = |writable: Option<bool>| -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
         for d in driver::profiles()
             .iter()
-            .filter(|d| d.driver.is_some() == writable)
+            .filter(|d| d.driver.map(|spec| spec.writable) == writable)
         {
             let name = display_name(d);
             // 同一型号的"接收器 / 插线"是两条 profile，但只该念一次。
@@ -715,10 +715,14 @@ fn supported_summary() -> String {
         }
         out
     };
-    let mut text = format!("可配置 {}", names(true).join("、"));
-    let read_only = names(false);
+    let mut text = format!("可配置 {}", names(Some(true)).join("、"));
+    let read_only = names(Some(false));
     if !read_only.is_empty() {
-        text.push_str(&format!("，{} 仅识别", read_only.join("、")));
+        text.push_str(&format!("，可读取参数 {}", read_only.join("、")));
+    }
+    let identified = names(None);
+    if !identified.is_empty() {
+        text.push_str(&format!("，{} 仅识别", identified.join("、")));
     }
     // 未登记型号也可能被通用通道只读接管（罗技 HID++），所以不能说"只显示
     // 身份"；这里只承诺"不会写入"，能力细节留给各自的设备卡片。
@@ -738,6 +742,33 @@ fn display_name(d: &DeviceProfile) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 新增只读 GPW 只列入参数读取，原有已验证鼠标继续归为可配置。
+    #[test]
+    fn summary_distinguishes_read_only_gpw_from_configurable_mice() {
+        let gpw = driver::profile(0x046D, 0xC088).expect("GPW 有线应有注册项");
+        assert!(gpw.driver.is_some_and(|spec| !spec.writable));
+        let text = supported_summary();
+        let sections: Vec<&str> = text.split('，').collect();
+        let configurable = sections
+            .iter()
+            .find(|section| section.starts_with("可配置 "))
+            .expect("应有可配置设备");
+        assert!(configurable.contains("Rapoo VT1 Pro"));
+        assert!(configurable.contains("Logitech Lightspeed 接收器"));
+        assert!(!configurable.contains(&display_name(gpw)), "{text}");
+        let readable = sections
+            .iter()
+            .find(|section| section.starts_with("可读取参数 "))
+            .expect("应有只读参数设备");
+        assert!(readable.contains(&display_name(gpw)), "{text}");
+        let identified = sections
+            .iter()
+            .find(|section| section.contains("仅识别"))
+            .expect("应有仅识别设备");
+        assert!(identified.contains("AULA F87"));
+        assert!(!identified.contains(&display_name(gpw)), "{text}");
+    }
 
     /// 总表里每台设备都得在这句话里出现，别让新增型号在首页"隐身"。
     #[test]

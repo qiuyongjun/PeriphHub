@@ -13,8 +13,8 @@ use serde::Serialize;
 use serde_json::json;
 
 use crate::driver::{
-    fallback, profile, trace, Caps, DeviceType, Hidpp, HidppLayout, Layout, Limits, Protocol,
-    Rapoo, RapooLayout, ReadFailure, Snapshot,
+    fallback, profile, trace, Caps, DeviceType, Hidpp, HidppLayout, HidppRuntime, Layout, Limits,
+    Protocol, Rapoo, RapooLayout, ReadFailure, Snapshot,
 };
 use crate::hid::{self, ConnectionType, HidDevice};
 
@@ -437,7 +437,10 @@ fn read_device(dev: &HidDevice) -> Vec<ReadEntry> {
     // 布局变体分派。新协议族要在这一步补一个分支——见 onboarding 第 1 步。
     match spec.protocol.layout() {
         Layout::Rapoo(layout) => read_rapoo(dev, layout, spec.limits, spec.caps),
-        Layout::Hidpp(layout) => read_hidpp(dev, layout, spec.limits, spec.caps),
+        Layout::Hidpp(layout) => read_hidpp(dev, layout, None, spec.limits, spec.caps),
+        Layout::HidppRuntime(runtime) => {
+            read_hidpp(dev, None, Some(runtime), spec.limits, spec.caps)
+        }
     }
 }
 
@@ -471,11 +474,16 @@ fn read_rapoo(
 fn read_hidpp(
     dev: &HidDevice,
     layout: Option<&'static HidppLayout>,
+    runtime: Option<&'static HidppRuntime>,
     limits: Limits,
     caps: Caps,
 ) -> Vec<ReadEntry> {
     let mut out = Vec::new();
-    let mut driver = match Hidpp::open_read_only(&dev.path, layout, limits, caps) {
+    let opened = match runtime {
+        Some(runtime) => Hidpp::open_runtime_read_only(&dev.path, runtime, limits, caps),
+        None => Hidpp::open_read_only(&dev.path, layout, limits, caps),
+    };
+    let mut driver = match opened {
         Ok(driver) => driver,
         Err(e) => return vec![ReadEntry::from_failure("open", e)],
     };
@@ -506,15 +514,19 @@ fn push_snapshot(out: &mut Vec<ReadEntry>, snap: &Snapshot) {
         // DPI 键改过值又没落到任何档位时，活动档报“未知”，不能回退成
         // 默认档。只读配置区的驱动没有运行态值，保留配置档位，用
         // `current: null` 标明未经运行态确认。
-        let active = match snap.dpi_current {
-            Some(current) => (snap.dpi.get(snap.stage_active as usize) == Some(&current))
-                .then_some(snap.stage_active),
-            None => Some(snap.stage_active),
+        let active = if !snap.caps.dpi_stages.read {
+            None
+        } else {
+            match snap.dpi_current {
+                Some(current) => (snap.dpi.get(snap.stage_active as usize) == Some(&current))
+                    .then_some(snap.stage_active),
+                None => Some(snap.stage_active),
+            }
         };
         out.push(ReadEntry::ok(
             "dpi",
             json!({
-                "stages": snap.dpi,
+                "stages": if snap.caps.dpi_stages.read { snap.dpi.clone() } else { Vec::new() },
                 "active": active,
                 "current": snap.dpi_current,
                 "min": snap.dpi_min,
@@ -774,6 +786,33 @@ mod tests {
         let fields: Vec<&str> = out.iter().map(|e| e.field).collect();
         assert_eq!(fields, vec!["dpi", "polling_hz"]);
         assert!(out.iter().all(|e| e.status == "ok"));
+    }
+
+    /// 运行态读数不代表板载档位，即使旧缓存中还有档位数据。
+    #[test]
+    fn runtime_dpi_reports_no_onboard_stages() {
+        let snap = Snapshot {
+            caps: Caps::MOUSE_DPI.read_only(),
+            dpi_current: Some(800),
+            dpi: vec![400, 800],
+            stage_active: 1,
+            dpi_min: 100,
+            dpi_max: 25600,
+            ..Snapshot::default()
+        };
+        let mut entries = Vec::new();
+        push_snapshot(&mut entries, &snap);
+        let dpi = entries
+            .iter()
+            .find(|entry| entry.field == "dpi")
+            .unwrap()
+            .value
+            .as_ref()
+            .unwrap();
+        assert_eq!(dpi["current"], 800);
+        assert_eq!(dpi["stages"], json!([]));
+        assert!(dpi["active"].is_null());
+        assert!(!entries.iter().any(|entry| entry.field == "polling_hz"));
     }
 
     /// 接收器读到的配对设备名单独输出，顶层仍是接收器型号。

@@ -8,7 +8,7 @@
 use eframe::egui::{self, Align, Layout, RichText, Stroke, Ui, Vec2};
 
 use crate::devices::{Cmd, DeviceId, DeviceInfo, DeviceState, EditorState, Link, Snapshot};
-use crate::driver::{Limits, LodScale, Verification};
+use crate::driver::{Access, Limits, LodScale, Verification};
 use crate::sysinput;
 use crate::theme::{
     alpha, battery_color, battery_level, heading, meta, micro, numeral, text, Palette,
@@ -330,8 +330,7 @@ fn status_card(ui: &mut Ui, p: &Palette, info: &DeviceInfo, state: &DeviceState,
             status_row(ui, p, "回报率", &snap.polling_hz.to_string(), "Hz");
         }
         if snap.caps.dpi.read {
-            let current = snap.current_dpi().unwrap_or(0);
-            status_row(ui, p, "当前 DPI", &current.to_string(), "");
+            status_row(ui, p, "当前 DPI", &current_dpi_text(snap), "");
         }
     });
 }
@@ -391,7 +390,7 @@ fn settings_column(
         ui.add_space(14.0);
     }
     if !snap.caps.polling.write && !snap.caps.has_sensor_settings() {
-        limited_card(ui, p, snap);
+        limited_card(ui, p, info, snap);
         ui.add_space(14.0);
     }
     cmds.append(&mut action.cmds);
@@ -408,7 +407,7 @@ fn dpi_card(
     action: &mut ViewAction,
 ) {
     let active = snap.stage_active as usize;
-    let current = snap.current_dpi().unwrap_or(0);
+    let current = current_dpi_text(snap);
     let stages = snap.caps.dpi_stages.write;
     // 只收集真正偏离基线的档位；没有偏离时不显示恢复入口，正常状态下少一个按钮。
     let diffs: Vec<(usize, u16)> = baseline
@@ -496,13 +495,22 @@ fn dpi_editor(
     draft_serial: u64,
     cmds: &mut Vec<Cmd>,
 ) {
-    let stage = snap.stage_active;
-    let active = stage as usize;
-    let current = snap.dpi.get(active).copied().unwrap_or(0);
     let stages = snap.caps.dpi_stages.write;
+    let stage = if stages { snap.stage_active } else { 0 };
+    let active = stage as usize;
+    let Some(current) = dpi_editor_value(snap) else {
+        ui.label(
+            RichText::new("当前 DPI 未知，等待设备返回读数")
+                .size(12.0)
+                .color(p.dim),
+        );
+        return;
+    };
     // 被改动过才把初始值摆出来：用户随时能看出“原来是多少”，又不会在没改
     // 的时候多一行干扰信息。
-    let initial = baseline.and_then(|b| b.get(active).copied());
+    let initial = baseline
+        .filter(|_| stages)
+        .and_then(|b| b.get(active).copied());
     let (min, max) = (snap.dpi_min, snap.dpi_max);
     let mut next = None;
     ui.horizontal(|ui| {
@@ -688,15 +696,52 @@ fn polling_card(
     });
 }
 
-/// Devices whose firmware only exposes DPI get an honest summary instead of
-/// cards full of dead switches: what is adjustable here, and what is not.
-fn limited_card(ui: &mut Ui, p: &Palette, snap: &Snapshot) {
+/// 当前值未知时使用占位，避免把默认值当成设备实际读数。
+fn current_dpi_text(snap: &Snapshot) -> String {
+    snap.current_dpi()
+        .filter(|value| *value > 0)
+        .map(|value| value.to_string())
+        .unwrap_or_else(|| "--".into())
+}
+
+/// 无板载档位的设备只编辑运行态值，不能从空档位列表推断默认值。
+fn dpi_editor_value(snap: &Snapshot) -> Option<u16> {
+    if snap.caps.dpi_stages.write {
+        snap.dpi.get(snap.stage_active as usize).copied()
+    } else {
+        snap.current_dpi()
+    }
+    .filter(|value| *value > 0)
+}
+
+/// 能力位未提供原因时不推断固件限制，仅读取与项目写入策略分开描述。
+fn capability_note(access: Access, writable: bool) -> &'static str {
+    if !access.read {
+        "当前未适配或设备未声明"
+    } else if access.write && writable {
+        "可读取和调整"
+    } else {
+        "仅读取，写入未开放"
+    }
+}
+
+/// 未获得有效范围时保留未知，不显示零值范围。
+fn dpi_range_text(snap: &Snapshot) -> String {
+    if snap.dpi_min > 0 && snap.dpi_max >= snap.dpi_min {
+        format!("{}–{}", snap.dpi_min, snap.dpi_max)
+    } else {
+        "范围未知".into()
+    }
+}
+
+/// 展示项目当前读取能力，未适配项不归因于设备固件。
+fn limited_card(ui: &mut Ui, p: &Palette, info: &DeviceInfo, snap: &Snapshot) {
     card(ui, p, |ui| {
         section_heading(
             ui,
             p,
-            "这台设备能改什么",
-            "固件只开放了下面几项，其余参数要改请用官方驱动",
+            "当前支持的功能",
+            "以下是本项目当前能读取或调整的参数",
         );
         ui.add_space(10.0);
         let row = |ui: &mut Ui, label: &str, yes: bool, note: &str| {
@@ -717,8 +762,16 @@ fn limited_card(ui: &mut Ui, p: &Palette, snap: &Snapshot) {
         row(
             ui,
             "DPI",
-            snap.caps.dpi.write,
-            &format!("{}–{}", snap.dpi_min, snap.dpi_max),
+            snap.caps.dpi.read,
+            &if snap.caps.dpi.read {
+                format!(
+                    "{} · {}",
+                    dpi_range_text(snap),
+                    capability_note(snap.caps.dpi, info.writable)
+                )
+            } else {
+                capability_note(snap.caps.dpi, info.writable).into()
+            },
         );
         // `surface` 把垂直间距清零了，能力行之间要显式留白。
         ui.add_space(6.0);
@@ -729,23 +782,38 @@ fn limited_card(ui: &mut Ui, p: &Palette, snap: &Snapshot) {
             if snap.caps.battery.read {
                 "后台定期读取"
             } else {
-                "固件未上报"
+                "当前未适配或设备未声明"
             },
         );
         ui.add_space(6.0);
-        row(ui, "回报率", snap.caps.polling.write, "固件固定，不可调");
+        row(
+            ui,
+            "回报率",
+            snap.caps.polling.read,
+            capability_note(snap.caps.polling, info.writable),
+        );
         ui.add_space(6.0);
+        let sensor = Access {
+            read: snap.caps.lod.read
+                || snap.caps.motion_sync.read
+                || snap.caps.line_corr.read
+                || snap.caps.wave_corr.read
+                || snap.caps.debounce_press.read
+                || snap.caps.debounce_release.read
+                || snap.caps.sleep.read,
+            write: snap.caps.has_sensor_settings(),
+        };
         row(
             ui,
             "静默高度 / 防抖 / 休眠",
-            snap.caps.has_sensor_settings(),
-            "未开放",
+            sensor.read,
+            capability_note(sensor, info.writable),
         );
         ui.add_space(6.0);
         setting_note(
             ui,
             p,
-            "这些限制来自设备固件本身，不是面板没做：换官方驱动也只能改同一批参数。",
+            "未显示的功能可能尚未适配，或设备没有声明对应特性；只读型号不会写入设备设置。",
         );
     });
 }
@@ -1255,6 +1323,65 @@ pub fn toast_overlay(ui: &Ui, p: &Palette, title: &str, body: &str, alpha: f32) 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 无板载档位的只读快照显示运行态值，缺失读数时保持未知。
+    #[test]
+    fn runtime_dpi_without_stages_uses_the_live_reading() {
+        let mut snap = Snapshot {
+            caps: crate::driver::Caps {
+                dpi: Access::READ_ONLY,
+                ..crate::driver::Caps::default()
+            },
+            dpi_current: Some(1600),
+            stage_count: 0,
+            dpi: Vec::new(),
+            ..Snapshot::default()
+        };
+        assert_eq!(current_dpi_text(&snap), "1600");
+        assert_eq!(dpi_editor_value(&snap), Some(1600));
+
+        snap.dpi_current = None;
+        assert_eq!(current_dpi_text(&snap), "--");
+        assert_eq!(dpi_editor_value(&snap), None);
+        snap.dpi_current = Some(0);
+        assert_eq!(current_dpi_text(&snap), "--");
+    }
+
+    /// 板载档位编辑继续使用选中档的值，异常档号不访问越界元素。
+    #[test]
+    fn onboard_dpi_editing_keeps_the_selected_stage() {
+        let mut snap = Snapshot {
+            caps: crate::driver::Caps::MOUSE_STAGES,
+            dpi: vec![400, 800],
+            dpi_current: Some(1200),
+            stage_count: 2,
+            stage_active: 1,
+            ..Snapshot::default()
+        };
+        assert_eq!(current_dpi_text(&snap), "1200");
+        assert_eq!(dpi_editor_value(&snap), Some(800));
+        snap.stage_active = 2;
+        assert_eq!(dpi_editor_value(&snap), None);
+    }
+
+    /// 可读能力与项目写入许可独立，关闭写入不代表固件无法调整。
+    #[test]
+    fn capability_notes_respect_the_read_only_policy() {
+        assert_eq!(capability_note(Access::READ_WRITE, true), "可读取和调整");
+        assert_eq!(
+            capability_note(Access::READ_WRITE, false),
+            "仅读取，写入未开放"
+        );
+        assert_eq!(
+            capability_note(Access::READ_ONLY, true),
+            "仅读取，写入未开放"
+        );
+        assert_eq!(
+            capability_note(Access::NONE, false),
+            "当前未适配或设备未声明"
+        );
+        assert_eq!(dpi_range_text(&Snapshot::default()), "范围未知");
+    }
 
     /// 只有"能写但没验持久化"这一档要提示；其余档位不加噪音。
     #[test]

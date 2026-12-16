@@ -1,4 +1,4 @@
-//! Logitech HID++ 2.0 over a Lightspeed receiver (046D:C53F).
+//! Logitech HID++ 2.0：Lightspeed 板载配置与已登记有线型号的运行态读取。
 //!
 //! Frames are 20 bytes on the `0xFF00/0x0002` collection:
 //! `11 devIdx featureIdx (func<<4 | swid) params…`. The receiver answers with
@@ -20,6 +20,10 @@
 
 use std::sync::Arc;
 use std::time::{Duration, Instant};
+
+mod runtime;
+pub use runtime::HidppRuntime;
+use runtime::{parse_current_report_rate, parse_report_rates, parse_sensor_count, DpiRange};
 
 use super::clock::{Clock, SystemClock};
 use super::transport::{HidTransport, OverlappedHid, SendError};
@@ -59,6 +63,7 @@ const F_DEVICE_FW_VERSION: u16 = 0x0003;
 const F_BATTERY_LEVEL_STATUS: u16 = 0x1000;
 const F_ADJUSTABLE_DPI: u16 = 0x2201;
 const F_ONBOARD_PROFILES: u16 = 0x8100;
+const F_REPORT_RATE: u16 = 0x8060;
 
 /// `G304`'s HERO sensor: 200–12000 DPI, the whole range the firmware accepts.
 pub const DPI_MIN: u16 = 200;
@@ -80,8 +85,7 @@ const GENERIC_DPI_MAX: u16 = 26000;
 /// 未验证型号用 `None`，只能改当前 DPI，不碰扇区。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct HidppLayout {
-    /// 设备自报名字里必须包含的片段（不区分大小写）。空字符串表示不设门槛：
-    /// 只有 VID/PID 与扇区大小参与复核。
+    /// 设备自报名字里必须包含的片段（不区分大小写）；空值不能确认型号身份。
     pub name_contains: &'static str,
     pub sector_len: usize,
     /// 尾部那次读取的起点。G304 拒绝从 240 起读，所以从 239 开始。
@@ -104,17 +108,16 @@ pub struct HidppLayout {
 }
 
 impl HidppLayout {
+    /// 只有明确的型号条件才能确认接收器后配对设备的布局。
     pub fn supports_name(&self, name: &str) -> bool {
-        name.to_ascii_lowercase()
-            .contains(&self.name_contains.to_ascii_lowercase())
+        let expected = self.name_contains.trim();
+        !expected.is_empty()
+            && name
+                .to_ascii_lowercase()
+                .contains(&expected.to_ascii_lowercase())
     }
 }
 
-/// 把布局声明的能力和这次 feature discovery 的结果合起来。
-///
-/// `base` 来自注册表 `[device.caps]`，描述"这个型号理论上有什么"；feature
-/// 描述"这台设备实际应答了什么"；两者都成立才在界面上开放对应控件。未验证
-/// 布局按 DPI-only 处理，电池始终由 `0x1000` 是否出现决定。
 /// 这一帧是不是写类命令：`func<<4 | swid` 的高半字节 ≥ 6 是扇区写入/提交。
 ///
 /// HID++ 2.0 的板载 profile 功能号里，0–5 是读、6 以上是写。回放测试用它
@@ -123,7 +126,8 @@ pub(crate) fn is_write_frame(frame: &[u8]) -> bool {
     frame.get(3).is_some_and(|b| b >> 4 >= 6)
 }
 
-fn caps_for(base: Caps, has_dpi: bool, has_battery: bool) -> Caps {
+/// 能力必须同时有注册表声明、实际特性和所需的板载布局支持。
+fn caps_for(base: Caps, has_dpi: bool, has_battery: bool, has_profile: bool) -> Caps {
     let pick = |access: Access, present: bool| {
         if present {
             access
@@ -133,22 +137,23 @@ fn caps_for(base: Caps, has_dpi: bool, has_battery: bool) -> Caps {
     };
     Caps {
         dpi: pick(base.dpi, has_dpi),
-        dpi_stages: pick(base.dpi_stages, has_dpi),
-        polling: base.polling,
-        lod: base.lod,
-        motion_sync: base.motion_sync,
-        line_corr: base.line_corr,
-        wave_corr: base.wave_corr,
-        debounce_press: base.debounce_press,
-        debounce_release: base.debounce_release,
-        sleep: base.sleep,
+        dpi_stages: pick(base.dpi_stages, has_dpi && has_profile),
+        polling: pick(base.polling, has_profile),
         // 电量只看 `0x1000` 是否应答；协议没有写入电量的命令。
         battery: if has_battery {
             Access::READ_ONLY
         } else {
             Access::NONE
         },
+        ..Caps::default()
     }
+}
+
+/// 会话权限与型号运行态策略共用一处，诊断和桌面驱动不会各自推断。
+struct SessionMode {
+    read_only: bool,
+    writable: bool,
+    runtime: Option<&'static HidppRuntime>,
 }
 
 pub struct Hidpp {
@@ -165,6 +170,10 @@ pub struct Hidpp {
     f_battery: Option<u8>,
     f_dpi: Option<u8>,
     f_onboard: Option<u8>,
+    runtime: Option<&'static HidppRuntime>,
+    runtime_dpi: Option<DpiRange>,
+    f_report_rate: Option<u8>,
+    runtime_rates: Vec<u16>,
     /// Sector holding the active profile, from the control sector's first entry.
     profile_sector: Option<u16>,
     /// 已验证的板载布局。接收器可以配对其他鼠标，而扇区偏移/CRC 是型号
@@ -253,6 +262,56 @@ impl Hidpp {
         Self::with_transport(io, Arc::new(SystemClock), layout, limits, caps, true, false)
     }
 
+    /// 已登记运行态型号的桌面读取入口，不接入任何板载扇区。
+    pub fn with_runtime_policy(
+        path: &[u16],
+        runtime: &'static HidppRuntime,
+        limits: Limits,
+        caps: Caps,
+        writable: bool,
+    ) -> Result<Hidpp, String> {
+        if writable {
+            return Err("运行态型号尚未完成写入验证，当前只允许读取".into());
+        }
+        let io = Box::new(OverlappedHid::open(path, REPORT_LEN)?);
+        Self::with_transport_mode(
+            io,
+            Arc::new(SystemClock),
+            None,
+            limits,
+            caps,
+            SessionMode {
+                read_only: false,
+                writable: false,
+                runtime: Some(runtime),
+            },
+        )
+        .map_err(String::from)
+    }
+
+    /// 诊断透传同一份型号策略，权限和发送方式继续遵守只读边界。
+    pub fn open_runtime_read_only(
+        path: &[u16],
+        runtime: &'static HidppRuntime,
+        limits: Limits,
+        caps: Caps,
+    ) -> Result<Hidpp, ReadFailure> {
+        let io =
+            Box::new(OverlappedHid::open_strict(path, REPORT_LEN).map_err(ReadFailure::Failed)?);
+        Self::with_transport_mode(
+            io,
+            Arc::new(SystemClock),
+            None,
+            limits,
+            caps,
+            SessionMode {
+                read_only: true,
+                writable: false,
+                runtime: Some(runtime),
+            },
+        )
+    }
+
     fn open_with(
         path: &[u16],
         layout: Option<&'static HidppLayout>,
@@ -302,7 +361,7 @@ impl Hidpp {
             return Ok(None);
         };
         // [level%, levelStatus, chargingStatus, externalPower]
-        Ok(r.get(4).copied().map(|v| v.min(100)))
+        Ok(r.get(4).copied().filter(|&v| v <= 100))
     }
 
     /// 当前板载默认档索引；未读到扇区时为 `None`。只供诊断/自检读取基线。
@@ -398,6 +457,29 @@ impl Hidpp {
         read_only: bool,
         writable: bool,
     ) -> Result<Hidpp, ReadFailure> {
+        Self::with_transport_mode(
+            io,
+            clock,
+            layout,
+            limits,
+            caps,
+            SessionMode {
+                read_only,
+                writable,
+                runtime: None,
+            },
+        )
+    }
+
+    /// 按显式策略初始化；新型号不会改变已有接收器的探测顺序与报文。
+    fn with_transport_mode(
+        io: Box<dyn HidTransport>,
+        clock: Arc<dyn Clock>,
+        layout: Option<&'static HidppLayout>,
+        limits: Limits,
+        caps: Caps,
+        mode: SessionMode,
+    ) -> Result<Hidpp, ReadFailure> {
         let mut dev = Hidpp {
             io,
             clock: clock.clone(),
@@ -409,6 +491,10 @@ impl Hidpp {
             f_battery: None,
             f_dpi: None,
             f_onboard: None,
+            runtime: mode.runtime,
+            runtime_dpi: None,
+            f_report_rate: None,
+            runtime_rates: Vec::new(),
             profile_sector: None,
             layout: None,
             limits,
@@ -425,8 +511,8 @@ impl Hidpp {
             identity_due: clock.now(),
             identity_ok: true,
             identity_mismatch: false,
-            read_only,
-            writable,
+            read_only: mode.read_only,
+            writable: mode.writable,
             sw_id: SW_ID,
         };
         dev.dev_idx = dev.find_device()?.ok_or_else(|| {
@@ -437,7 +523,9 @@ impl Hidpp {
         dev.f_name = dev.feature(F_DEVICE_NAME)?;
         dev.f_battery = dev.feature(F_BATTERY_LEVEL_STATUS)?;
         dev.f_dpi = dev.feature(F_ADJUSTABLE_DPI)?;
-        dev.f_onboard = dev.feature(F_ONBOARD_PROFILES)?;
+        if dev.runtime.is_none() {
+            dev.f_onboard = dev.feature(F_ONBOARD_PROFILES)?;
+        }
         // 身份锚点要在读名称、定布局**之前**取：名称和布局是型号相关的，
         // 只在这之后才记编号的话，接收器在中间换配另一只鼠标就会留下
         // “旧设备的布局 + 新设备的编号”这种组合，后续复核只比编号就再也
@@ -462,6 +550,11 @@ impl Hidpp {
         }
         if let Some(fi) = dev.f_name {
             dev.name = dev.read_name(fi)?;
+        }
+        if let Some(runtime) = dev.runtime {
+            if !runtime.supports_name(&dev.name) {
+                return Err(ReadFailure::Failed("设备型号与运行态配置不匹配".into()));
+            }
         }
         // 只有布局存在、型号名匹配、扇区大小一致，并且真的找到了一个
         // 启用的 profile 扇区，才允许写板载配置。`None`（未验证布局）
@@ -497,7 +590,7 @@ impl Hidpp {
             // 只读会话（厂商回退）只展示读到的值。
             dev.limits.dpi = (GENERIC_DPI_MIN, GENERIC_DPI_MAX);
             if dev.f_onboard.is_some() {
-                let policy = if writable {
+                let policy = if mode.writable {
                     "已限制为仅修改当前 DPI"
                 } else {
                     "当前会话只读取，不写入"
@@ -514,6 +607,9 @@ impl Hidpp {
                     ),
                 );
             }
+        }
+        if dev.runtime.is_some() {
+            dev.discover_runtime()?;
         }
         // 名称与布局都读完了：用同一个实例编号再核对一次，确认这中间没有
         // 换配过设备。
@@ -586,7 +682,12 @@ impl Hidpp {
             // SW_ID 是请求方自己的编号：接收器上可能同时有别家软件在说话，
             // 用它再把别人的应答挡掉一层。`zeroed_reply_swid` 的型号（G304）
             // 实测应答 swid 被清零，沿用 `match_swid=false` 的兼容策略。
-            let short = buf.len() < need;
+            let complete_runtime = self.runtime.is_none()
+                || matches!(
+                    (buf.first(), buf.len()),
+                    (Some(0x10), 7) | (Some(0x11), REPORT_LEN)
+                );
+            let short = buf.len() < need || !complete_runtime;
             let same_device = buf.get(1) == frame.get(1);
             let is_error = buf.get(2) == Some(&0xFF);
             // 截断的错误帧只有半个头部：错误码还没到，不能当成设备已经
@@ -600,7 +701,8 @@ impl Hidpp {
                 && buf.get(4).map(|b| b & 0xF0) == Some(frame[3] & 0xF0)
                 && (!self.match_swid || buf.get(4).map(|b| b & 0x0F) == Some(frame[3] & 0x0F));
             let accept = same_device
-                && (error_echoes || (!is_error && same_feature && same_func && same_sw && !short));
+                && ((error_echoes && complete_runtime)
+                    || (!is_error && same_feature && same_func && same_sw && !short));
             // 在过滤前记录并标注结果：短帧、迟到帧和错误帧本身就是排查
             // “设备没反应/值不对”的证据，只留最终接受的应答会丢掉现场。
             let outcome = if !same_device {
@@ -687,7 +789,11 @@ impl Hidpp {
     /// 继续扫下一个；通道本身故障必须上报。统一压成 `NoResponse` 会让
     /// 严格发送失败看起来像鼠标休眠，诊断也会误报 unknown。
     fn find_device(&mut self) -> Result<Option<u8>, ReadFailure> {
-        for idx in 1..=6u8 {
+        let indices = self
+            .runtime
+            .map(|spec| spec.device_index..=spec.device_index)
+            .unwrap_or(1..=6u8);
+        for idx in indices {
             self.dev_idx = idx;
             // A sleeping mouse simply never answers, so pings stay short: six
             // silent indices must not stall the reconnect for seconds.
@@ -984,6 +1090,9 @@ impl Hidpp {
         self.save_error = None;
         self.limits.dpi = (GENERIC_DPI_MIN, GENERIC_DPI_MAX);
         self.unit_id = None;
+        self.runtime_dpi = None;
+        self.f_report_rate = None;
+        self.runtime_rates.clear();
     }
 
     /// 后台周期读取前的身份复核：没有待补写时沿用缓存；有待补写时必须
@@ -996,12 +1105,85 @@ impl Hidpp {
     fn read_dpi(&mut self, feature: u8) -> Result<u16, ReadFailure> {
         // DPI 在高字节，至少要 7 字节才能解析；更短的帧继续等，不当成结果。
         let r = self
-            .call_within_need(feature, 2, &[0], 7, TIMEOUT_MS)?
+            .call_within_need(
+                feature,
+                2,
+                &[0],
+                if self.runtime.is_some() {
+                    REPORT_LEN
+                } else {
+                    7
+                },
+                TIMEOUT_MS,
+            )?
             .ok_or_else(|| ReadFailure::NoResponse("读取 DPI 超时".into()))?;
         if r.len() < 7 {
             return Err(ReadFailure::Failed("DPI 应答过短".into()));
         }
-        Ok(u16::from_be_bytes([r[5], r[6]]))
+        let dpi = u16::from_be_bytes([r[5], r[6]]);
+        if self.runtime.is_some() {
+            let range = self
+                .runtime_dpi
+                .as_ref()
+                .ok_or_else(|| ReadFailure::Failed("尚未获得传感器 DPI 范围".into()))?;
+            return range.parse_current(&r, 0);
+        }
+        Ok(dpi)
+    }
+
+    /// 读取型号实际声明的范围和回报率，不为未验证设备填入猜测值。
+    fn discover_runtime(&mut self) -> Result<(), ReadFailure> {
+        self.limits.dpi = (0, 0);
+        if let Some(fi) = self.f_dpi {
+            let count = self
+                .call_within_need(fi, 0, &[], 7, TIMEOUT_MS)?
+                .ok_or_else(|| ReadFailure::NoResponse("读取传感器数量超时".into()))?;
+            if parse_sensor_count(&count)? > 0 {
+                let reply = self
+                    .call_within_need(fi, 1, &[0], REPORT_LEN, TIMEOUT_MS)?
+                    .ok_or_else(|| ReadFailure::NoResponse("读取 DPI 范围超时".into()))?;
+                let range = DpiRange::parse(&reply, 0)?;
+                self.limits.dpi = (range.min, range.max);
+                self.runtime_dpi = Some(range);
+            } else {
+                self.f_dpi = None;
+            }
+        }
+        self.f_report_rate = self.feature(F_REPORT_RATE)?;
+        if let Some(fi) = self.f_report_rate {
+            let reply = self
+                .call_within_need(fi, 0, &[], 7, TIMEOUT_MS)?
+                .ok_or_else(|| ReadFailure::NoResponse("读取回报率支持列表超时".into()))?;
+            self.runtime_rates = parse_report_rates(&reply)?;
+        }
+        Ok(())
+    }
+
+    /// 运行态快照没有板载档位；读取失败向上传递，不能返回默认值冒充成功。
+    fn read_runtime_snapshot(&mut self) -> Result<Snapshot, ReadFailure> {
+        let dpi_current = match self.f_dpi {
+            Some(fi) => Some(self.read_dpi(fi)?),
+            None => None,
+        };
+        let polling_hz = match self.f_report_rate {
+            Some(fi) => {
+                let reply = self
+                    .call_within_need(fi, 1, &[0], 7, TIMEOUT_MS)?
+                    .ok_or_else(|| ReadFailure::NoResponse("读取当前回报率超时".into()))?;
+                parse_current_report_rate(&reply, &self.runtime_rates)?
+            }
+            None => 0,
+        };
+        Ok(Snapshot {
+            model: self.name.clone(),
+            unit_id: self.unit_id.clone(),
+            caps: self.current_caps(),
+            dpi_current,
+            dpi_min: self.limits.dpi.0,
+            dpi_max: self.limits.dpi.1,
+            polling_hz,
+            ..Snapshot::default()
+        })
     }
 
     // ---- onboard profiles -------------------------------------------------
@@ -1034,6 +1216,12 @@ impl Hidpp {
         fi: u8,
         sector: u16,
     ) -> Result<Vec<u8>, ReadFailure> {
+        if layout.read_chunk != REPORT_LEN - 4
+            || layout.tail_overlap >= REPORT_LEN - 4
+            || layout.sector_len > u16::MAX as usize
+        {
+            return Err(ReadFailure::Failed("配置扇区布局超出协议范围".into()));
+        }
         let mut out = Vec::with_capacity(layout.sector_len);
         let deadline = self.clock.now() + Duration::from_millis(SECTOR_BUDGET_MS);
         for off in sector_read_offsets(layout) {
@@ -1069,7 +1257,9 @@ impl Hidpp {
                     .ok_or_else(|| ReadFailure::Failed(short.into()))?,
             );
         }
-        debug_assert_eq!(out.len(), layout.sector_len);
+        if out.len() != layout.sector_len {
+            return Err(ReadFailure::Failed("配置扇区长度与布局不一致".into()));
+        }
         Ok(out)
     }
 
@@ -1110,8 +1300,12 @@ impl Hidpp {
         data: &[u8],
     ) -> Result<(), WriteError> {
         let n = data.len();
-        if n == 0 {
-            return Err(WriteError::Rejected("扇区数据为空".into()));
+        if n != layout.sector_len
+            || n == 0
+            || n > u16::MAX as usize
+            || layout.write_chunk != REPORT_LEN - 4
+        {
+            return Err(WriteError::Rejected("配置扇区长度或写入块大小非法".into()));
         }
         let start = [hi(sector), lo(sector), 0, 0, hi(n as u16), lo(n as u16)];
         // startWrite 还没写任何数据块：只有发送阶段明确失败或设备回错误帧
@@ -1141,12 +1335,18 @@ impl Hidpp {
         }
     }
 
+    /// 校验完整配置后再更新缓存，坏读数不能替换上一份可信配置。
     fn load_profile(&mut self, layout: &HidppLayout) -> Result<(), ReadFailure> {
         let (fi, sector) = match (self.f_onboard, self.profile_sector) {
             (Some(fi), Some(s)) => (fi, s),
             _ => return Err(ReadFailure::Failed("设备没有板载配置".into())),
         };
         let data = self.read_sector(layout, fi, sector)?;
+        if !sector_crc_valid(&data) {
+            return Err(ReadFailure::Failed(
+                "配置扇区 CRC 校验失败，未更新配置".into(),
+            ));
+        }
         let profile = parse_profile(&data, layout);
         self.default_index = profile.default_index;
         self.polling_hz = profile.polling_hz;
@@ -1485,7 +1685,25 @@ impl Hidpp {
     }
 
     fn current_caps(&self) -> Caps {
-        let caps = caps_for(self.caps, self.f_dpi.is_some(), self.f_battery.is_some());
+        let has_profile =
+            self.layout.is_some() && self.f_onboard.is_some() && self.profile_sector.is_some();
+        let mut caps = caps_for(
+            self.caps,
+            self.f_dpi.is_some(),
+            self.f_battery.is_some(),
+            has_profile,
+        );
+        if self.runtime.is_some() {
+            if self.runtime_dpi.is_none() {
+                caps.dpi = Access::NONE;
+            }
+            if self.f_report_rate.is_some() && !self.runtime_rates.is_empty() {
+                caps.polling = Access {
+                    read: self.caps.polling.read,
+                    write: false,
+                };
+            }
+        }
         // 未验证型号一律只读：这份结果同时驱动界面控件与写入校验，不能只
         // 在一处生效。
         if self.writable {
@@ -1545,7 +1763,7 @@ fn error_message(reply: &[u8]) -> String {
 /// 扇区读取的起始偏移：从 0 开始每 `read_chunk` 字节一次，再补一次尾读。
 /// G304 拒绝从 240 起读，尾部 15 字节靠与上一块重叠一个字节取回。
 fn sector_read_offsets(layout: &HidppLayout) -> impl Iterator<Item = usize> {
-    (0..=layout.tail_read_at)
+    (0..layout.tail_read_at)
         .step_by(layout.read_chunk)
         .chain(std::iter::once(layout.tail_read_at))
 }
@@ -1626,7 +1844,9 @@ fn lo(v: u16) -> u8 {
 /// 扇区最后两字节（大端）必须覆盖前面的全部内容。读回的数据用这个判定，
 /// 写回前不通过就不碰设备。
 fn sector_crc_valid(data: &[u8]) -> bool {
-    let crc_at = data.len() - 2;
+    let Some(crc_at) = data.len().checked_sub(2) else {
+        return false;
+    };
     data[crc_at..] == crc16(&data[..crc_at]).to_be_bytes()
 }
 
@@ -1658,6 +1878,9 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Read
             "接收器上的设备已更换，请重新插拔接收器".into(),
         ));
     }
+    if dev.runtime.is_some() {
+        return dev.read_runtime_snapshot();
+    }
     let caps = dev.current_caps();
     if let Some(layout) = dev.layout {
         dev.load_profile(layout)?;
@@ -1667,7 +1890,7 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Read
         None => None,
     };
     let current = live.unwrap_or_else(|| *dev.stages.first().unwrap_or(&0));
-    let stages = if dev.stages.is_empty() {
+    let stages = if dev.layout.is_none() || dev.stages.is_empty() {
         vec![current]
     } else {
         dev.stages.clone()
@@ -1696,7 +1919,7 @@ fn read_snapshot(dev: &mut Hidpp, prefer_pending: bool) -> Result<Snapshot, Read
         model: dev.name.clone(),
         unit_id: dev.unit_id.clone(),
         caps,
-        polling_hz: dev.polling_hz,
+        polling_hz: if caps.polling.read { dev.polling_hz } else { 0 },
         lod: 0,
         motion: false,
         stage_count: stages.len() as u8,
@@ -1751,7 +1974,7 @@ impl Driver for Hidpp {
             return Ok(None);
         };
         // [level%, levelStatus, chargingStatus, externalPower]
-        Ok(r.get(4).copied().map(|v| v.min(100)))
+        Ok(r.get(4).copied().filter(|&v| v <= 100))
     }
 
     fn apply(&mut self, cmd: Cmd, snap: &mut Snapshot) -> Result<WriteOutcome, WriteError> {
@@ -2132,31 +2355,101 @@ mod tests {
     /// 一个写了也没效果的编辑框。
     #[test]
     fn caps_follow_feature_discovery() {
-        let none = caps_for(Caps::default(), false, false);
+        let none = caps_for(Caps::default(), false, false, false);
         assert!(!none.dpi.write);
         assert!(!none.dpi_stages.write);
         assert!(!none.polling.write);
         assert!(!none.has_sensor_settings());
         assert!(!none.battery.read);
 
-        let dpi_only = caps_for(Caps::MOUSE_DPI, true, true);
+        let dpi_only = caps_for(Caps::MOUSE_DPI, true, true, false);
         assert!(dpi_only.dpi.write);
         assert!(!dpi_only.dpi_stages.write);
         assert!(!dpi_only.polling.write);
         assert!(dpi_only.battery.read);
 
-        let full = caps_for(Caps::MOUSE_STAGES, true, true);
+        let full = caps_for(Caps::MOUSE_STAGES, true, true, true);
         assert_eq!(full, Caps::MOUSE_STAGES);
         assert!(full.battery.read);
 
-        let no_battery = caps_for(Caps::MOUSE_STAGES, true, false);
+        let no_battery = caps_for(Caps::MOUSE_STAGES, true, false, true);
         assert!(no_battery.dpi_stages.write);
         assert!(!no_battery.battery.read);
 
-        let no_dpi = caps_for(Caps::MOUSE_STAGES, false, true);
+        let no_dpi = caps_for(Caps::MOUSE_STAGES, false, true, true);
         assert!(!no_dpi.dpi.write);
         assert!(!no_dpi.dpi_stages.write);
         assert!(no_dpi.polling.write);
+    }
+
+    /// 特性还在但板载布局失效时，不再承诺档位和回报率。
+    #[test]
+    fn profile_capabilities_require_a_verified_layout_and_sector() {
+        for missing in 0..3 {
+            let (io, _) = FakeIo::new(fake_sector(), 800);
+            let mut dev = test_hidpp(io);
+            dev.f_battery = Some(5);
+            match missing {
+                0 => dev.layout = None,
+                1 => dev.f_onboard = None,
+                _ => dev.profile_sector = None,
+            }
+            let caps = dev.current_caps();
+            assert!(caps.dpi.write);
+            assert!(caps.battery.read);
+            assert_eq!(caps.dpi_stages, Access::NONE);
+            assert_eq!(caps.polling, Access::NONE);
+        }
+    }
+
+    /// 取消布局后，旧缓存不能继续伪装成当前型号的档位和回报率。
+    #[test]
+    fn layout_downgrade_reports_only_live_dpi() {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        dev.layout = None;
+        let mut snap = dev.read_only_snapshot().unwrap();
+        assert_eq!(snap.dpi, vec![800]);
+        assert_eq!(snap.polling_hz, 0);
+        assert_eq!(snap.caps.polling, Access::NONE);
+        let before = state.lock().unwrap().sent.len();
+        assert!(matches!(
+            dev.apply(Cmd::Polling(500), &mut snap),
+            Err(WriteError::Rejected(_))
+        ));
+        assert_eq!(state.lock().unwrap().sent.len(), before);
+    }
+
+    /// 损坏的读取不更新缓存，下一次正常读取仍能恢复。
+    #[test]
+    fn corrupt_profile_read_keeps_the_last_valid_configuration() {
+        let mut sector = fake_sector();
+        sector[g304().report_rate_at] = 4;
+        stamp_crc(&mut sector);
+        let (io, state) = FakeIo::new(sector.clone(), 800);
+        let mut dev = test_hidpp(io);
+        let before = dev.stages.clone();
+        state.lock().unwrap().sector[g304().sector_len - 1] ^= 0xFF;
+        assert!(matches!(
+            dev.load_profile(g304()),
+            Err(ReadFailure::Failed(_))
+        ));
+        assert_eq!(dev.stages, before);
+        assert_eq!(dev.polling_hz, 1000);
+        state.lock().unwrap().sector = sector;
+        dev.load_profile(g304()).unwrap();
+        assert_eq!(dev.polling_hz, 250);
+        assert_eq!(state.lock().unwrap().sector_writes, 0);
+    }
+
+    /// 空条件不能把任何接收器配对型号确认成已验证布局。
+    #[test]
+    fn empty_layout_identity_never_matches_a_device() {
+        let mut layout = *g304();
+        for name in ["", "   "] {
+            layout.name_contains = name;
+            assert!(!layout.supports_name("G304"));
+        }
     }
 
     /// 写帧判定：功能号高半字节 ≥ 6 是写。0–5 的读命令必须放过，边界 5/6
@@ -2260,6 +2553,19 @@ mod tests {
         assert_eq!(
             head.len() * g304().read_chunk + (REPORT_LEN - 4 - g304().tail_overlap),
             g304().sector_len
+        );
+    }
+
+    /// 对齐的尾读只执行一次，避免重复拼接末块。
+    #[test]
+    fn aligned_sector_tail_is_read_once() {
+        let mut layout = *g304();
+        layout.sector_len = 256;
+        layout.tail_read_at = 240;
+        layout.tail_overlap = 0;
+        assert_eq!(
+            sector_read_offsets(&layout).collect::<Vec<_>>(),
+            (0..256).step_by(16).collect::<Vec<_>>()
         );
     }
 
@@ -2515,6 +2821,10 @@ mod tests {
             f_battery: None,
             f_dpi: Some(3),
             f_onboard: Some(7),
+            runtime: None,
+            runtime_dpi: None,
+            f_report_rate: None,
+            runtime_rates: Vec::new(),
             profile_sector: Some(1),
             layout: Some(g304()),
             limits: g304_spec().limits,
@@ -3464,6 +3774,28 @@ mod tests {
         log.assert_read_only(g304_spec().protocol);
     }
 
+    /// 非百分比字节不能被夹成满电，正常边界值保持原样。
+    #[test]
+    fn invalid_battery_percentage_is_unknown_in_both_read_paths() {
+        for read_only in [false, true] {
+            for level in [0, 100, 101, 255] {
+                let mut frame = vec![0; REPORT_LEN];
+                frame[..5].copy_from_slice(&[0x11, 1, 5, 0, level]);
+                let (io, sends) = ScriptIo::script(vec![Some(frame)]);
+                let mut dev = hidpp_with(io);
+                dev.f_battery = Some(5);
+                let battery = if read_only {
+                    dev.read_only_battery()
+                } else {
+                    dev.battery()
+                }
+                .unwrap();
+                assert_eq!(battery, (level <= 100).then_some(level));
+                assert_eq!(*sends.lock().unwrap(), 1);
+            }
+        }
+    }
+
     /// 回放完整只读诊断会话：打开、身份复核、设备名、两块扇区、当前 DPI
     /// 和电量；全程没有写入功能，快照能给出配对型号与运行态 DPI。
     /// 诊断报告里的 `trace` 段就靠这里：每次协议交换必须留下一条请求和
@@ -3545,6 +3877,253 @@ mod tests {
         log.assert_read_only(g304_spec().protocol);
     }
 
+    /// 固定合成会话用于逐字节验证，不能计入真机证据。
+    fn gpw_fixture() -> serde_json::Value {
+        serde_json::from_str(include_str!(
+            "../../tests/fixtures/hidpp/gpw/wired/read_session.json"
+        ))
+        .unwrap()
+    }
+
+    /// 打开与实际注册项相同的运行态策略，桌面和诊断都不可写。
+    fn gpw_open(
+        transport: crate::driver::replay::ReplayTransport,
+        read_only: bool,
+    ) -> Result<Hidpp, ReadFailure> {
+        let spec = crate::driver::profile(0x046D, 0xC088)
+            .unwrap()
+            .driver
+            .unwrap();
+        let crate::driver::Layout::HidppRuntime(runtime) = spec.protocol.layout() else {
+            panic!("GPW 必须使用运行态配置")
+        };
+        let clock = transport.clock();
+        Hidpp::with_transport_mode(
+            Box::new(transport),
+            clock,
+            None,
+            spec.limits,
+            spec.caps,
+            SessionMode {
+                read_only,
+                writable: spec.writable,
+                runtime: Some(runtime),
+            },
+        )
+    }
+
+    /// 功能编号来自这份合成会话；同时检查运行态写和板载访问都未发生。
+    fn assert_gpw_reads_only(log: &crate::driver::replay::ReplayLog) {
+        for frame in log.sent() {
+            assert_eq!(frame.len(), REPORT_LEN);
+            assert_eq!(frame[1], 1, "只访问明确声明的有线设备索引");
+            let function = frame[3] >> 4;
+            let read = match frame[2] {
+                0 => frame[4..6] != [0x81, 0x00],
+                1 => function <= 1,
+                2 => function == 0,
+                3 => function <= 2,
+                4 => function <= 1,
+                _ => false,
+            };
+            assert!(read, "不允许运行态写入或板载访问：{frame:02X?}");
+        }
+    }
+
+    /// GUI 和诊断复用同一条读取路径，范围来自设备，运行态不伪造档位。
+    #[test]
+    fn gpw_replay_reads_runtime_fields_without_writing() {
+        for read_only in [false, true] {
+            let (transport, log) =
+                crate::driver::replay::ReplayTransport::from_json(&gpw_fixture().to_string());
+            let expected = transport.expected_requests();
+            let mut dev = gpw_open(transport, read_only).unwrap();
+            let mut snap = dev.read_only_snapshot().unwrap();
+            assert_eq!(snap.dpi_current, Some(800));
+            assert_eq!((snap.dpi_min, snap.dpi_max), (100, 25600));
+            assert_eq!(dev.runtime_dpi.as_ref().unwrap().step, Some(50));
+            assert_eq!(snap.polling_hz, 250);
+            assert!(snap.dpi.is_empty());
+            assert_eq!(snap.stage_count, 0);
+            assert_eq!(snap.caps.dpi_stages, Access::NONE);
+            assert!(snap.caps.dpi.read && snap.caps.polling.read);
+            assert!(!snap.caps.dpi.write && !snap.caps.polling.write);
+            assert_eq!(dev.read_only_battery().unwrap(), Some(70));
+            assert_eq!(log.sent().len(), expected);
+            let before = log.sent().len();
+            for cmd in [Cmd::Dpi(0, 900), Cmd::Polling(500), Cmd::Activate(0)] {
+                assert!(matches!(
+                    dev.apply(cmd, &mut snap),
+                    Err(WriteError::Rejected(_))
+                ));
+            }
+            let _ = dev.flush();
+            assert_eq!(log.sent().len(), before, "被拒绝的操作与退出不能触碰设备");
+            assert_gpw_reads_only(&log);
+        }
+    }
+
+    /// 修改合成应答时仍保留原来的请求，便于验证异常读取的结论。
+    fn gpw_response(
+        fixture: &mut serde_json::Value,
+        exchange: usize,
+        update: impl FnOnce(&mut Vec<String>),
+    ) {
+        let reply = fixture["exchanges"][exchange]["responses"][0]
+            .as_str()
+            .unwrap();
+        let mut bytes: Vec<String> = reply.split_whitespace().map(str::to_string).collect();
+        update(&mut bytes);
+        fixture["exchanges"][exchange]["responses"][0] = serde_json::json!(bytes.join(" "));
+    }
+
+    /// 一次异常字段读取不能被包装成成功值或触发修复写入。
+    #[test]
+    fn gpw_replay_rejects_invalid_sensor_and_report_interval() {
+        for exchange in [19, 20] {
+            let mut fixture = gpw_fixture();
+            gpw_response(&mut fixture, exchange, |bytes| {
+                bytes[4] = if exchange == 19 { "01" } else { "03" }.into()
+            });
+            let (transport, log) =
+                crate::driver::replay::ReplayTransport::from_json(&fixture.to_string());
+            let mut dev = gpw_open(transport, true).unwrap();
+            assert!(matches!(
+                dev.read_only_snapshot(),
+                Err(ReadFailure::Failed(_))
+            ));
+            assert_gpw_reads_only(&log);
+        }
+    }
+
+    /// 范围或型号不匹配时停止初始化，不能沿用 G304 范围继续读取。
+    #[test]
+    fn gpw_replay_rejects_another_model_or_sensor_range() {
+        for exchange in [6, 11] {
+            let mut fixture = gpw_fixture();
+            gpw_response(&mut fixture, exchange, |bytes| {
+                bytes[4] = if exchange == 6 { "58" } else { "01" }.into()
+            });
+            let (transport, log) =
+                crate::driver::replay::ReplayTransport::from_json(&fixture.to_string());
+            assert!(matches!(
+                gpw_open(transport, true),
+                Err(ReadFailure::Failed(_))
+            ));
+            assert_gpw_reads_only(&log);
+        }
+    }
+
+    /// 不回包与残片分别上报未知和失败，残片后完整报告仍能采用。
+    #[test]
+    fn gpw_sensor_discovery_distinguishes_timeout_and_short_reports() {
+        for mode in 0..3 {
+            let mut fixture = gpw_fixture();
+            let full = fixture["exchanges"][10]["responses"][0]
+                .as_str()
+                .unwrap()
+                .to_owned();
+            let short = full
+                .split_whitespace()
+                .take(5)
+                .collect::<Vec<_>>()
+                .join(" ");
+            fixture["exchanges"][10]["responses"] = match mode {
+                0 => serde_json::json!([]),
+                1 => serde_json::json!([short]),
+                _ => serde_json::json!([short, full]),
+            };
+            let (transport, log) =
+                crate::driver::replay::ReplayTransport::from_json(&fixture.to_string());
+            let opened = gpw_open(transport, true);
+            match mode {
+                0 => assert!(matches!(opened, Err(ReadFailure::NoResponse(_)))),
+                1 => assert!(matches!(opened, Err(ReadFailure::Failed(_)))),
+                _ => assert!(opened.is_ok()),
+            }
+            assert_gpw_reads_only(&log);
+        }
+    }
+
+    /// 移除未声明的功能并重排请求编号，模拟明确不支持而不是通信超时。
+    fn gpw_fixture_without_optional_features() -> serde_json::Value {
+        let mut fixture = gpw_fixture();
+        let exchanges = fixture["exchanges"].as_array_mut().unwrap();
+        exchanges.retain(|exchange| {
+            let feature = exchange["request"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .nth(2)
+                .unwrap();
+            feature != "03" && feature != "04"
+        });
+        for (i, exchange) in exchanges.iter_mut().enumerate() {
+            let mut request: Vec<String> = exchange["request"]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            let swid = (i + 10) % 15 + 1;
+            let function = u8::from_str_radix(&request[3], 16).unwrap() & 0xF0;
+            request[3] = format!("{:02X}", function | swid as u8);
+            let missing = request[2] == "00"
+                && matches!(
+                    (request[4].as_str(), request[5].as_str()),
+                    ("22", "01") | ("80", "60")
+                );
+            let mut reply: Vec<String> = exchange["responses"][0]
+                .as_str()
+                .unwrap()
+                .split_whitespace()
+                .map(str::to_string)
+                .collect();
+            reply[3] = request[3].clone();
+            if missing {
+                reply[4] = "00".into();
+            }
+            exchange["request"] = serde_json::json!(request.join(" "));
+            exchange["responses"][0] = serde_json::json!(reply.join(" "));
+        }
+        fixture
+    }
+
+    /// 缺少 DPI 或回报率特性不影响已声明的电量，不补默认范围或 1000Hz。
+    #[test]
+    fn gpw_replay_hides_features_the_device_does_not_declare() {
+        let (transport, log) = crate::driver::replay::ReplayTransport::from_json(
+            &gpw_fixture_without_optional_features().to_string(),
+        );
+        let expected = transport.expected_requests();
+        let mut dev = gpw_open(transport, true).unwrap();
+        let snap = dev.read_only_snapshot().unwrap();
+        assert_eq!(snap.caps.dpi, Access::NONE);
+        assert_eq!(snap.caps.polling, Access::NONE);
+        assert_eq!(snap.dpi_current, None);
+        assert_eq!((snap.dpi_min, snap.dpi_max, snap.polling_hz), (0, 0, 0));
+        assert_eq!(dev.read_only_battery().unwrap(), Some(70));
+        assert_eq!(log.sent().len(), expected);
+        assert_gpw_reads_only(&log);
+    }
+
+    /// 身份变更必须清掉运行态范围与能力，旧会话不再发送任何查询。
+    #[test]
+    fn gpw_identity_change_invalidates_runtime_configuration() {
+        let (transport, log) =
+            crate::driver::replay::ReplayTransport::from_json(&gpw_fixture().to_string());
+        let mut dev = gpw_open(transport, true).unwrap();
+        let before = log.sent().len();
+        dev.on_identity_changed("另一台设备");
+        assert!(matches!(
+            dev.read_only_snapshot(),
+            Err(ReadFailure::Failed(_))
+        ));
+        assert!(dev.runtime_dpi.is_none() && dev.runtime_rates.is_empty());
+        assert_eq!(log.sent().len(), before);
+        assert_gpw_reads_only(&log);
+    }
+
     /// 只读诊断入口不得触发补偿写入：即使驱动里还有未落盘档位和未恢复
     /// DPI，`read_only_snapshot` / `read_only_battery` 也一个写命令都不发。
     #[test]
@@ -3575,7 +4154,7 @@ mod tests {
 
         let caps = dev.current_caps();
         // 读能力必须与验证等级无关：降级只清写入位。
-        let expected = caps_for(dev.caps, dev.f_dpi.is_some(), dev.f_battery.is_some());
+        let expected = caps_for(dev.caps, dev.f_dpi.is_some(), dev.f_battery.is_some(), true);
         assert_eq!(caps.dpi.read, expected.dpi.read);
         assert_eq!(caps.battery.read, expected.battery.read);
         assert!(caps.dpi.read, "未验证型号仍要显示当前 DPI");

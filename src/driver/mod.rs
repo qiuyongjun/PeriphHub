@@ -22,7 +22,7 @@ mod transport;
 
 use std::time::Instant;
 
-pub use hidpp::{Hidpp, HidppLayout};
+pub use hidpp::{Hidpp, HidppLayout, HidppRuntime};
 pub use rapoo::{Rapoo, RapooLayout};
 pub use registry::{
     fallback, fallbacks, profile, profiles, DeviceProfile, VendorFallback, Verification,
@@ -471,6 +471,8 @@ pub enum Layout {
     Rapoo(&'static RapooLayout),
     /// HID++：板载扇区布局；`None` 表示未验证，只走特性发现。
     Hidpp(Option<&'static HidppLayout>),
+    /// HID++：精确型号的运行态只读配置，与通用回退和板载布局分开。
+    HidppRuntime(&'static HidppRuntime),
 }
 
 impl Layout {
@@ -481,7 +483,7 @@ impl Layout {
     pub fn family(self) -> &'static str {
         match self {
             Layout::Rapoo(_) => "rapoo",
-            Layout::Hidpp(_) => "hidpp",
+            Layout::Hidpp(_) | Layout::HidppRuntime(_) => "hidpp",
         }
     }
 }
@@ -559,12 +561,15 @@ fn open_hidpp(
     caps: Caps,
     writable: bool,
 ) -> Result<Box<dyn Driver>, String> {
-    let Layout::Hidpp(layout) = layout else {
-        return Err("布局与协议族不匹配：hidpp 需要板载扇区布局".into());
-    };
-    Ok(Box::new(Hidpp::with_policy(
-        path, layout, limits, caps, writable,
-    )?))
+    match layout {
+        Layout::Hidpp(layout) => Ok(Box::new(Hidpp::with_policy(
+            path, layout, limits, caps, writable,
+        )?)),
+        Layout::HidppRuntime(runtime) => Ok(Box::new(Hidpp::with_runtime_policy(
+            path, runtime, limits, caps, writable,
+        )?)),
+        _ => Err("布局与协议族不匹配：hidpp 需要板载布局或运行态配置".into()),
+    }
 }
 
 /// 协议族表：新增协议族只改这里，不需要在别处再列一遍所有协议。
@@ -872,6 +877,28 @@ mod tests {
         let err = Protocol::new(hidpp, vt1).expect_err("跨族布局必须被拒绝");
         assert!(err.contains("rapoo"), "{err}");
         assert!(err.contains("hidpp"), "{err}");
+    }
+
+    /// 运行态配置仍属于 HID++，与板载布局及通用回退保持不同的会话身份。
+    #[test]
+    fn hidpp_runtime_is_distinct_from_profile_and_fallback_layouts() {
+        static FIRST: HidppRuntime = HidppRuntime {
+            name_contains: "pro wireless",
+            device_index: 1,
+        };
+        static SECOND: HidppRuntime = HidppRuntime {
+            name_contains: "pro wireless",
+            device_index: 2,
+        };
+        let hidpp = family("hidpp").expect("HID++ 协议族");
+        let runtime = Protocol::new(hidpp, Layout::HidppRuntime(&FIRST)).unwrap();
+        assert_eq!(runtime.name(), "hidpp");
+        assert_ne!(runtime, Protocol::new(hidpp, Layout::Hidpp(None)).unwrap());
+        assert_ne!(
+            runtime,
+            Protocol::new(hidpp, Layout::HidppRuntime(&SECOND)).unwrap()
+        );
+        assert!(Protocol::new(family("rapoo").unwrap(), runtime.layout()).is_err());
     }
 
     /// Stages are separate fields: editing stage 2 must not swallow a pending

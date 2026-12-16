@@ -25,6 +25,7 @@ use super::{
 /// 3：布局改成命名表（`[[rapoo_layout]]` / `[[hidpp_layout]]`），接收器与
 ///    插线两条注册项引用同一份，雷柏布局也不再是 Rust 常量。
 const SCHEMA: u32 = 3;
+const HIDPP_PAYLOAD_LEN: usize = 16;
 
 /// 编译期嵌入的注册表；改这里也要同步 `docs/devices.md`。
 const DEVICES_TOML: &str = include_str!("devices.toml");
@@ -215,6 +216,8 @@ struct File {
     rapoo_layouts: Vec<RapooLayoutEntry>,
     #[serde(default, rename = "hidpp_layout")]
     hidpp_layouts: Vec<HidppLayoutEntry>,
+    #[serde(default, rename = "hidpp_runtime")]
+    hidpp_runtimes: Vec<HidppRuntimeEntry>,
     #[serde(default)]
     device: Vec<DeviceEntry>,
     #[serde(default)]
@@ -301,6 +304,15 @@ struct HidppLayoutEntry {
     zeroed_reply_swid: bool,
 }
 
+/// 精确型号的 HID++ 运行态查询条件，不包含板载扇区偏移。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct HidppRuntimeEntry {
+    name: String,
+    name_contains: String,
+    device_index: u8,
+}
+
 /// 能力位的数据写法：只认 `"r"` / `"rw"`，缺省表示没有这项能力。
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -377,6 +389,16 @@ fn parse(text: &str) -> Result<Registry, String> {
             return Err(format!("布局名 {name:?} 重复"));
         }
     }
+    for (i, entry) in file.hidpp_runtimes.iter().enumerate() {
+        let name = entry.name.trim();
+        if name.is_empty() {
+            return Err(format!("第 {} 条 hidpp_runtime：name 不能为空", i + 1));
+        }
+        let built = hidpp_runtime(entry).map_err(|e| format!("hidpp_runtime {name:?}：{e}"))?;
+        if layouts.insert(name, Layout::HidppRuntime(built)).is_some() {
+            return Err(format!("布局名 {name:?} 重复"));
+        }
+    }
 
     let mut devices = Vec::with_capacity(file.device.len());
     let mut seen: BTreeSet<(u16, u16)> = BTreeSet::new();
@@ -430,6 +452,12 @@ fn build_device(
     let driver = match &entry.protocol {
         Some(name) => {
             let protocol = resolve_layout(name, entry.layout.as_deref(), layouts)?;
+            if matches!(protocol.layout(), Layout::HidppRuntime(_)) && evidence.allows_writes() {
+                return Err(format!(
+                    "运行态 HID++ 配置本批仅支持只读，不能使用 {}",
+                    evidence.label()
+                ));
+            }
             // caps 先于 limits：范围是否可省略由能力位决定。
             let caps = entry
                 .caps
@@ -469,6 +497,13 @@ fn build_device(
                 "evidence = {} 表示可以写入，必须引用已验证的布局（hidpp 不能用 none）",
                 evidence.label()
             ));
+        }
+        if let Some(Layout::Hidpp(Some(layout))) = driver.map(|spec| spec.protocol.layout()) {
+            if layout.name_contains.is_empty() {
+                return Err(
+                    "可写 HID++ 布局必须提供非空 name_contains，不能仅凭接收器身份开放写入".into(),
+                );
+            }
         }
     }
 
@@ -575,7 +610,7 @@ fn resolve_layout(
         })?,
         Some(name) => {
             let found = *layouts.get(name).ok_or_else(|| {
-                format!("布局 {name:?} 不存在；先写一条 [[rapoo_layout]] 或 [[hidpp_layout]]")
+                format!("布局 {name:?} 不存在；先写一条 [[rapoo_layout]]、[[hidpp_layout]] 或 [[hidpp_runtime]]")
             })?;
             if found.family() != family.name {
                 return Err(format!(
@@ -587,6 +622,21 @@ fn resolve_layout(
         }
     };
     Protocol::new(family, layout)
+}
+
+/// 运行态型号必须有明确名称条件与上游证实的索引，避免借通用回退猜测身份。
+fn hidpp_runtime(entry: &HidppRuntimeEntry) -> Result<&'static hidpp::HidppRuntime, String> {
+    let name_contains = entry.name_contains.trim();
+    if name_contains.is_empty() {
+        return Err("name_contains 不能为空".into());
+    }
+    if !(1..=6).contains(&entry.device_index) {
+        return Err("device_index 必须为 1–6".into());
+    }
+    Ok(Box::leak(Box::new(hidpp::HidppRuntime {
+        name_contains: leak(name_contains),
+        device_index: entry.device_index,
+    })))
 }
 
 /// 雷柏布局：只校验下标不越界、标志位落在 4 字节块内。
@@ -654,17 +704,35 @@ fn hidpp_layout(entry: &HidppLayoutEntry) -> Result<&'static hidpp::HidppLayout,
     if entry.sector_len < 4 {
         return Err(format!("sector_len 太小：{}（至少 4）", entry.sector_len));
     }
-    if entry.read_chunk == 0 || entry.write_chunk == 0 {
-        return Err("read_chunk / write_chunk 不能为 0".into());
+    if entry.sector_len > u16::MAX as usize {
+        return Err("sector_len 超出 HID++ 的 16 位扇区长度".into());
+    }
+    if entry.read_chunk != HIDPP_PAYLOAD_LEN {
+        return Err(format!(
+            "read_chunk 必须为 {HIDPP_PAYLOAD_LEN}（当前 HID++ 长报文载荷）"
+        ));
+    }
+    if entry.write_chunk != HIDPP_PAYLOAD_LEN {
+        return Err(format!(
+            "write_chunk 必须为 {HIDPP_PAYLOAD_LEN}，仅最后一块允许不足载荷长度"
+        ));
     }
     if entry.stages == 0 {
         return Err("stages 不能为 0".into());
     }
-    if entry.dpi_at + entry.stages * 2 > entry.sector_len {
+    let dpi_end = entry
+        .stages
+        .checked_mul(2)
+        .and_then(|len| entry.dpi_at.checked_add(len))
+        .ok_or("DPI 表越界：dpi_at / stages 计算溢出")?;
+    if dpi_end > entry.sector_len {
         return Err(format!(
             "DPI 表越界：dpi_at {} + {} 档 × 2 > sector_len {}",
             entry.dpi_at, entry.stages, entry.sector_len
         ));
+    }
+    if entry.stages > u8::MAX as usize {
+        return Err("stages 超出配置命令与快照的 8 位档位范围".into());
     }
     for (field, value) in [
         ("tail_read_at", entry.tail_read_at),
@@ -675,17 +743,34 @@ fn hidpp_layout(entry: &HidppLayoutEntry) -> Result<&'static hidpp::HidppLayout,
             return Err(format!("{field} 超出扇区：{value} ≥ {}", entry.sector_len));
         }
     }
-    if entry.tail_read_at + entry.tail_overlap >= entry.sector_len {
+    if entry.tail_overlap >= HIDPP_PAYLOAD_LEN {
+        return Err("tail_overlap 必须小于 HID++ 载荷长度 16".into());
+    }
+    let tail_end = entry
+        .tail_read_at
+        .checked_add(HIDPP_PAYLOAD_LEN)
+        .ok_or("tail_read_at 计算溢出")?;
+    if tail_end != entry.sector_len {
         return Err(format!(
-            "tail_overlap {} 越过扇区末尾（tail_read_at {}）",
-            entry.tail_overlap, entry.tail_read_at
+            "尾读必须恰好覆盖扇区末尾：tail_read_at {} + 16 != sector_len {}",
+            entry.tail_read_at, entry.sector_len
         ));
     }
-    if entry.tail_read_at + entry.read_chunk < entry.sector_len {
-        return Err(format!(
-            "尾读覆盖不到扇区末尾：tail_read_at {} + read_chunk {} < {}",
-            entry.tail_read_at, entry.read_chunk, entry.sector_len
-        ));
+    // 头部不含尾地址；尾读只丢弃确实重复的字节，避免拼接出错位的配置扇区。
+    let head_end = entry
+        .tail_read_at
+        .checked_add(HIDPP_PAYLOAD_LEN - 1)
+        .map(|end| end / HIDPP_PAYLOAD_LEN)
+        .and_then(|count| count.checked_mul(HIDPP_PAYLOAD_LEN))
+        .ok_or("tail_read_at 头部覆盖长度计算溢出")?;
+    if entry.tail_overlap != head_end - entry.tail_read_at {
+        return Err("tail_overlap 与头部实际重叠长度不一致".into());
+    }
+    let assembled_len = head_end
+        .checked_add(HIDPP_PAYLOAD_LEN - entry.tail_overlap)
+        .ok_or("扇区拼接长度计算溢出")?;
+    if assembled_len != entry.sector_len {
+        return Err("扇区拼接长度与 sector_len 不一致".into());
     }
     Ok(Box::leak(Box::new(hidpp::HidppLayout {
         name_contains: leak(entry.name_contains.as_deref().map(str::trim).unwrap_or("")),
@@ -914,6 +999,7 @@ mod tests {
             (0x3554, 0xFA09),
             (0x25A7, 0xFA70),
             (0x258A, 0x010C),
+            (0x046D, 0xC088),
         ] {
             let found = all[cursor..]
                 .iter()
@@ -979,6 +1065,36 @@ mod tests {
         assert_eq!(spec.limits.dpi, (200, 12000));
 
         assert!(profile(0x25A7, 0xFA70).is_some_and(|p| p.driver.is_none()));
+    }
+
+    /// GPW 有线以精确 USB 身份和运行态条件接入，不继承 G304 板载配置或写权限。
+    #[test]
+    fn gpw_wired_profile_is_imported_read_only_runtime() {
+        let profile = profile(0x046D, 0xC088).expect("GPW 有线条目");
+        let spec = profile.driver.expect("GPW 只读驱动");
+        assert!(profile.wired);
+        assert_eq!(profile.evidence, Verification::Imported);
+        assert!(!spec.writable);
+        let Layout::HidppRuntime(runtime) = spec.protocol.layout() else {
+            panic!("GPW 必须使用明确的运行态配置");
+        };
+        assert_eq!(runtime.name_contains, "pro wireless");
+        assert_eq!(runtime.device_index, 1);
+        assert_eq!(spec.caps.dpi, Access::READ_ONLY);
+        assert_eq!(spec.caps.polling, Access::READ_ONLY);
+        assert_eq!(spec.caps.battery, Access::READ_ONLY);
+        assert_eq!(spec.caps.dpi_stages, Access::NONE);
+        assert!(!spec.caps.has_sensor_settings());
+        assert_eq!(spec.limits, crate::driver::UNKNOWN_LIMITS);
+        assert!(profile
+            .source
+            .contains("f77322f9c8fa3d6ef27685628a5bed8080954ac9"));
+        assert!(profile.source.contains("docs/gpw-adaptation.md"));
+        assert!(super::profile(0x046D, 0x4079).is_none());
+        assert_eq!(
+            fallback(0x046D).unwrap().spec.protocol.layout(),
+            Layout::Hidpp(None)
+        );
     }
 
     /// 配置域目前只覆盖鼠标：带驱动的 profile 只能是鼠标或以接收器身份
@@ -1322,6 +1438,7 @@ battery = "r"
             r#"
 [[hidpp_layout]]
 name = "{name}"
+name_contains = "test mouse"
 sector_len = 255
 tail_read_at = 239
 tail_overlap = 1
@@ -1333,6 +1450,202 @@ dpi_at = 3
 stages = 5
 "#
         )
+    }
+
+    /// 从内置合法布局建立边界测试，避免测试数据与真实注册表各自演化。
+    fn test_hidpp_layout() -> HidppLayoutEntry {
+        let file: File = toml::from_str(DEVICES_TOML).expect("内置注册表语法");
+        file.hidpp_layouts
+            .into_iter()
+            .next()
+            .expect("内置 HID++ 布局")
+    }
+
+    /// 接收器身份不能证明配对鼠标型号，可写布局必须有明确身份条件。
+    #[test]
+    fn writable_hidpp_layouts_require_a_name_constraint() {
+        for evidence in ["write_verified", "persist_verified"] {
+            for name in [None, Some(""), Some("   ")] {
+                let mut body = read_only_mouse_entry(0x1111, 0x2222, evidence).replace(
+                    "protocol = \"hidpp\"",
+                    "protocol = \"hidpp\"\nlayout = \"test\"",
+                );
+                body.push_str(&mouse_caps("rw"));
+                let layout =
+                    hidpp_layout_block("test").replace("name_contains = \"test mouse\"\n", "");
+                body.push_str(&layout);
+                if let Some(name) = name {
+                    body.push_str(&format!("name_contains = \"{name}\"\n"));
+                }
+                let err = parse_one(&body).expect_err("可写布局缺少身份条件必须拒绝");
+                assert!(err.contains("非空 name_contains"), "{err}");
+            }
+        }
+    }
+
+    /// 未验证布局只读时不需要写入身份条件，已有通用读取仍可工作。
+    #[test]
+    fn read_only_hidpp_layouts_may_omit_a_name_constraint() {
+        let mut body = read_only_mouse_entry(0x1111, 0x2222, "imported").replace(
+            "protocol = \"hidpp\"",
+            "protocol = \"hidpp\"\nlayout = \"test\"",
+        );
+        body.push_str(&mouse_caps("r"));
+        body.push_str(&hidpp_layout_block("test").replace("name_contains = \"test mouse\"\n", ""));
+        let registry = parse_one(&body).expect("只读布局可以没有写入身份条件");
+        assert!(!registry.devices[0].driver.expect("只读驱动").writable);
+    }
+
+    /// 正常尾读和恰好对齐的尾读都必须完整拼接，型号条件先去除空白。
+    #[test]
+    fn hidpp_layouts_accept_aligned_tail_reads_and_trim_names() {
+        for (sector_len, tail_read_at, tail_overlap) in [(255, 239, 1), (256, 240, 0)] {
+            let mut entry = test_hidpp_layout();
+            entry.sector_len = sector_len;
+            entry.tail_read_at = tail_read_at;
+            entry.tail_overlap = tail_overlap;
+            entry.name_contains = Some("  G304  ".into());
+            let layout = hidpp_layout(&entry).expect("完整覆盖的尾读必须合法");
+            assert_eq!(layout.name_contains, "G304");
+            assert_eq!(layout.write_chunk, HIDPP_PAYLOAD_LEN);
+        }
+    }
+
+    /// 非协议载荷大小会造成漏读或写入截断，必须在设备打开前拒绝。
+    #[test]
+    fn hidpp_layouts_reject_unsupported_chunk_sizes() {
+        for read_chunk in [0, 8, 32, usize::MAX] {
+            let mut entry = test_hidpp_layout();
+            entry.read_chunk = read_chunk;
+            let err = hidpp_layout(&entry).expect_err("错误读块大小必须拒绝");
+            assert!(err.contains("read_chunk"), "{err}");
+        }
+        for write_chunk in [0, 1, 8, 15, 17, usize::MAX] {
+            let mut entry = test_hidpp_layout();
+            entry.write_chunk = write_chunk;
+            let err = hidpp_layout(&entry).expect_err("可能补零或截断写入的块大小必须拒绝");
+            assert!(err.contains("write_chunk"), "{err}");
+        }
+    }
+
+    /// 错误的尾读覆盖或重叠不能生成错位扇区，极端值也不能导致算术 panic。
+    #[test]
+    fn hidpp_layouts_reject_invalid_tail_coverage_and_overlap() {
+        for (tail_read_at, tail_overlap) in [
+            (238, 2),
+            (240, 0),
+            (239, 0),
+            (239, 16),
+            (239, usize::MAX),
+            (usize::MAX, 1),
+        ] {
+            let mut entry = test_hidpp_layout();
+            entry.tail_read_at = tail_read_at;
+            entry.tail_overlap = tail_overlap;
+            assert!(
+                hidpp_layout(&entry).is_err(),
+                "尾读 {tail_read_at}/{tail_overlap} 必须拒绝"
+            );
+        }
+    }
+
+    /// 社区数据的超大偏移与档位数只能报校验错误，不能溢出或截断成协议长度。
+    #[test]
+    fn hidpp_layouts_reject_overflowing_sizes_and_offsets() {
+        for field in ["stages", "dpi_at", "sector_len"] {
+            let mut entry = test_hidpp_layout();
+            match field {
+                "stages" => entry.stages = usize::MAX,
+                "dpi_at" => entry.dpi_at = usize::MAX,
+                "sector_len" => entry.sector_len = usize::MAX,
+                _ => unreachable!(),
+            }
+            let err = hidpp_layout(&entry).expect_err("超大布局参数必须拒绝");
+            assert!(err.contains(field) || err.contains("DPI 表越界"), "{err}");
+        }
+    }
+
+    /// 运行态条目保留只读证据与能力，便于验证其独立于板载布局的准入规则。
+    fn runtime_mouse_entry(evidence: &str) -> String {
+        let mut body = read_only_mouse_entry(0x1111, 0x2222, evidence).replace(
+            "protocol = \"hidpp\"",
+            "protocol = \"hidpp\"\nlayout = \"runtime\"",
+        );
+        body.push_str("\n[device.caps]\ndpi = \"r\"\npolling = \"r\"\nbattery = \"r\"\n");
+        body
+    }
+
+    /// 命名运行态配置只携带设备身份条件，不包含板载地址。
+    fn hidpp_runtime_block(name: &str, name_contains: &str, device_index: u8) -> String {
+        format!(
+            "\n[[hidpp_runtime]]\nname = \"{name}\"\nname_contains = \"{name_contains}\"\ndevice_index = {device_index}\n"
+        )
+    }
+
+    /// 运行态查询仍需明确匹配型号，未验证索引不能通过加载期校验。
+    #[test]
+    fn hidpp_runtime_requires_a_name_and_valid_device_index() {
+        for (name_contains, device_index) in
+            [("", 1), ("   ", 1), ("test", 0), ("test", 7), ("test", 255)]
+        {
+            let body = runtime_mouse_entry("imported")
+                + &hidpp_runtime_block("runtime", name_contains, device_index);
+            let err = parse_one(&body).expect_err("运行态身份条件无效必须拒绝");
+            assert!(
+                err.contains("name_contains") || err.contains("device_index"),
+                "{err}"
+            );
+        }
+        for index in 1..=6 {
+            let body =
+                runtime_mouse_entry("imported") + &hidpp_runtime_block("runtime", " test ", index);
+            let registry = parse_one(&body).expect("合法运行态索引");
+            let Layout::HidppRuntime(runtime) =
+                registry.devices[0].driver.unwrap().protocol.layout()
+            else {
+                panic!("运行态配置必须保留独立变体");
+            };
+            assert_eq!(runtime.name_contains, "test");
+            assert_eq!(runtime.device_index, index);
+        }
+    }
+
+    /// 本批运行态实现只读，添加写入或持久化证据不能绕过该边界。
+    #[test]
+    fn hidpp_runtime_rejects_write_verification_levels() {
+        for evidence in ["write_verified", "persist_verified"] {
+            let body = runtime_mouse_entry(evidence) + &hidpp_runtime_block("runtime", "test", 1);
+            let err = parse_one(&body).expect_err("运行态写入等级必须拒绝");
+            assert!(
+                err.contains("仅支持只读") && err.contains(evidence),
+                "{err}"
+            );
+        }
+    }
+
+    /// 运行态与板载布局共用命名空间，重复名称不能偷偷覆盖原驱动选择。
+    #[test]
+    fn hidpp_runtime_names_cannot_shadow_other_layouts() {
+        for extra in [
+            hidpp_runtime_block("runtime", "other", 2),
+            hidpp_layout_block("runtime"),
+        ] {
+            let body = runtime_mouse_entry("imported")
+                + &hidpp_runtime_block("runtime", "test", 1)
+                + &extra;
+            let err = parse_one(&body).expect_err("重复布局名必须拒绝");
+            assert!(err.contains("重复"), "{err}");
+        }
+    }
+
+    /// 运行态配置不能借给雷柏协议，即使注册项身份和范围都能解析。
+    #[test]
+    fn hidpp_runtime_cannot_be_used_by_another_protocol() {
+        let body = runtime_mouse_entry("imported")
+            .replace("protocol = \"hidpp\"", "protocol = \"rapoo\"")
+            + &hidpp_runtime_block("runtime", "test", 1);
+        let err = parse_one(&body).expect_err("跨协议运行态配置必须拒绝");
+        assert!(err.contains("属于 hidpp 协议"), "{err}");
     }
 
     fn read_only_entry(vid: u16, pid: u16) -> String {

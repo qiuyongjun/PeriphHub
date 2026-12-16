@@ -48,12 +48,9 @@ const WRITE_STALL: Duration = Duration::from_secs(6);
 const HOTPLUG_DEBOUNCE: Duration = Duration::from_millis(400);
 /// 退出时等采集线程收尾的总时长上限（见 `DeviceManager::shutdown`）。
 const SHUTDOWN_WAIT: Duration = Duration::from_millis(1500);
-/// 采集线程正在执行可能写 EEPROM 的调用时，退出多等一会儿；仍不是无限
+/// 可写采集线程可能还有延迟落盘状态，退出时多给收尾时间；仍不是无限
 /// 等待，避免驱动卡死时“退出”点了没反应。
 const WRITE_SHUTDOWN_WAIT: Duration = Duration::from_secs(6);
-/// 关通道后采样 busy 前的调度窗口：被唤醒的采集线程要取走队列里最后一批
-/// 命令并进入写序列，立刻采样会漏掉这段刚启动的写入。
-const SHUTDOWN_SETTLE: Duration = Duration::from_millis(20);
 /// 退出排空的总预算：通道关闭后把仍卡在通信保护期里的待写命令写完并确认。
 /// 必须短于 `WRITE_SHUTDOWN_WAIT`，给最后的 flush 留出时间。
 const SHUTDOWN_DRAIN: Duration = Duration::from_secs(4);
@@ -205,8 +202,8 @@ pub struct DeviceState {
     pub snap: Option<Arc<Snapshot>>,
     pub editor: EditorState,
     pub synced: Option<Instant>,
-    /// 用户操作失败（写入被拒绝、设备不可用等）。只有新操作开始或同一批
-    /// 命令全部成功时才清除，和后台同步错误互不影响。
+    /// 用户操作失败（写入被拒绝、设备不可用等）。连续在途写入共享错误，
+    /// 只有新的写入序列开始时清除，和后台同步错误互不影响。
     pub last_error: Option<String>,
     /// 后台同步错误与快照是否过期。
     pub sync: SyncState,
@@ -2257,7 +2254,14 @@ impl DeviceManager {
     ///
     /// 等待有总时长上限：真卡在超时轮询里的线程不该让"退出"点了没反应。
     pub fn shutdown(&mut self) {
-        let (done_tx, done_rx) = mpsc::channel::<()>();
+        // Confirmed 可能只确认了运行值，驱动内的默认档位仍等着 flush。
+        // 上层看不到这份状态，活动可写线程必须保守地获得完整收尾预算。
+        let write_grace_needed = self.entries.iter().any(|entry| {
+            (entry.join.is_some() && entry.spec.is_some_and(|spec| spec.writable))
+                || entry.state.writing
+                || entry.state.pending_confirm
+                || !entry.unacked.is_empty()
+        });
         // 被替换的线程已经不在 entries 里，但仍可能握着 EEPROM 写序列；
         // 它们的 busy 标志随 RetiredWorker 保留，必须一起并入宽限期判断。
         let mut busy_flags: Vec<Arc<AtomicUsize>> =
@@ -2277,35 +2281,44 @@ impl DeviceManager {
         for r in self.retired.drain(..) {
             handles.push(r.join);
         }
-        let mut pending = handles.len();
-        for handle in handles {
-            let done = done_tx.clone();
-            std::thread::spawn(move || {
-                let _ = handle.join();
-                let _ = done.send(());
-            });
-        }
-        // 通道关闭会唤醒采集线程，但它可能刚取走队列里最后一批写命令；
-        // 等它进入 `BusyGuard` 后再采样，才能拿到正确的宽限期。
-        std::thread::sleep(SHUTDOWN_SETTLE);
-        let busy = busy_flags.iter().any(|b| b.load(Ordering::Relaxed) > 0);
-        let deadline = Instant::now()
-            + if busy {
+        let started = Instant::now();
+        let write_deadline = started + WRITE_SHUTDOWN_WAIT;
+        let mut deadline = started
+            + if write_grace_needed {
                 WRITE_SHUTDOWN_WAIT
             } else {
                 SHUTDOWN_WAIT
             };
-        while pending > 0 {
-            let left = deadline.saturating_duration_since(Instant::now());
-            if left.is_zero() || done_rx.recv_timeout(left).is_err() {
+        while !handles.is_empty() {
+            // 在途写入不能依赖线程何时得到调度；退出期间新进入的 flush 也
+            // 要获得宽限期，但所有线程仍共享同一个总截止点。
+            if busy_flags.iter().any(|b| b.load(Ordering::Relaxed) > 0) {
+                deadline = write_deadline;
+            }
+            let mut i = 0;
+            while i < handles.len() {
+                if handles[i].is_finished() {
+                    let _ = handles.swap_remove(i).join();
+                } else {
+                    i += 1;
+                }
+            }
+            if handles.is_empty() {
                 break;
             }
-            pending -= 1;
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                break;
+            }
+            std::thread::sleep(left.min(Duration::from_millis(10)));
         }
-        if pending > 0 {
+        if !handles.is_empty() {
             crate::log::line(
                 "WARN",
-                &format!("退出时仍有 {pending} 个采集线程没结束，只能直接终止进程"),
+                &format!(
+                    "退出时仍有 {} 个采集线程没结束，只能直接终止进程",
+                    handles.len()
+                ),
             );
         }
     }
@@ -2698,7 +2711,6 @@ impl DeviceManager {
                                     entry.state.write_reread = reread && unconfirmed;
                                 }
                                 DeviceMsg::Results(results) => {
-                                    let mut failed = false;
                                     for (seq, outcome) in results {
                                         // `AwaitingConfirm` 只是阶段反馈：命令
                                         // 还没结算，留在 `unacked` 里，“写入中”
@@ -2719,15 +2731,11 @@ impl DeviceManager {
                                             }
                                             CmdOutcome::Failed(m) | CmdOutcome::Unavailable(m) => {
                                                 entry.state.last_error = Some(m);
-                                                failed = true;
                                             }
                                         }
                                     }
                                     if entry.unacked.is_empty() {
                                         entry.state.writing = false;
-                                        if !failed && !entry.state.pending_confirm {
-                                            entry.state.last_error = None;
-                                        }
                                     }
                                 }
                             }
@@ -2805,9 +2813,12 @@ impl DeviceManager {
                 entry.unacked.insert(seq);
                 // 刷新只是重新读配置，不冒充“写入中”。
                 if !matches!(cmd, Cmd::Refresh) {
+                    // 连续编辑可能分成多条 Results；后一条成功不能抹掉
+                    // 同一段在途写入中已经发生的失败。
+                    if !entry.state.writing && !entry.state.pending_confirm {
+                        entry.state.last_error = None;
+                    }
                     entry.state.writing = true;
-                    // 新操作开始：上一次的失败提示不该继续压着这次结果。
-                    entry.state.last_error = None;
                 }
             }
         }
@@ -3177,6 +3188,100 @@ mod tests {
         assert_eq!(cmds.len(), 2);
         assert!(matches!(cmds[0].cmd, Cmd::Polling(500)));
         assert!(matches!(cmds[1].cmd, Cmd::Activate(1)));
+    }
+
+    /// 调度延迟超过原来的 20ms 采样窗口时，已排队写入仍要获得完整收尾预算。
+    #[test]
+    fn shutdown_waits_for_pending_writes_before_the_worker_is_busy() {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let worker_busy = busy.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let worker_finished = finished.clone();
+        entry.tx = Some(cmd_tx);
+        entry.busy = Some(busy);
+        entry.join = Some(std::thread::spawn(move || {
+            let queued = cmd_rx.recv().expect("应收到待写命令");
+            assert!(matches!(queued.cmd, Cmd::Polling(500)));
+            assert!(cmd_rx.recv().is_err(), "退出应关闭命令通道");
+            std::thread::sleep(SHUTDOWN_WAIT + Duration::from_millis(100));
+            let _busy = BusyGuard::new(&worker_busy);
+            std::thread::sleep(Duration::from_millis(80));
+            worker_finished.store(true, Ordering::SeqCst);
+        }));
+        manager.entries.push(entry);
+        manager.send(&DeviceId(Arc::from("c:abc")), Cmd::Polling(500));
+
+        manager.shutdown();
+
+        assert!(
+            finished.load(Ordering::SeqCst),
+            "worker 尚未进入 busy 不能把已排队写入的预算缩短为 1.5 秒"
+        );
+        assert!(manager.entries.is_empty());
+    }
+
+    /// 写入已确认但驱动仍需延迟落盘时，UI 已清空在途状态也不能缩短收尾预算。
+    #[test]
+    fn shutdown_waits_for_delayed_flush_after_a_confirmed_write() {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        entry.spec = driver::profile(0x046D, 0xC53F)
+            .expect("G304 应有注册资料")
+            .driver;
+        assert!(entry.spec.is_some_and(|spec| spec.writable));
+        let (cmd_tx, cmd_rx) = mpsc::channel();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        let (confirmed_tx, confirmed_rx) = mpsc::channel();
+        let busy = Arc::new(AtomicUsize::new(0));
+        let worker_busy = busy.clone();
+        let flushed = Arc::new(AtomicBool::new(false));
+        let worker_flushed = flushed.clone();
+        entry.tx = Some(cmd_tx);
+        entry.rx = Some(msg_rx);
+        entry.busy = Some(busy.clone());
+        entry.join = Some(std::thread::spawn(move || {
+            let mut probe = FlushProbe {
+                flushed: worker_flushed,
+                error: None,
+            };
+            let queued = cmd_rx.recv().expect("应收到切档命令");
+            assert!(matches!(queued.cmd, Cmd::Activate(1)));
+            assert_eq!(
+                probe.apply(queued.cmd, &mut Snapshot::default()),
+                Ok(WriteOutcome::Confirmed)
+            );
+            msg_tx
+                .send(DeviceMsg::Results(vec![(
+                    queued.seq,
+                    CmdOutcome::Confirmed,
+                )]))
+                .unwrap();
+            confirmed_tx.send(()).unwrap();
+            assert!(cmd_rx.recv().is_err(), "退出应关闭命令通道");
+            std::thread::sleep(SHUTDOWN_WAIT + Duration::from_millis(100));
+            let _busy = BusyGuard::new(&worker_busy);
+            probe.flush().expect("延迟落盘应完成");
+        }));
+        manager.entries.push(entry);
+        manager.send(&DeviceId(Arc::from("c:abc")), Cmd::Activate(1));
+        confirmed_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("切档应先确认");
+        manager.poll();
+        assert!(!manager.list()[0].state.writing);
+        assert!(!manager.list()[0].state.pending_confirm);
+        assert!(manager.list()[0].unacked.is_empty());
+        assert_eq!(busy.load(Ordering::Relaxed), 0);
+
+        manager.shutdown();
+
+        assert!(
+            flushed.load(Ordering::SeqCst),
+            "运行值已确认不能让仍在驱动内的延迟落盘被提前终止"
+        );
     }
 
     /// 枚举结果走通道回到 UI 线程：结果没到之前保持"扫描中"，到了以后结束
@@ -3570,6 +3675,95 @@ mod tests {
             .unwrap();
         manager.poll();
         assert!(!manager.list()[0].state.writing, "结果回来应结束写入中");
+    }
+
+    /// 失败与后续成功分属不同消息或不同帧时，同一段在途写入都要保留失败。
+    #[test]
+    fn later_results_keep_the_failure_of_pending_writes() {
+        for poll_between in [false, true] {
+            let mut manager = test_manager();
+            let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+            let (cmd_tx, _cmd_rx) = mpsc::channel();
+            let (msg_tx, msg_rx) = mpsc::channel();
+            entry.tx = Some(cmd_tx);
+            entry.rx = Some(msg_rx);
+            manager.entries.push(entry);
+            let id = DeviceId(Arc::from("c:abc"));
+            manager.send(&id, Cmd::Polling(500));
+            manager.send(&id, Cmd::Motion(true));
+            msg_tx
+                .send(DeviceMsg::Results(vec![(
+                    1,
+                    CmdOutcome::Failed("回报率写入失败".into()),
+                )]))
+                .unwrap();
+            if poll_between {
+                manager.poll();
+                assert!(manager.list()[0].state.writing);
+            }
+            msg_tx
+                .send(DeviceMsg::Results(vec![(2, CmdOutcome::Confirmed)]))
+                .unwrap();
+            manager.poll();
+
+            assert!(!manager.list()[0].state.writing);
+            assert_eq!(
+                manager.list()[0].state.last_error.as_deref(),
+                Some("回报率写入失败"),
+                "另一批成功不能清掉前一批失败，poll_between={poll_between}"
+            );
+
+            manager.send(&id, Cmd::Polling(500));
+            msg_tx
+                .send(DeviceMsg::Results(vec![(3, CmdOutcome::Confirmed)]))
+                .unwrap();
+            manager.poll();
+            assert!(
+                manager.list()[0].state.last_error.is_none(),
+                "上一段写入结算后，新写入应能恢复正常状态"
+            );
+        }
+    }
+
+    /// 后续编辑仍加入未结算的写入序列时，不能在发送阶段清掉已有失败。
+    #[test]
+    fn continued_edits_keep_the_failure_until_the_queue_settles() {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        let (cmd_tx, _cmd_rx) = mpsc::channel();
+        let (msg_tx, msg_rx) = mpsc::channel();
+        entry.tx = Some(cmd_tx);
+        entry.rx = Some(msg_rx);
+        manager.entries.push(entry);
+        let id = DeviceId(Arc::from("c:abc"));
+        manager.send(&id, Cmd::Polling(500));
+        manager.send(&id, Cmd::Motion(true));
+        msg_tx
+            .send(DeviceMsg::Results(vec![(
+                1,
+                CmdOutcome::Failed("回报率写入失败".into()),
+            )]))
+            .unwrap();
+        manager.poll();
+
+        manager.send(&id, Cmd::Line(true));
+
+        assert_eq!(
+            manager.list()[0].state.last_error.as_deref(),
+            Some("回报率写入失败")
+        );
+        msg_tx
+            .send(DeviceMsg::Results(vec![
+                (2, CmdOutcome::Confirmed),
+                (3, CmdOutcome::Confirmed),
+            ]))
+            .unwrap();
+        manager.poll();
+        assert!(!manager.list()[0].state.writing);
+        assert_eq!(
+            manager.list()[0].state.last_error.as_deref(),
+            Some("回报率写入失败")
+        );
     }
 
     /// 提交只是阶段反馈：确认回来之前命令还没结算，界面不能提前结束

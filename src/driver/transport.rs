@@ -7,9 +7,7 @@
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 
-use windows_sys::Win32::Devices::HumanInterfaceDevice::{
-    HidD_GetAttributes, HidD_SetOutputReport, HIDD_ATTRIBUTES,
-};
+use windows_sys::Win32::Devices::HumanInterfaceDevice::{HidD_GetAttributes, HIDD_ATTRIBUTES};
 use windows_sys::Win32::Foundation::{
     CloseHandle, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
 };
@@ -33,6 +31,7 @@ extern "system" {
     fn GetOverlappedResult(h: HANDLE, ov: *mut Overlapped, transferred: *mut u32, wait: i32)
         -> i32;
     fn CancelIo(h: HANDLE) -> i32;
+    fn CancelIoEx(h: HANDLE, ov: *mut Overlapped) -> i32;
     fn GetLastError() -> u32;
 }
 
@@ -40,7 +39,7 @@ const ERROR_IO_PENDING: u32 = 997;
 const ERROR_IO_INCOMPLETE: u32 = 996;
 const ERROR_OPERATION_ABORTED: u32 = 995;
 /// 部分 HID 集合只有控制端点，不支持 overlapped 读写；遇到这些错误码
-/// 时回退到旧的同步 API，避免重构直接让设备不可用。
+/// 时改走控制端点，保留兼容性与通信超时。
 const ERROR_INVALID_FUNCTION: u32 = 1;
 const ERROR_NOT_SUPPORTED: u32 = 50;
 const ERROR_INVALID_PARAMETER: u32 = 87;
@@ -49,6 +48,8 @@ const ERROR_INVALID_PARAMETER: u32 = 87;
 /// `HidD_GetInputReport` 内部就是这条 IOCTL；这里显式调用是为了把它挂到
 /// overlapped 句柄上，超时后可以取消。
 const IOCTL_HID_GET_INPUT_REPORT: u32 = 0x000B_01A2;
+/// `HID_IN_CTL_CODE(101)`；报告（含 ID）放在 DeviceIoControl 的输入缓冲。
+const IOCTL_HID_SET_OUTPUT_REPORT: u32 = 0x000B_0195;
 /// 连续超时几次后试一次控制端点读取：只在设备确实不回中断 IN 报告时命中，
 /// 正常设备不会走到这里。
 const CONTROL_PROBE_AFTER: u32 = 3;
@@ -61,7 +62,7 @@ const CONTROL_PROBE_MIN_MS: u64 = CANCEL_GRACE_MS as u64 * 2;
 const CONTROL_PROBE_COOLDOWN: Duration = Duration::from_secs(10);
 
 /// 只有“这个集合没有对应端点”才回退。`ERROR_INVALID_PARAMETER` 对写来说
-/// 更可能是报文长度/格式错误，不能据此永久关闭发送超时。
+/// 更可能是报文长度/格式错误，不能据此改走另一个发送通道。
 fn unsupported_read(code: u32) -> bool {
     code == ERROR_INVALID_FUNCTION || code == ERROR_NOT_SUPPORTED || code == ERROR_INVALID_PARAMETER
 }
@@ -72,8 +73,7 @@ fn unsupported_write(code: u32) -> bool {
 /// 取消一次挂起的读取后，最多再等这么久让它真正完成。等不到就放弃这次
 /// 读取并泄漏那一小块堆内存，避免内核稍后写回已释放的栈变量。
 const CANCEL_WAIT_MS: u32 = 250;
-/// 发送一帧的上限。`HidD_SetOutputReport` 是同步 IOCTL，没有超时；
-/// 改为 overlapped `WriteFile` 后由这里统一封顶。
+/// 一帧的总发送上限，包含通道切换和取消确认。
 const SEND_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 发送阶段的结构化错误。
@@ -97,6 +97,68 @@ impl SendError {
 
     pub(crate) fn timed_out(&self) -> bool {
         matches!(self, SendError::Timeout(_))
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum SendMethod {
+    Interrupt,
+    Control,
+}
+
+/// 只有提交请求时立即明确“不支持”，才允许换通道重新发送。
+#[derive(Debug, PartialEq, Eq)]
+enum SendAttemptError {
+    Unsupported,
+    Failed(SendError),
+}
+
+/// 两个发送通道共用一个期限；已挂起或结果未定的请求绝不重发。
+fn send_with_fallback<F>(
+    fallback: &mut bool,
+    strict: bool,
+    timeout: Duration,
+    mut attempt: F,
+) -> Result<(), SendError>
+where
+    F: FnMut(SendMethod, Instant) -> Result<(), SendAttemptError>,
+{
+    let deadline = Instant::now() + timeout;
+    if Instant::now() >= deadline {
+        return Err(SendError::Timeout("发送命令超时".into()));
+    }
+    let method = if *fallback {
+        SendMethod::Control
+    } else {
+        SendMethod::Interrupt
+    };
+    match attempt(method, deadline) {
+        Ok(()) => Ok(()),
+        Err(SendAttemptError::Failed(e)) => Err(e),
+        Err(SendAttemptError::Unsupported) if strict || method == SendMethod::Control => {
+            Err(SendError::Failed(if strict {
+                "发送方式不支持（只读诊断不回退到控制端点发送）".into()
+            } else {
+                "发送方式不支持".into()
+            }))
+        }
+        Err(SendAttemptError::Unsupported) => {
+            *fallback = true;
+            crate::log::line(
+                "WARN",
+                "该设备不支持 WriteFile 写入，已切换到带超时的控制端点发送",
+            );
+            if Instant::now() >= deadline {
+                return Err(SendError::Timeout("发送命令超时".into()));
+            }
+            match attempt(SendMethod::Control, deadline) {
+                Ok(()) => Ok(()),
+                Err(SendAttemptError::Failed(e)) => Err(e),
+                Err(SendAttemptError::Unsupported) => {
+                    Err(SendError::Failed("发送方式不支持".into()))
+                }
+            }
+        }
     }
 }
 
@@ -181,10 +243,9 @@ pub(crate) struct OverlappedHid {
     abandoned_writes: Vec<Box<PendingWrite>>,
     /// 该集合不支持 overlapped 读取（只有控制端点）。
     read_unsupported: bool,
-    /// 该集合不支持 overlapped 写入，已回退到同步 `HidD_SetOutputReport`。
+    /// 该集合不支持 WriteFile，后续发送走带超时的控制端点。
     fallback_send: bool,
-    /// 只读诊断会话：不支持 overlapped 写入时直接失败，不回退到没有超时
-    /// 的同步发送。
+    /// 只读诊断会话：不支持 WriteFile 时直接失败，不切换发送通道。
     strict: bool,
 }
 
@@ -193,8 +254,7 @@ impl OverlappedHid {
         Self::with_mode(path, report_len, false)
     }
 
-    /// 只读诊断会话：写入失败时不切换到同步 `HidD_SetOutputReport`，
-    /// 否则设备异常时查询请求的发送会绕过所有超时。
+    /// 只读诊断会话沿用严格边界，不自动切换发送通道。
     pub(crate) fn open_strict(path: &[u16], report_len: usize) -> Result<Self, String> {
         Self::with_mode(path, report_len, true)
     }
@@ -232,21 +292,6 @@ impl OverlappedHid {
     /// 该集合是否已确认不支持 overlapped 读取。
     fn read_unsupported(&self) -> bool {
         self.read_unsupported
-    }
-
-    /// 旧的同步发送路径，只在 overlapped 写入不被支持时使用。
-    fn blocking_send(&self, report: &[u8]) -> Result<(), SendError> {
-        let ok = unsafe {
-            HidD_SetOutputReport(
-                self.handle,
-                report.as_ptr() as *const c_void,
-                report.len() as u32,
-            )
-        };
-        if ok == 0 {
-            return Err(SendError::Failed("发送命令失败".into()));
-        }
-        Ok(())
     }
 
     /// 回收已经真正完成的挂起读取/写入。
@@ -441,15 +486,26 @@ impl OverlappedHid {
         }
     }
 
-    /// One overlapped write, bounded by `timeout`（包含取消等待）。
-    fn write_frame(&mut self, report: &[u8], timeout: Duration) -> Result<(), SendError> {
+    /// 两种发送都固定缓冲与 OVERLAPPED 地址，并沿用同一个总期限。
+    fn send_frame(
+        &mut self,
+        report: &[u8],
+        method: SendMethod,
+        deadline: Instant,
+    ) -> Result<(), SendAttemptError> {
         self.reap_abandoned();
         self.reap_abandoned_writes();
-        let (wait_ms, grace_ms) = split_timeout(timeout);
+        if Instant::now() >= deadline {
+            return Err(SendAttemptError::Failed(SendError::Timeout(
+                "发送命令超时".into(),
+            )));
+        }
         unsafe {
             let event = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
             if event.is_null() {
-                return Err(SendError::Failed("创建写入事件失败".into()));
+                return Err(SendAttemptError::Failed(SendError::Failed(
+                    "创建写入事件失败".into(),
+                )));
             }
             let mut pending = Box::new(PendingWrite {
                 ov: Overlapped {
@@ -462,48 +518,76 @@ impl OverlappedHid {
                 buf: report.to_vec(),
                 event,
             });
-            let mut written = 0u32;
-            let ok = WriteFile(
-                self.handle,
-                pending.buf.as_ptr() as *const c_void,
-                pending.buf.len() as u32,
-                &mut written,
-                &mut pending.ov,
-            );
+            // 异步调用不把完成字节数写到栈上；它只在 GetOverlappedResult 时读取。
+            let ok = match method {
+                SendMethod::Interrupt => WriteFile(
+                    self.handle,
+                    pending.buf.as_ptr() as *const c_void,
+                    pending.buf.len() as u32,
+                    std::ptr::null_mut(),
+                    &mut pending.ov,
+                ),
+                SendMethod::Control => DeviceIoControl(
+                    self.handle,
+                    IOCTL_HID_SET_OUTPUT_REPORT,
+                    pending.buf.as_ptr() as *const c_void,
+                    pending.buf.len() as u32,
+                    std::ptr::null_mut(),
+                    0,
+                    std::ptr::null_mut(),
+                    &mut pending.ov as *mut Overlapped as *mut _,
+                ),
+            };
             if ok != 0 {
                 return Ok(());
             }
             let code = GetLastError();
             if code != ERROR_IO_PENDING {
-                if unsupported_write(code) {
-                    // 只读诊断不切换同步发送：HidD_SetOutputReport 没有超时，
-                    // 设备异常时会把整个查询挂住。
-                    if self.strict {
-                        return Err(SendError::Failed(
-                            "发送方式不支持（只读诊断不回退到同步发送）".into(),
-                        ));
-                    }
-                    self.fallback_send = true;
-                    return Err(SendError::Failed("发送方式不支持".into()));
+                if method == SendMethod::Interrupt && unsupported_write(code) {
+                    return Err(SendAttemptError::Unsupported);
                 }
-                return Err(SendError::Failed("发送命令失败".into()));
+                return Err(SendAttemptError::Failed(SendError::Failed(
+                    "发送命令失败".into(),
+                )));
             }
+            self.finish_pending_write(pending, deadline)
+                .map_err(SendAttemptError::Failed)
+        }
+    }
+
+    /// 等待已提交的发送；取消后仍未完成时保留缓冲，不能换通道重发。
+    fn finish_pending_write(
+        &mut self,
+        mut pending: Box<PendingWrite>,
+        deadline: Instant,
+    ) -> Result<(), SendError> {
+        let (wait_ms, _) = split_timeout(deadline.saturating_duration_since(Instant::now()));
+        let mut written = 0u32;
+        unsafe {
+            let event = pending.event;
             if WaitForSingleObject(event, wait_ms) == 0 {
-                if GetOverlappedResult(self.handle, &mut pending.ov, &mut written, 0) == 0 {
+                if GetOverlappedResult(self.handle, &mut pending.ov, &mut written, 0) != 0 {
+                    return Ok(());
+                }
+                if GetLastError() != ERROR_IO_INCOMPLETE {
                     return Err(SendError::Failed("发送命令失败".into()));
                 }
-                return Ok(());
             }
-            CancelIo(self.handle);
-            if WaitForSingleObject(event, grace_ms) != 0 {
-                self.abandoned_writes.push(pending);
-                return Err(SendError::Timeout("发送命令超时".into()));
-            }
+            // 只取消这一帧；迟到的旧 IO 仍由各自的事件和缓冲独立收尾。
+            CancelIoEx(self.handle, &mut pending.ov);
+            let grace_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(CANCEL_GRACE_MS as u128) as u32;
+            WaitForSingleObject(event, grace_ms);
             if GetOverlappedResult(self.handle, &mut pending.ov, &mut written, 0) == 0 {
-                return Err(if GetLastError() == ERROR_OPERATION_ABORTED {
-                    SendError::Timeout("发送命令超时".into())
-                } else {
-                    SendError::Failed("发送命令失败".into())
+                return Err(match GetLastError() {
+                    ERROR_IO_INCOMPLETE => {
+                        self.abandoned_writes.push(pending);
+                        SendError::Timeout("发送命令超时".into())
+                    }
+                    ERROR_OPERATION_ABORTED => SendError::Timeout("发送命令超时".into()),
+                    _ => SendError::Failed("发送命令失败".into()),
                 });
             }
             Ok(())
@@ -617,20 +701,13 @@ fn normalize_reply(frame: Vec<u8>, report_id: u8, report_len: usize) -> Option<V
 
 impl HidTransport for OverlappedHid {
     fn send(&mut self, report: &[u8]) -> Result<(), SendError> {
-        if self.fallback_send {
-            return self.blocking_send(report);
-        }
-        match self.write_frame(report, SEND_TIMEOUT) {
-            Ok(()) => Ok(()),
-            Err(_) if self.fallback_send => {
-                crate::log::line(
-                    "WARN",
-                    "该设备不支持 overlapped 写入，已回退到 HidD_SetOutputReport",
-                );
-                self.blocking_send(report)
-            }
-            Err(e) => Err(e),
-        }
+        let mut fallback = self.fallback_send;
+        let result =
+            send_with_fallback(&mut fallback, self.strict, SEND_TIMEOUT, |method, until| {
+                self.send_frame(report, method, until)
+            });
+        self.fallback_send = fallback;
+        result
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
@@ -681,8 +758,7 @@ pub(crate) struct BlockingHid {
 ///
 /// 只读诊断也走这套：控制端点读取挂在与中断读取同一根截止时间上
 /// （`IOCTL_HID_GET_INPUT_REPORT` + overlapped 事件），回退它不会绕过超时。
-/// strict 只拦**发送**回退——`HidD_SetOutputReport` 是同步 IOCTL、没有超时，
-/// 设备异常时会把整个查询挂住。
+/// strict 保留诊断边界：读取可切控制端点，发送不自动切换通道。
 struct ProbeState {
     /// 已永久切到控制端点，不再读中断端点。
     fallback: bool,
@@ -833,7 +909,7 @@ impl BlockingHid {
         Self::with_mode(path, report_id, report_len, false)
     }
 
-    /// 只读诊断会话：发送不切换到同步 `HidD_SetOutputReport`（没有超时）；
+    /// 只读诊断会话：发送不自动切换到控制端点；
     /// 读取仍允许切到带超时的控制端点回退，两者共用同一个截止时间。
     /// `PERIPHHUB_RAPOO_LEGACY_READ` 是真机排查用的运行期开关，诊断路径
     /// 忽略它。
@@ -923,13 +999,129 @@ impl HidTransport for BlockingHid {
 #[cfg(test)]
 mod tests {
     use super::{
-        control_payload, normalize_reply, read_with_fallback, ProbeState, ReadError,
-        CONTROL_PROBE_AFTER, CONTROL_PROBE_COOLDOWN, CONTROL_PROBE_MS,
+        control_payload, normalize_reply, read_with_fallback, send_with_fallback, ProbeState,
+        ReadError, SendAttemptError, SendError, SendMethod, CONTROL_PROBE_AFTER,
+        CONTROL_PROBE_COOLDOWN, CONTROL_PROBE_MS,
     };
     use std::time::{Duration, Instant};
 
     const REPORT_LEN: usize = 32;
     const REPORT_ID: u8 = 0xBA;
+
+    /// 明确不支持才换通道；两次尝试必须共享期限，后续请求直接走控制端点。
+    #[test]
+    fn unsupported_write_switches_once_with_the_same_deadline() {
+        let mut fallback = false;
+        let mut calls = Vec::new();
+        send_with_fallback(
+            &mut fallback,
+            false,
+            Duration::from_secs(1),
+            |method, until| {
+                calls.push((method, until));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 1, "已成功发送不能重复提交控制请求");
+        assert_eq!(calls[0].0, SendMethod::Interrupt);
+        assert!(!fallback);
+
+        calls.clear();
+        send_with_fallback(
+            &mut fallback,
+            false,
+            Duration::from_secs(1),
+            |method, until| {
+                calls.push((method, until));
+                match method {
+                    SendMethod::Interrupt => Err(SendAttemptError::Unsupported),
+                    SendMethod::Control => Ok(()),
+                }
+            },
+        )
+        .unwrap();
+        assert!(fallback);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls[0].1, calls[1].1, "换通道不能重置发送预算");
+
+        calls.clear();
+        send_with_fallback(
+            &mut fallback,
+            false,
+            Duration::from_secs(1),
+            |method, until| {
+                calls.push((method, until));
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].0, SendMethod::Control);
+    }
+
+    /// 超时或普通失败可能已送达，不能再发控制请求造成重复写入。
+    #[test]
+    fn uncertain_or_failed_write_is_never_replayed() {
+        for error in [
+            SendError::Timeout("取消未完成".into()),
+            SendError::Failed("完成失败".into()),
+        ] {
+            let mut fallback = false;
+            let mut calls = 0;
+            let result =
+                send_with_fallback(&mut fallback, false, Duration::from_secs(1), |method, _| {
+                    calls += 1;
+                    assert_eq!(method, SendMethod::Interrupt);
+                    Err(SendAttemptError::Failed(error.clone()))
+                });
+            assert_eq!(result, Err(error));
+            assert_eq!(calls, 1);
+            assert!(!fallback);
+        }
+        assert!(!super::unsupported_write(super::ERROR_INVALID_PARAMETER));
+        assert!(!super::unsupported_write(super::ERROR_IO_PENDING));
+        assert!(super::unsupported_write(super::ERROR_INVALID_FUNCTION));
+        assert!(super::unsupported_write(super::ERROR_NOT_SUPPORTED));
+    }
+
+    /// 诊断发送仍坚持原通道，不因增加有界回退而扩大诊断访问范围。
+    #[test]
+    fn strict_send_rejects_the_control_fallback() {
+        let mut fallback = false;
+        let mut calls = 0;
+        let error = send_with_fallback(&mut fallback, true, Duration::from_secs(1), |method, _| {
+            calls += 1;
+            assert_eq!(method, SendMethod::Interrupt);
+            Err(SendAttemptError::Unsupported)
+        })
+        .unwrap_err();
+        assert!(!error.timed_out());
+        assert_eq!(calls, 1);
+        assert!(!fallback);
+    }
+
+    /// 预算耗尽不发包；控制端点失败也只尝试一次，不切回中断端点。
+    #[test]
+    fn exhausted_budget_and_control_failure_do_not_send_again() {
+        let mut fallback = false;
+        let result = send_with_fallback(&mut fallback, false, Duration::ZERO, |_, _| {
+            panic!("预算耗尽不能提交请求")
+        });
+        assert!(result.unwrap_err().timed_out());
+
+        fallback = true;
+        let mut calls = 0;
+        let result =
+            send_with_fallback(&mut fallback, false, Duration::from_secs(1), |method, _| {
+                calls += 1;
+                assert_eq!(method, SendMethod::Control);
+                Err(SendAttemptError::Unsupported)
+            });
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
+        assert!(fallback);
+    }
 
     /// 真机应答（状态在首字节）原样交给协议层。
     #[test]

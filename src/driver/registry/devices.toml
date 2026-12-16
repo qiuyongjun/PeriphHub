@@ -6,6 +6,7 @@
 #
 # 布局是命名表：同一个鼠标的接收器与插线两条注册项引用同一份，改地址只改一处。
 #   [[rapoo_layout]] / [[hidpp_layout]]   布局定义（纯数值）
+#   [[hidpp_runtime]]                     精确型号的运行态只读查询条件
 #   layout = "名字"                       注册项引用它；hidpp 可以写 "none"
 #
 # 规则（违反任何一条，程序启动时会报错并指到具体条目）：
@@ -86,6 +87,11 @@ dpi_at = 3
 stages = 5
 # 该固件把应答的 swid 清零，校验只能按设备索引与功能索引做。
 zeroed_reply_swid = true
+
+[[hidpp_runtime]]
+name = "gpw-wired"
+name_contains = "pro wireless"
+device_index = 1
 
 # ---------------------------------------------------------------------------
 # 雷柏 VT1 Pro（接收器 / 有线）
@@ -236,6 +242,28 @@ wired = true
 evidence = "identified"
 reason = "设备以通用控制器模式接入，未上报具体型号，也没有发现可写的配置通道；仅显示连接状态。"
 source = "examples/probe.rs 枚举与只读探测（F87 / RK98 插线后）"
+
+# Logitech G Pro Wireless 有线：运行态读取来自上游协议，尚无本项目真机证据。
+[[device]]
+vid = 0x046D
+pid = 0xC088
+brand = "Logitech"
+model = "G Pro Wireless"
+kind = "mouse"
+wired = true
+protocol = "hidpp"
+layout = "gpw-wired"
+evidence = "imported"
+reason = "该型号根据上游协议只读接入，尚未完成本项目真机验证；仅读取 DPI、电量和设备声明的回报率，不写入设备设置。"
+source = "https://github.com/libratbag/libratbag/blob/f77322f9c8fa3d6ef27685628a5bed8080954ac9/data/devices/logitech-g-pro-wireless.device；docs/gpw-adaptation.md"
+
+# DPI 范围与回报率由设备特性查询提供，不预设未经验证的取值范围。
+[device.limits]
+
+[device.caps]
+dpi = "r"
+polling = "r"
+battery = "r"
 
 # ---------------------------------------------------------------------------
 # 厂商级回退：未登记型号按通用协议只读接入
