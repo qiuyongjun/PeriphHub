@@ -2,7 +2,7 @@
 
 制定日期：2026-12-01。适用范围：Windows 10/11、Rust、当前 PeriphHub 代码。
 
-2026-12-12 更新：beta.5 已冻结并生成可运行包，beta.6 有线版本保留；当前 beta.7
+2026-12-12 更新：beta.5 已冻结并生成可运行包，beta.6 有线版本保留；beta.7
 增加 C539 通用 Lightspeed 接收器的 GPW 运行态适配，扫描槽位 `1..6`，只在
 匹配 WPID `4079`、非零且一致的 Unit UUID，并核对设备声明的可选 USB ID `C088`
 后开放实际能力。其他配对鼠标只读，范围见 [gpw-adaptation.md](gpw-adaptation.md)。该批引用固定上游实现，
