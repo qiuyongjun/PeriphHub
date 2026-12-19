@@ -477,3 +477,20 @@ G304 / GPW 真机复测，安装器实际安装，GUI 启动与交互，beta.8 �
 本轮只验证读取路径与构建打包，不计入真机读写验收。2026-12-19 已推送 tag
 `v0.3.0-beta.8`，由 release 工作流在 GitHub runner 重新构建并创建 Pre-release；
 其资产哈希以 Release 随附的 `SHA256SUMS.txt` 为准，与本地构建可能不同。
+
+### 预览发布
+
+- 推送 `main`（`d8b1c44`）与附注标签 `v0.3.0-beta.8` 后，release 工作流
+  run [50458204190](https://github.com/qiuyongjun/PeriphHub/actions/runs/50458204190)
+  全部成功（Format / Clippy / Test / Package / Create GitHub Release）。
+- Release：<https://github.com/qiuyongjun/PeriphHub/releases/tag/v0.3.0-beta.8>
+  （Pre-release，published 2026-12-19T07:18:05Z），由 GitHub 托管 runner 重新
+  构建，产物哈希与本地 `dist\` 不同：
+  - `PeriphHub-v0.3.0-beta.8-win-x64.zip`：6,038,968 字节，
+    `sha256:058baf098fc47b7c5d7f62d835ca9fb332afabae99dc1e6ebfe17d43c08f58b1`
+  - `PeriphHub-v0.3.0-beta.8-win-x64-setup.exe`：6,297,816 字节，
+    `sha256:473da683fb5be16da145439621e8b9b91341cf6848bdf8450e00678c6741263f`
+  - `SHA256SUMS.txt`：212 字节，
+    `sha256:3ea72342421c4844cc5364567ef4a20c83a3053f7c0d8244c84616895f796146`
+- 发布未包含真机读写验收；`periphhub` 仓库此前公开的最新标签为
+  `v0.3.0-beta.3`，本次同时推动了积累的 `main` 提交。
