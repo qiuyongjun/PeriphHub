@@ -18,7 +18,7 @@ beta.7 在运行态布局增加可选 `wireless_pid` / `usb_pid`，schema 保持
 
 执行批次、首批型号与验收标准见 [设备适配执行方案](open-source-adaptation-plan.md)。
 
-> 当前版本为 `0.3.0-beta.8`（未发布，已本地构建并通过只读冒烟）：在 beta.7 的 GPW 有线 / C539 接收器路径上整合 beta.6 线稳定性修复，本项目未实测；beta.5 冻结基线与 beta.7 产物保留。板载档位、持久化、配对与固件功能仍未提供，详情见 [gpw-adaptation.md](gpw-adaptation.md)。
+> 当前版本为 `0.3.0-beta.8`（预览版已发布，已本地构建并通过只读冒烟）：在 beta.7 的 GPW 有线 / C539 接收器路径上整合 beta.6 线稳定性修复，本项目未实测；beta.5 冻结基线与 beta.7 产物保留。板载档位、持久化、配对与固件功能仍未提供，详情见 [gpw-adaptation.md](gpw-adaptation.md)。
 
 ## 状态定义
 

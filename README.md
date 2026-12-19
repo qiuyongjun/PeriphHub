@@ -6,7 +6,7 @@
 [![License](https://img.shields.io/github/license/qiuyongjun/PeriphHub)](LICENSE)
 ![Platform](https://img.shields.io/badge/platform-Windows%2010%2F11%20x64-0078D6)
 
-> **v0.3.0-beta.8 本地预览（未发布）**：在 beta.7 的 GPW 有线 / `046D:C539` 通用 Lightspeed 接收器运行态适配基础上，整合 beta.6 线的稳定性修复（可取消异步发送、退出收尾、CRC 与注册表校验等），并为挂起 I/O 设上限；已完成本地构建、打包与只读冒烟，尚未打 tag 或公开。GPW 仍只开放运行态 DPI 与设备声明的 125–1000 Hz 回报率；其他鼠标只读。
+> **v0.3.0-beta.8 预览（已发布 GitHub Pre-release）**：在 beta.7 的 GPW 有线 / `046D:C539` 通用 Lightspeed 接收器运行态适配基础上，整合 beta.6 线的稳定性修复（可取消异步发送、退出收尾、CRC 与注册表校验等），并为挂起 I/O 设上限；已完成本地构建、打包、只读冒烟，并通过 release 工作流发布。GPW 仍只开放运行态 DPI 与设备声明的 125–1000 Hz 回报率；其他鼠标只读。
 > GPW **本项目未实测**，不承诺断电保存，不提供板载档位、配对或固件功能；来源与范围见 [GPW 适配说明](docs/gpw-adaptation.md)。beta.5 冻结基线与 beta.7 产物保留，见 [版本基线](docs/version-baseline.md) 和 [验证记录](docs/verification.md)。
 > 变更明细见 [CHANGELOG.md](CHANGELOG.md)。
 
@@ -26,8 +26,8 @@
 > 先确认下载来源和版本，使用配套 SHA256 文件核对；系统或安全软件阻止启动时，记录提示并反馈。
 
 **beta.7 试用资料（历史包）**：随已冻结的 `0.3.0-beta.7` 试用包提供，先看 [试用入口](TRIAL.md) 和
-[普通用户指南](docs/trial-guide.md)。`0.3.0-beta.8` 已生成本地预览包并通过只读冒烟，尚未打 tag 或公开发布，
-也还没有公开试用资料包，不需要安装 Rust。
+[普通用户指南](docs/trial-guide.md)。`0.3.0-beta.8` 已作为 GitHub Pre-release 发布（便携包与校验和见
+Release 页面），尚未提供公开试用资料包，不需要安装 Rust。
 问题可按 [反馈模板](docs/problem-feedback.md) 填写；GitHub 表单推送到仓库默认分支后才显示。
 
 ## 能做什么
