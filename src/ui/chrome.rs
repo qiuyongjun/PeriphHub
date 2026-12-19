@@ -469,3 +469,26 @@ pub fn paint_gear(painter: &egui::Painter, rect: Rect, color: Color32) {
         painter.circle_filled(egui::pos2(c.x + knob, y), 1.9, color);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::in_round_rect;
+    use eframe::egui::{pos2, Rect, Vec2};
+
+    /// 圆角命中用于无边框窗口的缩放热区：内部与边中部命中，角外沿不命中，
+    /// 半径按短边夹取，矩形外一律不命中。
+    #[test]
+    fn round_rect_hit_test_respects_corners_and_clamping() {
+        let rect = Rect::from_min_size(pos2(10.0, 20.0), Vec2::new(200.0, 100.0));
+        assert!(in_round_rect(rect, 12.0, pos2(110.0, 70.0)));
+        assert!(in_round_rect(rect, 12.0, pos2(12.0, 70.0)));
+        assert!(!in_round_rect(rect, 12.0, pos2(10.5, 20.5)));
+        assert!(!in_round_rect(rect, 12.0, pos2(9.0, 70.0)));
+        // 半径 80 超过半高 50：按 50 夹取，顶边中点命中、角点不命中。
+        assert!(in_round_rect(rect, 80.0, pos2(110.0, 21.0)));
+        assert!(!in_round_rect(rect, 80.0, pos2(11.0, 21.0)));
+        // 负半径夹到 0 后退化成普通矩形命中，矩形外仍不命中。
+        assert!(in_round_rect(rect, -8.0, pos2(209.0, 119.0)));
+        assert!(!in_round_rect(rect, -8.0, pos2(210.5, 70.0)));
+    }
+}

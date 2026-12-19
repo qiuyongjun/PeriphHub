@@ -75,6 +75,19 @@ fn unsupported_write(code: u32) -> bool {
 const CANCEL_WAIT_MS: u32 = 250;
 /// 一帧的总发送上限，包含通道切换和取消确认。
 const SEND_TIMEOUT: Duration = Duration::from_millis(500);
+/// 取消后迟迟未确认完成、被放弃的读写总数上限。
+///
+/// 正常情况下每次新读写前都会回收已完成的项，只有内核长期不完成取消时列表
+/// 才会增长。到上限说明这个句柄已无法可靠收尾：停用它并让 `alive()` 返回假，
+/// 由上层重新打开设备，事件句柄与缓冲区不会随每次超时无限累积。
+const MAX_ABANDONED_IO: usize = 32;
+/// 句柄停用后交给上层/日志的统一原因，明确提示需要重新插拔或重扫。
+const HANDLE_EXHAUSTED: &str = "挂起的 HID 读写过多，设备句柄已停用，请重新插拔设备或重新扫描";
+
+/// 放弃列表是否达到停用上限。单独成函数便于在不触碰真实句柄的情况下验证边界。
+fn abandoned_limit_reached(pending: usize) -> bool {
+    pending >= MAX_ABANDONED_IO
+}
 
 /// 发送阶段的结构化错误。
 ///
@@ -247,6 +260,9 @@ pub(crate) struct OverlappedHid {
     fallback_send: bool,
     /// 只读诊断会话：不支持 WriteFile 时直接失败，不切换发送通道。
     strict: bool,
+    /// 放弃的挂起 I/O 达到上限后永久停用本句柄，所有新读写直接失败，
+    /// 由上层重新打开设备。
+    exhausted: bool,
 }
 
 impl OverlappedHid {
@@ -261,6 +277,9 @@ impl OverlappedHid {
 
     fn with_mode(path: &[u16], report_len: usize, strict: bool) -> Result<Self, String> {
         let p = wide_path(path);
+        // 只读诊断会话也需要写请求帧（HID++ 走 WriteFile、雷柏走控制端点），
+        // 因此句柄必须保留 GENERIC_WRITE；真机上改成只读打开会让 inspect
+        // 直接报“发送命令失败”。只读边界仍由协议层白名单和 strict 通道限制保证。
         let handle = unsafe {
             CreateFileW(
                 p.as_ptr(),
@@ -286,12 +305,37 @@ impl OverlappedHid {
             read_unsupported: false,
             fallback_send: false,
             strict,
+            exhausted: false,
         })
     }
 
     /// 该集合是否已确认不支持 overlapped 读取。
     fn read_unsupported(&self) -> bool {
         self.read_unsupported
+    }
+
+    /// 句柄是否已因放弃的 I/O 过多而停用。停用后不再发起任何新读写，
+    /// 由上层重建句柄；这些挂起项随 `Drop` 里的最终确认收尾。
+    fn exhausted_error(&self) -> Result<(), String> {
+        if self.exhausted {
+            Err(HANDLE_EXHAUSTED.to_string())
+        } else {
+            Ok(())
+        }
+    }
+
+    /// 记录本次放弃后检查总上限；到达上限即停用句柄并留一条日志。
+    fn note_abandoned(&mut self) {
+        let pending = self.abandoned.len() + self.abandoned_writes.len();
+        if !self.exhausted && abandoned_limit_reached(pending) {
+            self.exhausted = true;
+            crate::log::line(
+                "WARN",
+                &format!(
+                    "放弃的 HID 读写达到上限 {MAX_ABANDONED_IO}，停用当前设备句柄，等待重新打开"
+                ),
+            );
+        }
     }
 
     /// 回收已经真正完成的挂起读取/写入。
@@ -346,6 +390,7 @@ impl OverlappedHid {
     fn read_frame(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
         self.reap_abandoned();
         self.reap_abandoned_writes();
+        self.exhausted_error()?;
         let (wait_ms, grace_ms) = split_timeout(timeout);
         unsafe {
             let event = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
@@ -394,6 +439,7 @@ impl OverlappedHid {
             CancelIo(self.handle);
             if WaitForSingleObject(event, grace_ms) != 0 {
                 self.abandoned.push(pending);
+                self.note_abandoned();
                 return Ok(None);
             }
             if GetOverlappedResult(self.handle, &mut pending.ov, &mut read, 0) != 0 {
@@ -417,6 +463,7 @@ impl OverlappedHid {
     ) -> Result<Option<Vec<u8>>, String> {
         self.reap_abandoned();
         let (wait_ms, grace_ms) = split_timeout(timeout);
+        self.exhausted_error()?;
         unsafe {
             let event = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
             if event.is_null() {
@@ -470,6 +517,7 @@ impl OverlappedHid {
             CancelIo(self.handle);
             if WaitForSingleObject(event, grace_ms) != 0 {
                 self.abandoned.push(pending);
+                self.note_abandoned();
                 return Ok(None);
             }
             if GetOverlappedResult(self.handle, &mut pending.ov, &mut bytes, 0) != 0 {
@@ -495,6 +543,11 @@ impl OverlappedHid {
     ) -> Result<(), SendAttemptError> {
         self.reap_abandoned();
         self.reap_abandoned_writes();
+        if self.exhausted {
+            return Err(SendAttemptError::Failed(SendError::Failed(
+                HANDLE_EXHAUSTED.to_string(),
+            )));
+        }
         if Instant::now() >= deadline {
             return Err(SendAttemptError::Failed(SendError::Timeout(
                 "发送命令超时".into(),
@@ -584,6 +637,7 @@ impl OverlappedHid {
                 return Err(match GetLastError() {
                     ERROR_IO_INCOMPLETE => {
                         self.abandoned_writes.push(pending);
+                        self.note_abandoned();
                         SendError::Timeout("发送命令超时".into())
                     }
                     ERROR_OPERATION_ABORTED => SendError::Timeout("发送命令超时".into()),
@@ -715,7 +769,7 @@ impl HidTransport for OverlappedHid {
     }
 
     fn alive(&self) -> bool {
-        handle_alive(self.handle)
+        !self.exhausted && handle_alive(self.handle)
     }
 }
 
@@ -992,16 +1046,17 @@ impl HidTransport for BlockingHid {
     }
 
     fn alive(&self) -> bool {
-        self.inner.alive()
+        self.inner.alive() && self.control.as_ref().is_none_or(|c| c.alive())
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{
-        control_payload, normalize_reply, read_with_fallback, send_with_fallback, ProbeState,
+        abandoned_limit_reached, control_payload, normalize_reply, read_with_fallback,
+        send_with_fallback, HidTransport, Overlapped, OverlappedHid, PendingRead, ProbeState,
         ReadError, SendAttemptError, SendError, SendMethod, CONTROL_PROBE_AFTER,
-        CONTROL_PROBE_COOLDOWN, CONTROL_PROBE_MS,
+        CONTROL_PROBE_COOLDOWN, CONTROL_PROBE_MS, HANDLE_EXHAUSTED, MAX_ABANDONED_IO,
     };
     use std::time::{Duration, Instant};
 
@@ -1384,5 +1439,95 @@ mod tests {
         .unwrap();
         assert_eq!(reply, Some(frame));
         assert!(state.fallback);
+    }
+
+    fn fake_pending_read() -> Box<PendingRead> {
+        // 只为验证计数与停用判定：空事件不会参与真实的等待/关闭。
+        Box::new(PendingRead {
+            ov: Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            },
+            buf: vec![0u8; REPORT_LEN],
+            event: std::ptr::null_mut(),
+        })
+    }
+
+    /// 放弃的读写达到上限后停用句柄：`alive()` 变假交给上层重建，新读写不再
+    /// 发起也不再累积，统一返回可读的停用原因。
+    #[test]
+    fn abandoned_io_limit_disables_the_handle() {
+        assert!(!abandoned_limit_reached(0));
+        assert!(!abandoned_limit_reached(MAX_ABANDONED_IO - 1));
+        assert!(abandoned_limit_reached(MAX_ABANDONED_IO));
+
+        let mut hid = OverlappedHid {
+            handle: std::ptr::null_mut(),
+            report_len: REPORT_LEN,
+            abandoned: Vec::new(),
+            abandoned_writes: Vec::new(),
+            read_unsupported: false,
+            fallback_send: false,
+            strict: true,
+            exhausted: false,
+        };
+        for _ in 0..MAX_ABANDONED_IO - 1 {
+            hid.abandoned.push(fake_pending_read());
+        }
+        hid.note_abandoned();
+        assert!(!hid.exhausted, "未到上限不能提前停用");
+        hid.abandoned.push(fake_pending_read());
+        hid.note_abandoned();
+        assert!(hid.exhausted);
+        assert!(!hid.alive(), "停用句柄必须报告失活，让上层重建");
+        assert_eq!(
+            hid.recv(Duration::from_millis(5)).unwrap_err(),
+            HANDLE_EXHAUSTED
+        );
+        match hid.send(&[1u8; REPORT_LEN]) {
+            Err(SendError::Failed(message)) => assert_eq!(message, HANDLE_EXHAUSTED),
+            other => panic!("停用句柄不能发送：{other:?}"),
+        }
+        assert_eq!(
+            hid.abandoned.len(),
+            MAX_ABANDONED_IO,
+            "停用后读写被拒绝，不应继续累积挂起项"
+        );
+    }
+
+    /// 读与写共用同一份停用预算，任一列表累积都不能绕开上限。
+    #[test]
+    fn abandoned_writes_share_the_same_limit() {
+        let mut hid = OverlappedHid {
+            handle: std::ptr::null_mut(),
+            report_len: REPORT_LEN,
+            abandoned: Vec::new(),
+            abandoned_writes: Vec::new(),
+            read_unsupported: false,
+            fallback_send: false,
+            strict: false,
+            exhausted: false,
+        };
+        for _ in 0..MAX_ABANDONED_IO - 1 {
+            hid.abandoned.push(fake_pending_read());
+        }
+        // 写入列表里已有项说明之前就有挂起写；总数到上限即停用。
+        hid.abandoned_writes.push(Box::new(super::PendingWrite {
+            ov: Overlapped {
+                internal: 0,
+                internal_high: 0,
+                offset: 0,
+                offset_high: 0,
+                h_event: std::ptr::null_mut(),
+            },
+            buf: vec![0u8; REPORT_LEN],
+            event: std::ptr::null_mut(),
+        }));
+        hid.note_abandoned();
+        assert!(hid.exhausted);
+        assert!(!HidTransport::alive(&hid));
     }
 }

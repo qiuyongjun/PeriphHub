@@ -488,3 +488,47 @@ fn rounded_contains(x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, radius: 
     let (dx, dy) = (x - cx, y - cy);
     dx * dx + dy * dy <= radius * radius
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 电量阈值与“有线/未知”语义：真实读数优先，未知不能伪装成有线。
+    #[test]
+    fn battery_levels_distinguish_thresholds_and_missing_readings() {
+        assert_eq!(battery_level(Some(100), false), BatteryLevel::Good);
+        assert_eq!(battery_level(Some(60), false), BatteryLevel::Good);
+        assert_eq!(battery_level(Some(59), false), BatteryLevel::Low);
+        assert_eq!(battery_level(Some(20), false), BatteryLevel::Low);
+        assert_eq!(battery_level(Some(19), false), BatteryLevel::Critical);
+        assert_eq!(battery_level(Some(0), true), BatteryLevel::Critical);
+        assert_eq!(battery_level(None, true), BatteryLevel::Wired);
+        assert_eq!(battery_level(None, false), BatteryLevel::Unknown);
+    }
+
+    /// 文字与条形图的封顶规则一致：异常读数不能显示超过 100%，缺省用 `--`。
+    #[test]
+    fn battery_text_clamps_overflow_and_marks_missing_values() {
+        assert_eq!(battery_text(Some(127), false), "100%");
+        assert_eq!(battery_text(Some(100), false), "100%");
+        assert_eq!(battery_text(Some(0), false), "0%");
+        assert_eq!(battery_text(None, true), "有线");
+        assert_eq!(battery_text(None, false), "--");
+    }
+
+    /// 圆角命中：中心与边中部在内，四角外沿在外，超大圆角自动夹到半宽/半高。
+    #[test]
+    fn rounded_contains_checks_corners_and_clamps_radius() {
+        let (x0, y0, x1, y1) = (0.0, 0.0, 100.0, 40.0);
+        assert!(rounded_contains(50.0, 20.0, x0, y0, x1, y1, 8.0));
+        assert!(rounded_contains(1.0, 20.0, x0, y0, x1, y1, 8.0));
+        assert!(!rounded_contains(0.5, 0.5, x0, y0, x1, y1, 8.0));
+        assert!(!rounded_contains(-1.0, 20.0, x0, y0, x1, y1, 8.0));
+        // 50 的半径超过半高 20，按 20 夹取后正中仍在，角落仍不在。
+        assert!(rounded_contains(50.0, 1.0, x0, y0, x1, y1, 50.0));
+        assert!(!rounded_contains(1.0, 1.0, x0, y0, x1, y1, 50.0));
+        // 负半径夹到 0 后退化成普通矩形命中，不能把内部点判到外面。
+        assert!(rounded_contains(99.0, 39.0, x0, y0, x1, y1, -4.0));
+        assert!(!rounded_contains(101.0, 20.0, x0, y0, x1, y1, -4.0));
+    }
+}
