@@ -33,3 +33,14 @@ jobs:
 
       - name: Test
         run: cargo test --locked
+
+  deny:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 许可证 / 来源 / 安全公告门禁：新依赖若引入强 copyleft、未知来源，
+      # 或锁定到有公告 / 被撤回的版本，这里会直接失败。配置见 deny.toml。
+      - name: Cargo deny
+        uses: EmbarkStudios/cargo-deny-action@v2

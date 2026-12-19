@@ -1,0 +1,42 @@
+# cargo-deny 配置：依赖许可证、来源与安全公告门禁。
+#
+# 本地或 CI 运行：
+#   cargo deny check
+#
+# 许可证白名单只放宽松许可证与文件级 copyleft（MPL-2.0）。GPL / AGPL 等强
+# copyleft 依赖必须经维护者评审后再显式加入，避免把上游协议参考项目的
+# 许可证带进本仓库。
+
+[graph]
+targets = ["x86_64-pc-windows-msvc"]
+
+[advisories]
+yanked = "deny"
+ignore = []
+
+[licenses]
+# 依赖树当前实际出现的许可证（含双许可表达式里被选中的宽松分支）。
+allow = [
+    "MIT",
+    "Apache-2.0",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "BSL-1.0",
+    "ISC",
+    "Zlib",
+    "0BSD",
+    "Unicode-3.0",
+    "Unlicense",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+confidence-threshold = 0.93
+
+[bans]
+multiple-versions = "warn"
+wildcards = "deny"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
+allow-registry = ["https://github.com/rust-lang/crates.io-index"]
