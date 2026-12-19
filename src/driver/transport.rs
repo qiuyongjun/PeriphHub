@@ -194,6 +194,8 @@ fn wide_path(path: &[u16]) -> Vec<u16> {
 }
 
 fn handle_alive(handle: HANDLE) -> bool {
+    // SAFETY: `handle` 由 `OverlappedHid` 持有且在存活期内有效；`HIDD_ATTRIBUTES`
+    // 在栈上、先清零并填好 `Size`，`HidD_GetAttributes` 只写入该结构。
     unsafe {
         let mut attr: HIDD_ATTRIBUTES = std::mem::zeroed();
         attr.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
@@ -224,6 +226,8 @@ struct PendingRead {
 
 impl Drop for PendingRead {
     fn drop(&mut self) {
+        // SAFETY: `event` 由 `CreateEventW` 创建并只归本结构所有（不复制），
+        // 析构时关闭一次；调用方只在事件已置位或整块被故意泄漏时才会走到这里。
         unsafe { CloseHandle(self.event) };
     }
 }
@@ -238,6 +242,7 @@ struct PendingWrite {
 
 impl Drop for PendingWrite {
     fn drop(&mut self) {
+        // SAFETY: 同 `PendingRead`：`event` 由本结构独占，析构时关闭一次。
         unsafe { CloseHandle(self.event) };
     }
 }
@@ -280,6 +285,8 @@ impl OverlappedHid {
         // 只读诊断会话也需要写请求帧（HID++ 走 WriteFile、雷柏走控制端点），
         // 因此句柄必须保留 GENERIC_WRITE；真机上改成只读打开会让 inspect
         // 直接报“发送命令失败”。只读边界仍由协议层白名单和 strict 通道限制保证。
+        // SAFETY: `p` 是带 NUL 结尾的宽路径且在调用期间存活；不传安全属性、
+        // 模板或覆盖句柄，返回的有效句柄由 `OverlappedHid` 的 Drop 关闭。
         let handle = unsafe {
             CreateFileW(
                 p.as_ptr(),
@@ -349,9 +356,12 @@ impl OverlappedHid {
         for mut p in self.abandoned.drain(..) {
             // 事件已置位 = 这次 IO 已结束（成功、取消或出错），缓冲区可以
             // 安全释放；未置位说明内核仍持有 OVERLAPPED，必须继续保留。
+            // SAFETY: `p.event` 是本结构创建并持有的事件句柄，这里只做零等待查询。
             let done = unsafe { WaitForSingleObject(p.event, 0) == 0 };
             if done {
                 let mut n = 0u32;
+                // SAFETY: 事件已置位说明内核不再访问该 OVERLAPPED；`p.ov` 与 `n`
+                // 在调用期间有效，`self.handle` 仍存活。
                 unsafe {
                     GetOverlappedResult(self.handle, &mut p.ov, &mut n, 0);
                 }
@@ -368,9 +378,12 @@ impl OverlappedHid {
         }
         let mut alive = Vec::with_capacity(self.abandoned_writes.len());
         for mut p in self.abandoned_writes.drain(..) {
+            // SAFETY: `p.event` 是本结构创建并持有的事件句柄，这里只做零等待查询。
             let done = unsafe { WaitForSingleObject(p.event, 0) == 0 };
             if done {
                 let mut n = 0u32;
+                // SAFETY: 事件已置位说明内核不再访问该 OVERLAPPED；`p.ov` 与 `n`
+                // 在调用期间有效，`self.handle` 仍存活。
                 unsafe {
                     GetOverlappedResult(self.handle, &mut p.ov, &mut n, 0);
                 }
@@ -392,6 +405,9 @@ impl OverlappedHid {
         self.reap_abandoned_writes();
         self.exhausted_error()?;
         let (wait_ms, grace_ms) = split_timeout(timeout);
+        // SAFETY: 事件、OVERLAPPED 与读取缓冲都放在堆上的 `PendingRead` 里，发起
+        // ReadFile 后直到确认完成或整块移入 `abandoned` 前不会释放；句柄在
+        // `OverlappedHid` 存活期间有效。
         unsafe {
             let event = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
             if event.is_null() {
@@ -464,6 +480,9 @@ impl OverlappedHid {
         self.reap_abandoned();
         let (wait_ms, grace_ms) = split_timeout(timeout);
         self.exhausted_error()?;
+        // SAFETY: 与 `read_frame` 相同：事件、OVERLAPPED 和缓冲区都固定在堆上的
+        // `PendingRead` 中，确认完成或安全放弃之前不会释放；缓冲区长度与 IOCTL
+        // 声明的输入/输出长度一致。
         unsafe {
             let event = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
             if event.is_null() {
@@ -553,6 +572,8 @@ impl OverlappedHid {
                 "发送命令超时".into(),
             )));
         }
+        // SAFETY: 写入缓冲与 OVERLAPPED 固定在堆上的 `PendingWrite` 中，内核完成
+        // 或取消确认之前不会移动或释放；事件句柄归该结构所有并在 Drop 时关闭。
         unsafe {
             let event = CreateEventW(std::ptr::null_mut(), 1, 0, std::ptr::null());
             if event.is_null() {
@@ -616,6 +637,8 @@ impl OverlappedHid {
     ) -> Result<(), SendError> {
         let (wait_ms, _) = split_timeout(deadline.saturating_duration_since(Instant::now()));
         let mut written = 0u32;
+        // SAFETY: `pending` 的 OVERLAPPED、缓冲和事件在函数返回前一直有效；取消后
+        // 若内核仍未完成，会把整个 `pending` 移入 `abandoned_writes` 继续保留。
         unsafe {
             let event = pending.event;
             if WaitForSingleObject(event, wait_ms) == 0 {
@@ -655,6 +678,8 @@ impl OverlappedHid {
             return;
         }
         let deadline = Instant::now() + Duration::from_millis(CANCEL_WAIT_MS as u64);
+        // SAFETY: 句柄要到本方法返回后才会在 `Drop` 里关闭；被放弃的 OVERLAPPED
+        // 与缓冲区仍由 `self.abandoned*` 持有，直到确认完成或故意 forget。
         unsafe {
             CancelIo(self.handle);
             let mut stalled_reads = Vec::new();
@@ -776,11 +801,14 @@ impl HidTransport for OverlappedHid {
 impl Drop for OverlappedHid {
     fn drop(&mut self) {
         self.cancel_pending_for_drop();
+        // SAFETY: `handle` 来自 `CreateFileW` 且不是 INVALID_HANDLE_VALUE，由本结构
+        // 独占；析构只关闭一次，此后不再使用。
         unsafe { CloseHandle(self.handle) };
     }
 }
 
-// 句柄只在拥有驱动的采集线程里使用；trait 的 Send 是把它移进线程所必需的。
+// SAFETY: 句柄只随驱动在单个采集线程里使用；实现 Send 只是把所有权移进该
+// 线程，并不共享并发访问。
 unsafe impl Send for OverlappedHid {}
 
 /// Rapoo 使用的查询通道。
@@ -1004,7 +1032,7 @@ impl BlockingHid {
     }
 }
 
-// 同 OverlappedHid：句柄只随驱动在单个采集线程内移动。
+// SAFETY: 同 `OverlappedHid`：内部句柄只随驱动在单个采集线程内移动，没有共享访问。
 unsafe impl Send for BlockingHid {}
 
 impl HidTransport for BlockingHid {

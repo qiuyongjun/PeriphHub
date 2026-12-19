@@ -187,6 +187,7 @@ fn sync(owner: HWND, face: Option<Face>) {
     // 从窗口过程来的调用：几何或 z 序刚变过，落点无论如何都要重申一次。
     let from_hook = face.is_none();
     // 系统模态拖动和最大化过程中没有 UI 帧，直接查询主窗口的即时状态。
+    // SAFETY: 三个都是对本进程主窗口 `owner` 的只读状态查询，句柄由调用方传入且有效。
     if unsafe { IsIconic(owner) != 0 || IsZoomed(owner) != 0 || IsWindowVisible(owner) == 0 } {
         hide();
         return;
@@ -217,6 +218,8 @@ fn sync(owner: HWND, face: Option<Face>) {
             // 阴影失败不再扩大主窗口；只停用投影，保留原有操作边界。
             // 先销毁隐藏的投影窗口再清句柄：只清句柄会把窗口和类资源留到
             // 进程退出，持续失败的场景反而多泄漏一份 GDI 资源。
+            // SAFETY: `hwnd` 是本模块创建的投影窗口句柄且仍有效；销毁后立刻清零
+            // 全局句柄，避免后续调用拿到悬空句柄。
             unsafe { DestroyWindow(hwnd) };
             HANDLE.store(0, Ordering::Relaxed);
             crate::log::line("WARN", "投影窗口连续绘制失败，已停用投影");
@@ -347,7 +350,8 @@ unsafe extern "system" fn shadow_proc(
     lparam: windows_sys::Win32::Foundation::LPARAM,
 ) -> windows_sys::Win32::Foundation::LRESULT {
     // 分层窗口的像素全部由 `UpdateLayeredWindow` 接管，这里不需要自绘。
-    DefWindowProcW(hwnd, msg, wparam, lparam)
+    // SAFETY: 参数由系统窗口过程传入；直接交给默认窗口过程处理，不保留指针。
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// 投影像素：预乘 BGRA，卡片范围内全透明。

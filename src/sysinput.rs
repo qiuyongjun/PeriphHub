@@ -27,6 +27,8 @@ pub const WHEEL_LINES_DEFAULT: u32 = 3;
 
 fn get_u32(action: u32) -> Option<u32> {
     let mut value: u32 = 0;
+    // SAFETY: GET 类 action 把结果写入调用方提供的 `value`；指针指向栈上有效的 u32，
+    // 与这些 action 期望的输出类型一致，调用期间不会被移动。
     let ok = unsafe { SystemParametersInfoW(action, 0, &mut value as *mut u32 as *mut c_void, 0) };
     (ok != 0).then_some(value)
 }
@@ -35,6 +37,8 @@ fn get_u32(action: u32) -> Option<u32> {
 /// SPIF_UPDATEINIFILE | SPIF_SENDCHANGE：只改内存的话重启后设置丢失，
 /// 运行中的其他程序也收不到 WM_SETTINGCHANGE。
 fn set_ui_param(action: u32, value: u32) -> bool {
+    // SAFETY: 这类 action 通过 `uiParam` 传整数、`pvParam` 必须为空指针；
+    // 调用方只传入本模块的滚轮行数 action。
     let ok = unsafe {
         SystemParametersInfoW(
             action,
@@ -60,6 +64,8 @@ pub fn set_mouse_speed(speed: u32) -> bool {
     // SPI_SETMOUSESPEED 与滚轮行数相反：`uiParam` 必须为 0，速度整数本身
     // 直接放在 `pvParam` 里（不是指向整数的指针）。传错时 Windows 不会改
     // 任何东西。
+    // SAFETY: SPI_SETMOUSESPEED 约定 `uiParam` 为 0、速度整数直接作为 `pvParam`
+    // 传入，不是解引用指针；`v` 已夹在 1..=20 的合法范围内。
     let ok = unsafe {
         SystemParametersInfoW(
             SPI_SETMOUSESPEED,

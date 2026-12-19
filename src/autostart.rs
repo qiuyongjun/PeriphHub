@@ -15,6 +15,8 @@ pub fn is_enabled() -> bool {
     let sub = wide(RUN_KEY);
     let name = wide(VALUE);
     let mut size = 0u32;
+    // SAFETY: HKEY_CURRENT_USER 是系统预定义句柄；sub/name 是带 NUL 结尾的宽字符串，
+    // 查询缓冲区大小允许两个输出指针为空，只写本地的 `size`。
     let rc = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
@@ -35,6 +37,8 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
     if enabled {
         let exe = std::env::current_exe().map_err(|e| format!("获取程序路径失败：{e}"))?;
         let data = wide(&format!("\"{}\"", exe.display()));
+        // SAFETY: sub/name/data 都是带 NUL 结尾的宽字符串，在调用期间存活；
+        // 数据长度按字节传入（u16 个数 × 2），类型与 REG_SZ 一致。
         let rc = unsafe {
             RegSetKeyValueW(
                 HKEY_CURRENT_USER,
@@ -49,6 +53,8 @@ pub fn set_enabled(enabled: bool) -> Result<(), String> {
             return Err(format!("写入自启动注册表失败（错误码 {rc}）"));
         }
     } else {
+        // SAFETY: sub/name 是带 NUL 结尾的宽字符串，在调用期间存活；
+        // 只操作当前用户的 Run 键，不涉及其他句柄。
         let rc = unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, sub.as_ptr(), name.as_ptr()) };
         // 2 = ERROR_FILE_NOT_FOUND, already absent.
         if rc != 0 && rc != 2 {

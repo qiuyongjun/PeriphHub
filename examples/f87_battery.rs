@@ -1,3 +1,6 @@
+// 一次性硬件探针：直接拼 Win32 HID 调用，不进入产品路径；不逐块补 SAFETY 注释。
+#![allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
+
 // 验证 AULA F87 / 3554:FA09 接收器的 20 字节报文。
 //
 // 帧格式（来源：aula-f87-control docs/PROTOCOL.md，F87 Pro 已验）

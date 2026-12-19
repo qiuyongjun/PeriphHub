@@ -1,3 +1,6 @@
+// 一次性硬件探针：直接拼 Win32 HID 调用，不进入产品路径；不逐块补 SAFETY 注释。
+#![allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
+
 // 诊断工具：HID++（G304 + Lightspeed 接收器）写入自检。
 //
 // 与 `rapoo_selftest.rs` 同一套安全模式：先读基线，每次只改一个字段，

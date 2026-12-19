@@ -1,3 +1,6 @@
+// 一次性硬件探针：直接拼 Win32 HID 调用，不进入产品路径；不逐块补 SAFETY 注释。
+#![allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
+
 // 诊断工具：判定有线 F87（258A:010C）520 字节 feature 通道的性质。
 //
 // 三个实验：

@@ -1,3 +1,6 @@
+// 一次性硬件探针：直接拼 Win32 HID 调用，不进入产品路径；不逐块补 SAFETY 注释。
+#![allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
+
 // 诊断工具：雷柏 VT1 Pro（有线 24AE:4414 / 接收器 24AE:1214）功能自检。
 //
 // 按 `src/driver/rapoo.rs` 完全相同的帧序列逐项验证：

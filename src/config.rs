@@ -180,6 +180,8 @@ mod tests {
 
     impl Drop for LockedFile {
         fn drop(&mut self) {
+            // SAFETY: `LockedFile` 只由 `lock_for_backup` 用有效句柄构造，
+            // 且从不复制（无 Clone），析构时关闭一次。
             unsafe { CloseHandle(self.0) };
         }
     }
@@ -188,6 +190,8 @@ mod tests {
     fn lock_for_backup(path: &Path) -> LockedFile {
         use std::os::windows::ffi::OsStrExt;
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        // SAFETY: `wide` 是带 NUL 结尾的宽路径且在调用期间存活；不传安全属性、
+        // 模板或覆盖句柄，返回的句柄由 `LockedFile` 负责关闭。
         let handle = unsafe {
             CreateFileW(
                 wide.as_ptr(),

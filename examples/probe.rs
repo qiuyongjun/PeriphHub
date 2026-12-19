@@ -1,3 +1,6 @@
+// 一次性硬件探针：直接拼 Win32 HID 调用，不进入产品路径；不逐块补 SAFETY 注释。
+#![allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
+
 // 诊断工具：枚举 HID 接口，打印 caps / 报表描述符，并对厂商集合做只读探测。
 // cargo run --example probe -- [vid_hex]
 

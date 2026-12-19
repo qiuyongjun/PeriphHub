@@ -1,3 +1,6 @@
+// 一次性硬件探针：直接拼 Win32 HID 调用，不进入产品路径；不逐块补 SAFETY 注释。
+#![allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
+
 //! Throwaway probe (not part of the app): with the window ACTIVE, does the
 //! "keep WS_CAPTION|WS_THICKFRAME + zero the non-client area" recipe get a
 //! usable DWM shadow on this Win10 build?

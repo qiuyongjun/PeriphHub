@@ -5,6 +5,8 @@
 //! 泄漏这一小块堆内存，绝不释放内核可能还在写的地址。
 
 #![allow(dead_code)]
+// 一次性硬件探针：直接拼 Win32 HID 调用，不进入产品路径；不逐块补 SAFETY 注释。
+#![allow(clippy::undocumented_unsafe_blocks, unsafe_op_in_unsafe_fn)]
 
 use std::ffi::c_void;
 use std::time::Duration;

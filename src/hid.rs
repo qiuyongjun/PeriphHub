@@ -128,11 +128,15 @@ struct Interface {
 /// 从定长缓冲里取一个以 NUL 结尾的宽字符串。`max` 是缓冲能容纳的 u16 个数，
 /// 没有终止符时最多读 `max` 个，避免一路扫描到缓冲区外。
 unsafe fn wide_path(p: *const u16, max: usize) -> Vec<u16> {
-    let mut n = 0usize;
-    while n < max && *p.add(n) != 0 {
-        n += 1;
+    // SAFETY: 调用方保证 `p` 指向至少 `max` 个 u16 的有效缓冲区；扫描与切片
+    // 长度都限制在 `max` 以内，不会越界读取。
+    unsafe {
+        let mut n = 0usize;
+        while n < max && *p.add(n) != 0 {
+            n += 1;
+        }
+        std::slice::from_raw_parts(p, (n + 1).min(max)).to_vec()
     }
-    std::slice::from_raw_parts(p, (n + 1).min(max)).to_vec()
 }
 
 fn wide_to_string(buf: &[u16]) -> String {
@@ -261,15 +265,19 @@ unsafe fn container_id(set: isize, info: &SP_DEVINFO_DATA) -> Option<String> {
     // SPDRP_BASE_CONTAINERID 是 REG_SZ 的 GUID 字符串（约 78 字节），不是
     // 16 字节二进制；按旧缓冲大小查询会一直因为空间不足而走兜底分组。
     let mut buf = [0u8; 256];
-    let ok = SetupDiGetDeviceRegistryPropertyW(
-        set,
-        info,
-        SPDRP_BASE_CONTAINERID,
-        &mut ty,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        &mut needed,
-    );
+    // SAFETY: 调用方保证 `set` 与 `info` 来自同一次有效枚举；`buf` 在栈上有效，
+    // 长度按字节传入，系统最多写入该长度。
+    let ok = unsafe {
+        SetupDiGetDeviceRegistryPropertyW(
+            set,
+            info,
+            SPDRP_BASE_CONTAINERID,
+            &mut ty,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            &mut needed,
+        )
+    };
     if ok == 0 {
         return None;
     }
@@ -285,41 +293,48 @@ unsafe fn container_id(set: isize, info: &SP_DEVINFO_DATA) -> Option<String> {
 /// 节点层级是 `HID\…&MI_00\…` → `USB\…&MI_00\…` → `USB\…\…`（物理设备），
 /// 所以一路向上爬，取第一个不带 MI 后缀的实例 ID。
 unsafe fn parent_id(info: &SP_DEVINFO_DATA) -> Option<String> {
-    let mut node = info.DevInst;
-    for _ in 0..3 {
-        let mut next = 0u32;
-        if CM_Get_Parent(&mut next, node, 0) != CR_SUCCESS {
-            return None;
+    // SAFETY: 调用方保证 `info` 来自有效的设备信息集；沿 `DevInst` 父链查询，
+    // 输出缓冲区在栈上且长度按 u16 个数传入。
+    unsafe {
+        let mut node = info.DevInst;
+        for _ in 0..3 {
+            let mut next = 0u32;
+            if CM_Get_Parent(&mut next, node, 0) != CR_SUCCESS {
+                return None;
+            }
+            node = next;
+            let mut buf = [0u16; 512];
+            if CM_Get_Device_IDW(node, buf.as_mut_ptr(), buf.len() as u32, 0) != CR_SUCCESS {
+                return None;
+            }
+            let id = wide_to_string(&buf);
+            if id.is_empty() {
+                return None;
+            }
+            if !id.to_ascii_lowercase().contains("&mi_") {
+                return Some(format!("p:{id}"));
+            }
         }
-        node = next;
-        let mut buf = [0u16; 512];
-        if CM_Get_Device_IDW(node, buf.as_mut_ptr(), buf.len() as u32, 0) != CR_SUCCESS {
-            return None;
-        }
-        let id = wide_to_string(&buf);
-        if id.is_empty() {
-            return None;
-        }
-        if !id.to_ascii_lowercase().contains("&mi_") {
-            return Some(format!("p:{id}"));
-        }
+        None
     }
-    None
 }
 
 unsafe fn instance_id(set: isize, info: &SP_DEVINFO_DATA) -> String {
-    let mut buf = [0u16; 512];
-    if SetupDiGetDeviceInstanceIdW(
-        set,
-        info,
-        buf.as_mut_ptr(),
-        buf.len() as u32,
-        std::ptr::null_mut(),
-    ) == 0
-    {
-        return String::new();
+    // SAFETY: 调用方保证 `set` 与 `info` 有效；缓冲区在栈上，长度按 u16 个数传入。
+    unsafe {
+        let mut buf = [0u16; 512];
+        if SetupDiGetDeviceInstanceIdW(
+            set,
+            info,
+            buf.as_mut_ptr(),
+            buf.len() as u32,
+            std::ptr::null_mut(),
+        ) == 0
+        {
+            return String::new();
+        }
+        wide_to_string(&buf)
     }
-    wide_to_string(&buf)
 }
 
 /// 只为了读属性而打开设备。键盘/鼠标的顶层集合常被系统独占，用读写权限打开
@@ -327,15 +342,19 @@ unsafe fn instance_id(set: isize, info: &SP_DEVINFO_DATA) -> String {
 /// 权限，所以失败时退一步再试。
 unsafe fn open_for_query(path: &[u16]) -> HANDLE {
     let open = |access: u32| {
-        CreateFileW(
-            path.as_ptr(),
-            access,
-            FILE_SHARE_READ | FILE_SHARE_WRITE,
-            std::ptr::null(),
-            OPEN_EXISTING,
-            0,
-            std::ptr::null_mut(),
-        )
+        // SAFETY: 调用方保证 `path` 是带 NUL 结尾的宽路径且在调用期间存活；
+        // 不传安全属性、模板或覆盖句柄，返回句柄由调用方关闭。
+        unsafe {
+            CreateFileW(
+                path.as_ptr(),
+                access,
+                FILE_SHARE_READ | FILE_SHARE_WRITE,
+                std::ptr::null(),
+                OPEN_EXISTING,
+                0,
+                std::ptr::null_mut(),
+            )
+        }
     };
     let h = open(GENERIC_READ | GENERIC_WRITE);
     if h != INVALID_HANDLE_VALUE {
@@ -356,52 +375,58 @@ struct InterfaceCaps {
 }
 
 unsafe fn read_interface(path: &[u16]) -> Option<InterfaceCaps> {
-    let h = open_for_query(path);
-    if h == INVALID_HANDLE_VALUE {
-        return None;
-    }
-    let mut attr: HIDD_ATTRIBUTES = std::mem::zeroed();
-    attr.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
-    if HidD_GetAttributes(h, &mut attr) == 0 {
-        CloseHandle(h);
-        return None;
-    }
-    let mut product = String::new();
-    let mut manufacturer = String::new();
-    let mut buf = [0u16; 128];
-    if HidD_GetProductString(h, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as u32) != 0 {
-        product = wide_to_string(&buf);
-    }
-    let mut buf = [0u16; 128];
-    if HidD_GetManufacturerString(h, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as u32) != 0 {
-        manufacturer = wide_to_string(&buf);
-    }
-    let mut usage_page = 0;
-    let mut usage = 0;
-    let mut input_len = 0;
-    let mut output_len = 0;
-    let mut pp: isize = 0;
-    if HidD_GetPreparsedData(h, &mut pp) != 0 {
-        let mut caps: HIDP_CAPS = std::mem::zeroed();
-        if HidP_GetCaps(pp, &mut caps) >= 0 {
-            usage_page = caps.UsagePage;
-            usage = caps.Usage;
-            input_len = caps.InputReportByteLength;
-            output_len = caps.OutputReportByteLength;
+    // SAFETY: 调用方保证 `path` 有效；所有结构体在栈上并先清零/填好 `Size`，
+    // 缓冲区长度按字节传入；打开的句柄在每条返回路径上都会关闭。
+    unsafe {
+        let h = open_for_query(path);
+        if h == INVALID_HANDLE_VALUE {
+            return None;
         }
-        HidD_FreePreparsedData(pp);
+        let mut attr: HIDD_ATTRIBUTES = std::mem::zeroed();
+        attr.Size = std::mem::size_of::<HIDD_ATTRIBUTES>() as u32;
+        if HidD_GetAttributes(h, &mut attr) == 0 {
+            CloseHandle(h);
+            return None;
+        }
+        let mut product = String::new();
+        let mut manufacturer = String::new();
+        let mut buf = [0u16; 128];
+        if HidD_GetProductString(h, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as u32) != 0 {
+            product = wide_to_string(&buf);
+        }
+        let mut buf = [0u16; 128];
+        if HidD_GetManufacturerString(h, buf.as_mut_ptr() as *mut c_void, (buf.len() * 2) as u32)
+            != 0
+        {
+            manufacturer = wide_to_string(&buf);
+        }
+        let mut usage_page = 0;
+        let mut usage = 0;
+        let mut input_len = 0;
+        let mut output_len = 0;
+        let mut pp: isize = 0;
+        if HidD_GetPreparsedData(h, &mut pp) != 0 {
+            let mut caps: HIDP_CAPS = std::mem::zeroed();
+            if HidP_GetCaps(pp, &mut caps) >= 0 {
+                usage_page = caps.UsagePage;
+                usage = caps.Usage;
+                input_len = caps.InputReportByteLength;
+                output_len = caps.OutputReportByteLength;
+            }
+            HidD_FreePreparsedData(pp);
+        }
+        CloseHandle(h);
+        Some(InterfaceCaps {
+            vid: attr.VendorID,
+            pid: attr.ProductID,
+            product,
+            manufacturer,
+            usage_page,
+            usage,
+            input_len,
+            output_len,
+        })
     }
-    CloseHandle(h);
-    Some(InterfaceCaps {
-        vid: attr.VendorID,
-        pid: attr.ProductID,
-        product,
-        manufacturer,
-        usage_page,
-        usage,
-        input_len,
-        output_len,
-    })
 }
 
 /// `SetupDiEnumDeviceInterfaces` 枚举到末尾时的错误码；其它错误不能当成
@@ -409,6 +434,10 @@ unsafe fn read_interface(path: &[u16]) -> Option<InterfaceCaps> {
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 
 fn collect_interfaces() -> Result<Vec<Interface>, String> {
+    // SAFETY: 本块按 SetupAPI 的枚举约定使用句柄与缓冲区：`set` 由
+    // SetupDiGetClassDevsW 返回，每条退出路径都用 SetupDiDestroyDeviceInfoList 释放；
+    // 结构体先清零再填 `cbSize`；详情缓冲区用 u64 承载保证对齐，长度按 API 回报的
+    // `needed` 分配；所有指针只在对应调用期间使用。
     unsafe {
         let mut guid: windows_sys::core::GUID = std::mem::zeroed();
         HidD_GetHidGuid(&mut guid);
@@ -765,6 +794,9 @@ pub struct DeviceWatch {
 
 impl Drop for DeviceWatch {
     fn drop(&mut self) {
+        // SAFETY: `handle` 只在 `CM_Register_Notification` 成功后写入，`cx` 由
+        // `Box::into_raw` 产生且只在这里回收；注销失败时故意泄漏上下文，
+        // 防止系统回调访问已释放内存。
         unsafe {
             if !self.handle.is_null() {
                 let result = CM_Unregister_Notification(self.handle);
@@ -812,7 +844,7 @@ unsafe extern "system" fn on_device_change(
         // SAFETY: 注册时传进去的是 `Box::into_raw` 出来的 `WatchCtx`，只有
         // `DeviceWatch::drop` 会在注销订阅之后释放它，所以回调活着时这块内存
         // 一定有效；里面只有 `Arc<AtomicBool>` 和 `egui::Context`，都是线程安全的。
-        let cx = &*(context as *const WatchCtx);
+        let cx = unsafe { &*(context as *const WatchCtx) };
         cx.changed.store(true, Ordering::Relaxed);
         cx.ctx.request_repaint();
     }
@@ -824,6 +856,9 @@ unsafe extern "system" fn on_device_change(
 /// 返回 `None` 表示订阅失败（系统策略或旧系统），调用方退回"只能手动重新
 /// 扫描"的老行为；界面照常可用，不是致命错误。
 pub fn watch(ctx: &egui::Context, changed: Arc<AtomicBool>) -> Option<DeviceWatch> {
+    // SAFETY: GUID 与过滤器结构在调用期间有效且按 API 填好 `cbSize`；`cx` 是
+    // `Box::into_raw` 产生的上下文，注册失败时当场回收，成功则交给 `DeviceWatch`
+    // 在注销订阅之后释放。
     unsafe {
         let mut guid: windows_sys::core::GUID = std::mem::zeroed();
         HidD_GetHidGuid(&mut guid);
@@ -905,6 +940,8 @@ mod tests {
                 changed: flag.clone(),
                 ctx: egui::Context::default(),
             }));
+            // SAFETY: `cx` 是本测试用 `Box::into_raw` 创建的 `WatchCtx`，回调只读取
+            // 它，不会保存指针；上下文在所有回调结束后才回收。
             let result = unsafe {
                 on_device_change(
                     std::ptr::null_mut(),
@@ -916,6 +953,7 @@ mod tests {
             };
             assert_eq!(result, 0);
             assert!(flag.load(Ordering::Relaxed), "接口到达/移除必须置位");
+            // SAFETY: 回调已返回，`cx` 重新交还给 Box 释放一次，之后不再使用。
             unsafe { drop(Box::from_raw(cx)) };
         }
 
@@ -925,6 +963,7 @@ mod tests {
             changed: flag.clone(),
             ctx: egui::Context::default(),
         }));
+        // SAFETY: 同上一处：`cx` 来自 `Box::into_raw`，回调不保留指针，回收前已无回调。
         let result = unsafe {
             on_device_change(
                 std::ptr::null_mut(),
@@ -936,6 +975,7 @@ mod tests {
         };
         assert_eq!(result, 0);
         assert!(!flag.load(Ordering::Relaxed));
+        // SAFETY: 回调已返回，`cx` 重新交还给 Box 释放一次，之后不再使用。
         unsafe { drop(Box::from_raw(cx)) };
     }
 
