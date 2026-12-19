@@ -61,8 +61,14 @@ pub fn init() {
 /// 追加一行日志。写失败就放弃（日志不能反过来影响主流程）。
 pub fn line(level: &str, msg: &str) {
     let stamp = timestamp();
+    let text = format!("[{stamp}] {level:<5} {msg}\n");
     with_file(|f| {
-        let _ = writeln!(f, "[{stamp}] {level:<5} {msg}");
+        // 写入成功才累计字节数；失败时返回 0，滚动判断留到下一次成功写入。
+        if f.write_all(text.as_bytes()).is_ok() {
+            text.len() as u64
+        } else {
+            0
+        }
     });
 }
 
@@ -75,7 +81,11 @@ fn path() -> Option<PathBuf> {
     })
 }
 
-fn with_file(f: impl FnOnce(&mut std::fs::File)) {
+/// 加锁后写入，返回本次实际写入的字节数。
+///
+/// 字节数由调用方按写入内容累加，不再每行都向系统查询文件长度——
+/// 之前每条日志都要多一次 `metadata()` 内核往返。
+fn with_file(f: impl FnOnce(&mut std::fs::File) -> u64) {
     let mut guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
     // 超限就先关句柄再滚动：Windows 上打开着的文件改不了名。
     if guard.as_ref().is_some_and(|l| l.written > MAX_BYTES) {
@@ -102,10 +112,7 @@ fn with_file(f: impl FnOnce(&mut std::fs::File)) {
             });
     }
     if let Some(log) = guard.as_mut() {
-        f(&mut log.file);
-        if let Ok(m) = log.file.metadata() {
-            log.written = m.len();
-        }
+        log.written += f(&mut log.file);
     }
 }
 
@@ -116,6 +123,7 @@ fn timestamp() -> String {
 
     // SAFETY: 纯输出参数，`st` 是栈上有效的 SYSTEMTIME。
     let mut st: SYSTEMTIME = unsafe { std::mem::zeroed() };
+    // SAFETY: `GetLocalTime` 只把当前时间写入调用方提供的 SYSTEMTIME，不保留指针。
     unsafe { GetLocalTime(&mut st) };
     if st.wYear == 0 {
         return "-".to_string();
