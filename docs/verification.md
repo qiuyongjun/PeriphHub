@@ -360,3 +360,118 @@ Markdown 模板生成，不需要安装文档阅读工具。
 - 未执行：真机通信、读写与断电回读、休眠/拔插/换配、Release 构建与打包。现有
   `dist` 产物属于 `v0.3.0-beta.7` tag，不包含本次整合内容；下次冻结需打
   `v0.3.0-beta.8` tag、导出源码归档并重新构建打包。
+
+## 2026-12-16：beta.8 Release 构建、打包修复与只读冒烟（未发布）
+
+源码：功能提交 `cae9570`，本批打包修复提交 `84d289d`。
+环境：Windows 10.0.19045 x64，Rust 1.96.0，Inno Setup 6.7.3。
+
+### 构建
+
+`cargo build --release --locked --offline` 成功，耗时 5 分 39 秒。
+
+- `target\release\PeriphHub.exe`：12,218,880 字节，FileVersion / ProductVersion
+  均为 `0.3.0-beta.8`。
+- `target\release\PeriphHubDiagnose.exe`：1,198,592 字节，FileVersion /
+  ProductVersion 均为 `0.3.0-beta.8`。
+
+### 打包修复
+
+此前 `README.md` 链接到 `TRIAL.md`，但便携包与安装包只携带
+README、LICENSE、CONTRIBUTING、CHANGELOG 与 `docs\*`，产物中的链接失效。
+
+- `scripts/package.ps1`：便携包根目录追加复制 `TRIAL.md`、`TRIAL.txt`。
+- `installer/periphhub.iss`：`[Files]` 追加 `TRIAL.md`、`TRIAL.txt`。
+- 修复后 `README.md` 中 `[试用入口](TRIAL.md)` 在两类产物中均可解析。
+
+### 产物
+
+`pwsh scripts/package.ps1 -SkipBuild` 成功（Inno Setup 6.7.3 编译耗时 4.125 秒）：
+
+- `dist\PeriphHub-v0.3.0-beta.8-win-x64.zip`：6,025,777 字节，
+  SHA256 `d627eda99c029e9fb65b34d775c7fc992c6fe8f8c1a6d6d4709410696b895578`。
+- `dist\PeriphHub-v0.3.0-beta.8-win-x64-setup.exe`：6,287,100 字节，
+  FileVersion `0.3.0.0`、ProductVersion `0.3.0-beta.8`，SHA256
+  `1d510432f78bce605859d26adfb33ab7bed80abda05594c461ef971983854a25`。
+- `dist\SHA256SUMS.txt` 已更新为上述两份产物；重新计算文件哈希与清单逐项一致。
+- 便携包内含 `TRIAL.md`、`TRIAL.txt`；包内两份程序与 `target\release\` 产物的
+  SHA256 一致。
+
+### 只读冒烟
+
+将便携包解压到含中文和空格的临时目录后执行（未写入设备、未启动 GUI）：
+
+- `PeriphHubDiagnose --help` 与 `list --json --output`：退出码 0，枚举到
+  Rapoo VT1 Pro（有线 `24AE:4414`）与 BY Tech 通用有线键盘（`258A:010C`）。
+- `PeriphHubDiagnose inspect --device 1 --json --output`：退出码 0；读到 7 档
+  DPI `400/800/1200/1600/3200/6400/26000`、活动档 3、回报率 500 Hz、LOD 2、
+  移动同步/直线/波纹修正均为 false、按下/抬起防抖 8/8 ms、休眠 10 分钟；
+  `battery` 为 `unknown`（有线模式既有结论）；`trace` 22 帧、`dropped=0`。
+- `pwsh scripts/smoke.ps1 -Diagnose <解压目录>\PeriphHubDiagnose.exe
+  -RequiredFields dpi,polling_hz`：`PASS: 0.3.0-beta.8 Rapoo VT1 Pro;
+  ok reads: 9/10`，退出码 0。
+
+### 未执行
+
+真机写入、回读与断电保存，立即退出、休眠唤醒、写入中拔插/重扫、接收器换配，
+G304 / GPW 真机复测，安装器实际安装，GUI 启动与交互，beta.8 试用资料包生成。
+上述结果仅为构建、打包与只读路径验证，不计入真机读写验收。
+
+## 2026-12-19：beta.8 传输层加固与产物重建（未发布）
+
+源码：`84d289d` 之上的本批加固提交 `468fb8c`。
+环境：Windows 10.0.19045 x64，Rust 1.96.0，Inno Setup 6.7.3；
+VT1 Pro 有线 `24AE:4414` 已连接。
+
+### 改动
+
+- 传输层为取消后未确认完成而放弃的读写设总上限 `MAX_ABANDONED_IO = 32`。
+  达到上限后标记句柄停用：`alive()` 返回假交给上层重建，新读写直接返回统一
+  原因，不再累积事件句柄与缓冲；读、写共用同一份额度，`BlockingHid::alive()`
+  同时检查控制句柄。新增 `abandoned_io_limit_disables_the_handle` 与
+  `abandoned_writes_share_the_same_limit`。
+- 主题与无边框窗口圆角命中补充 4 项纯逻辑测试：电量阈值与文本封顶、
+  `theme::rounded_contains`、`chrome::in_round_rect`。
+- 只读诊断句柄权限尝试**已撤回**：曾把 strict 会话改为 `GENERIC_READ` 打开，
+  想作为协议层白名单之外的权限边界。真机 VT1 Pro 上 `inspect` 随即失败
+  （`snapshot` / `battery` 均为“发送命令失败”，`trace` 仅 2 帧），原因是
+  只读诊断仍需发送请求帧。恢复 `GENERIC_READ | GENERIC_WRITE` 后同一命令
+  通过；代码注释已记录原因，只读边界继续由协议层白名单与 strict 发送限制保证。
+
+### 自动检查
+
+- `cargo test --locked --offline`：385 通过、0 失败、1 项真机枚举忽略（新增 6 项）。
+- `cargo clippy --all-targets --locked --offline -- -D warnings`、`cargo fmt --all --check`、
+  `git diff --check`：通过。
+
+### 构建与打包
+
+`cargo build --release --locked --offline` 成功，耗时 3 分 00 秒。
+
+- `PeriphHub.exe`：12,219,392 字节；`PeriphHubDiagnose.exe`：1,199,104 字节；
+  FileVersion / ProductVersion 均为 `0.3.0-beta.8`。
+- `pwsh scripts/package.ps1 -SkipBuild` 成功（Inno Setup 编译 3.594 秒）：
+  - `dist\PeriphHub-v0.3.0-beta.8-win-x64.zip`：5,865,090 字节，SHA256
+    `0b4391847d121c461f0e1aafba9b43cc905fdcc62f21b940ae5b2694509b15ae`。
+  - `dist\PeriphHub-v0.3.0-beta.8-win-x64-setup.exe`：6,289,755 字节，
+    ProductVersion `0.3.0-beta.8`，SHA256
+    `628a0332d25455f4bc8fe3149c108710247d67b6de542ffd90d48e30589002a3`。
+  - `dist\SHA256SUMS.txt` 已更新，两份产物逐项 `Get-FileHash` 与清单一致。
+  - 12-16 的本地 beta.8 产物已被本次重建覆盖；12-16 记录中的旧哈希不再对应
+    `dist\` 当前文件。
+
+### 真机只读冒烟
+
+- 加固后的调试构建（撤回只读句柄尝试后）：`PASS: 0.3.0-beta.8 Rapoo VT1 Pro;
+  ok reads: 9/10`，`trace` 22 帧、`dropped=0`，退出码 0。
+- 新 Release 程序：同样 `PASS`（9/10），`trace` 22 帧。
+- 将新 ZIP 解压到含中文和空格的临时目录：含 `TRIAL.md` / `TRIAL.txt`；包内
+  两份程序 SHA256 与 `target\release\` 产物一致；从解压目录执行
+  `scripts/smoke.ps1 -RequiredFields dpi,polling_hz` 退出码 0，临时目录已清理。
+- `battery` 仍为 `unknown`（有线模式既有结论），不计入失败。
+
+### 未执行
+
+真机写入、回读与断电保存，立即退出、休眠唤醒、写入中拔插/重扫、接收器换配，
+G304 / GPW 真机复测，安装器实际安装，GUI 启动与交互，beta.8 试用资料包生成。
+本轮只验证读取路径与构建打包，不计入真机读写验收；本批改动尚未打 tag 或公开。
