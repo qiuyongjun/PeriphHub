@@ -140,12 +140,10 @@ pub(crate) struct ReplayTransport {
     pending: VecDeque<Scripted>,
     /// 已排期但还没交出去的应答；包含旧请求的迟到帧，跨请求保留。
     scheduled: Vec<Scheduled>,
-    /// 虚拟时间：只在 `recv` 等待时前进，不真实睡眠。
-    now: Duration,
     seq: u64,
     log: ReplayLog,
-    /// 与驱动共享的时钟。协议层的总预算必须按这条时间轴算，否则回放推进
-    /// 虚拟时间、协议算真实时间，迟到的应答会被当成预算内到达。
+    /// 与驱动共享的时钟，同时也是回放自己的“现在”。协议层的总预算和驱动的
+    /// `sleep` 都推进这条时间轴，否则迟到的应答会被当成预算内到达。
     clock: Arc<VirtualClock>,
 }
 
@@ -223,7 +221,6 @@ impl ReplayTransport {
             Self {
                 pending,
                 scheduled: Vec::new(),
-                now: Duration::ZERO,
                 seq: 0,
                 log: log.clone(),
                 clock: Arc::new(VirtualClock::new()),
@@ -242,10 +239,10 @@ impl ReplayTransport {
         self.clock.clone()
     }
 
-    /// 推进虚拟时间，并同步给驱动侧时钟。
+    /// 推进虚拟时间。时钟本身只前进不回退，驱动侧调用 `sleep` 推过的部分
+    /// 也会保留在同一根时间轴上。
     fn advance_to(&mut self, at: Duration) {
-        self.now = self.now.max(at);
-        self.clock.set_elapsed(self.now);
+        self.clock.set_elapsed(at);
     }
 }
 
@@ -267,10 +264,11 @@ impl HidTransport for ReplayTransport {
             )));
         }
         let next = self.pending.pop_front().expect("已检查非空");
+        let now = self.clock.elapsed();
         for (frame, delay) in next.responses.into_iter().zip(next.delays) {
             // 逐帧时延让“陈旧帧在预算内、真正的应答超出预算”这种现场也能
             // 用虚拟时钟复现；没写时延的帧沿用交换级 delay。
-            let due = self.now + delay.unwrap_or(next.delay);
+            let due = now + delay.unwrap_or(next.delay);
             self.scheduled.push(Scheduled {
                 due,
                 seq: self.seq,
@@ -284,7 +282,7 @@ impl HidTransport for ReplayTransport {
     }
 
     fn recv(&mut self, timeout: Duration) -> Result<Option<Vec<u8>>, String> {
-        let horizon = self.now + timeout;
+        let horizon = self.clock.elapsed() + timeout;
         if let Some(pos) = self.scheduled.iter().position(|s| s.due <= horizon) {
             let scheduled = self.scheduled.remove(pos);
             // 到期时间可能早于当前虚拟时间（上一轮等待已经越过它）。

@@ -11,7 +11,7 @@
 //! keyboard lighting/keymap settings requires a separate settings model, not
 //! more fields here.
 
-mod clock;
+pub(crate) mod clock;
 pub mod hidpp;
 pub mod rapoo;
 mod registry;

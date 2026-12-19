@@ -1,19 +1,26 @@
-//! 协议层的时间来源。
+//! 协议层与采集调度共用的时间来源。
 //!
 //! 生产路径用 [`SystemClock`]。回放测试注入 [`VirtualClock`]：传输层按虚拟
 //! 时间交付应答，协议层也必须用同一根时间轴算总预算，否则两边各走一套——
 //! 回放推进虚拟时间、协议算真实时间，迟到的应答就会被当成“预算内到达”，
 //! 本该超时的用例一条也测不出来。
+//!
+//! 采集线程（`devices::run_worker`）同样只从 [`Clock`] 取当前时刻：测试注入
+//! 虚拟时钟后，写入超时结算、写后确认重试、退出排空这些调度分支不必真的
+//! 等满生产超时就能验证。
 
 #[cfg(test)]
 use std::sync::atomic::{AtomicU64, Ordering};
-#[cfg(test)]
-use std::time::Duration;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-/// 协议层唯一的时间入口。生产只有一个实现，测试注入虚拟实现。
+/// 协议层与采集调度的唯一时间入口。生产只有一个实现，测试注入虚拟实现。
 pub(crate) trait Clock: Send + Sync {
     fn now(&self) -> Instant;
+    /// 等待 `d`。生产是真实睡眠；虚拟时钟只把时间轴向前推 `d`。
+    ///
+    /// 驱动里的协议节奏（雷柏命令间隔、提交保护期等）都走这里，测试才不会
+    /// 为了跑完一份回放真的睡上几百毫秒。
+    fn sleep(&self, d: Duration);
 }
 
 /// 墙钟：生产路径。
@@ -23,11 +30,15 @@ impl Clock for SystemClock {
     fn now(&self) -> Instant {
         Instant::now()
     }
+
+    fn sleep(&self, d: Duration) {
+        std::thread::sleep(d);
+    }
 }
 
-/// 虚拟时钟：只在回放推进时前进，测试不用真的等待。
+/// 虚拟时钟：只在测试推进时前进，不用真的等待。
 ///
-/// 只在测试构建里存在：回放本身是 `cfg(test)` 模块。
+/// 只在测试构建里存在：回放和采集线程测试都在 `cfg(test)` 下使用它。
 #[cfg(test)]
 ///
 /// 时间轴从创建时刻起算，`now()` 返回“创建时刻 + 已流逝”，因此协议里的
@@ -77,6 +88,10 @@ impl Clock for VirtualClock {
         // 偏移量是测试里的毫秒量级，不会溢出。
         self.base + self.elapsed()
     }
+
+    fn sleep(&self, d: Duration) {
+        self.set_elapsed(self.elapsed() + d);
+    }
 }
 
 #[cfg(test)]
@@ -105,5 +120,16 @@ mod tests {
         let before = SystemClock.now();
         let after = SystemClock.now();
         assert!(after >= before);
+    }
+
+    /// 虚拟睡眠不真实等待，只推进时间轴；驱动里的协议节奏因此可以直接
+    /// 用 `sleep`，测试仍然瞬间跑完。
+    #[test]
+    fn virtual_clock_sleep_only_advances_the_timeline() {
+        let clock = VirtualClock::new();
+        let start = clock.now();
+        clock.sleep(Duration::from_millis(80));
+        assert_eq!(clock.now() - start, Duration::from_millis(80));
+        assert_eq!(clock.elapsed(), Duration::from_millis(80));
     }
 }
