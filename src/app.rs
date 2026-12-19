@@ -42,6 +42,24 @@ struct ErrToast {
     done: bool,
 }
 
+/// 错误浮层在 `elapsed` 时刻的不透明度：保持期全不透明，淡出期线性降到 0；
+/// 整个展示周期走完后返回 `None`，调用方据此把这一轮标成结束。
+fn toast_alpha(elapsed: Duration) -> Option<f32> {
+    if elapsed >= ERR_TOAST_HOLD + ERR_TOAST_FADE {
+        return None;
+    }
+    if elapsed < ERR_TOAST_HOLD {
+        return Some(1.0);
+    }
+    Some(1.0 - (elapsed - ERR_TOAST_HOLD).as_secs_f32() / ERR_TOAST_FADE.as_secs_f32())
+}
+
+/// 同一条错误还在 `last_error` 里挂着时沿用原来的计时；只有换了错误内容
+/// （或之前没有提示）才重新起一轮，避免每帧刷新起点、淡出永远走不完。
+fn toast_needs_restart(current: Option<&str>, err: &str) -> bool {
+    current != Some(err)
+}
+
 const MAIN_SIZE: Vec2 = Vec2::new(1024.0, 720.0);
 const MAIN_MIN: Vec2 = Vec2::new(600.0, 520.0);
 /// Stands in for "no upper bound": winit rejects infinity here.
@@ -894,30 +912,25 @@ impl Panel {
                     // 只有换了一条错误才重新起算。同一条错误还在
                     // `last_error` 里挂着时保持原计时，否则每帧刷新一次
                     // `at`，提示永远走不完淡出（见 `ErrToast::done`）。
-                    if self.err_toast.as_ref().is_none_or(|t| t.msg != *err) {
+                    if toast_needs_restart(self.err_toast.as_ref().map(|t| t.msg.as_str()), err) {
                         self.err_toast = Some(ErrToast {
                             msg: err.clone(),
                             at: Instant::now(),
                             done: false,
                         });
                     }
-                    if let Some(t) = &mut self.err_toast {
-                        if !t.done && t.at.elapsed() >= ERR_TOAST_HOLD + ERR_TOAST_FADE {
+                    if let Some(t) = self.err_toast.as_mut() {
+                        if !t.done && toast_alpha(t.at.elapsed()).is_none() {
                             t.done = true;
                         }
                     }
                     if let Some(t) = self.err_toast.as_ref().filter(|t| !t.done) {
-                        let elapsed = t.at.elapsed();
-                        let alpha = if elapsed < ERR_TOAST_HOLD {
-                            1.0
-                        } else {
-                            1.0 - (elapsed - ERR_TOAST_HOLD).as_secs_f32()
-                                / ERR_TOAST_FADE.as_secs_f32()
-                        };
-                        if alpha < 1.0 {
-                            ui.ctx().request_repaint_after(Duration::from_millis(50));
+                        if let Some(alpha) = toast_alpha(t.at.elapsed()) {
+                            if alpha < 1.0 {
+                                ui.ctx().request_repaint_after(Duration::from_millis(50));
+                            }
+                            toast = Some(("操作失败", t.msg.clone(), alpha));
                         }
-                        toast = Some(("操作失败", t.msg.clone(), alpha));
                     }
                 }
             }
@@ -1857,11 +1870,15 @@ fn monitor_work_areas(scale: f32) -> Vec<egui::Rect> {
         _clip: *mut RECT,
         data: isize,
     ) -> BOOL {
-        let out = &mut *(data as *mut Vec<RECT>);
-        let mut info: MONITORINFO = std::mem::zeroed();
-        info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
-        if GetMonitorInfoW(monitor, &mut info) != 0 {
-            out.push(info.rcWork);
+        // SAFETY: `data` 由 `EnumDisplayMonitors` 的调用方传入，指向活到枚举
+        // 返回之后的 `Vec<RECT>`；`info` 在栈上、先清零并填好 `cbSize`。
+        unsafe {
+            let out = &mut *(data as *mut Vec<RECT>);
+            let mut info: MONITORINFO = std::mem::zeroed();
+            info.cbSize = std::mem::size_of::<MONITORINFO>() as u32;
+            if GetMonitorInfoW(monitor, &mut info) != 0 {
+                out.push(info.rcWork);
+            }
         }
         TRUE
     }
@@ -2024,8 +2041,12 @@ unsafe extern "system" fn window_hook(
     if old == 0 {
         return 0;
     }
-    let old_proc: WNDPROC = std::mem::transmute(old);
-    CallWindowProcW(old_proc, hwnd, msg, wparam, lparam)
+    // SAFETY: `old` 是本模块通过 `SetWindowLongPtrW` 保存的原始窗口过程地址，
+    // 非零即有效；参数由系统原样传入，这里只做转发。
+    unsafe {
+        let old_proc: WNDPROC = std::mem::transmute(old);
+        CallWindowProcW(old_proc, hwnd, msg, wparam, lparam)
+    }
 }
 
 /// 区域比可见卡片向外扩的物理像素：egui 的边缘羽化占 1px，取整最多再偏
@@ -2066,6 +2087,7 @@ fn apply_card_region(hwnd: windows_sys::Win32::Foundation::HWND) {
     let card_inset = f32::from_bits(CARD_INSET.load(Ordering::Relaxed));
     let card_radius = f32::from_bits(CARD_RADIUS_PX.load(Ordering::Relaxed));
     // 系统缩放处于模态循环时还没有新一帧，直接读取最大化状态。
+    // SAFETY: `hwnd` 是本进程的主窗口句柄，`IsZoomed` 只读窗口状态，不转移所有权。
     let geometry = if unsafe { IsZoomed(hwnd) } != 0 {
         None
     } else {
@@ -2097,6 +2119,8 @@ fn apply_card_region(hwnd: windows_sys::Win32::Foundation::HWND) {
         right: 0,
         bottom: 0,
     };
+    // SAFETY: `hwnd` 是本窗口的有效句柄；两个调用只把结果写入栈上的 `origin` 和
+    // `frame`，结构体在调用期间存活且类型与 API 匹配。
     unsafe {
         if ClientToScreen(hwnd, &mut origin) == 0 || GetWindowRect(hwnd, &mut frame) == 0 {
             return;
@@ -2177,6 +2201,8 @@ fn is_win11() -> bool {
         .collect();
     let mut buf = [0u16; 16];
     let mut size = (buf.len() * 2) as u32;
+    // SAFETY: sub/name 是带 NUL 结尾的宽字符串且在调用期间存活；`buf` 是栈上
+    // 有效缓冲区，`size` 传入它的字节容量，系统不会写出超过该长度的数据。
     let rc = unsafe {
         RegGetValueW(
             HKEY_LOCAL_MACHINE,
@@ -2202,6 +2228,40 @@ fn is_win11() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 错误浮层先保持 5 秒，再用 1 秒线性淡出；周期走完后返回 None，
+    /// 否则同一轮提示会在每帧重新出现。
+    #[test]
+    fn toast_holds_then_fades_out() {
+        assert_eq!(toast_alpha(Duration::ZERO), Some(1.0));
+        assert_eq!(
+            toast_alpha(ERR_TOAST_HOLD - Duration::from_millis(1)),
+            Some(1.0)
+        );
+        assert_eq!(toast_alpha(ERR_TOAST_HOLD), Some(1.0));
+        let half =
+            toast_alpha(ERR_TOAST_HOLD + Duration::from_millis(500)).expect("淡出中途仍在展示");
+        assert!((half - 0.5).abs() < 1e-6, "淡出一半应为半透明，实际 {half}");
+        assert_eq!(
+            toast_alpha(ERR_TOAST_HOLD + ERR_TOAST_FADE),
+            None,
+            "正好走完周期就结束，不能卡在 alpha=0 继续占着浮层"
+        );
+        assert_eq!(
+            toast_alpha(Duration::from_secs(30)),
+            None,
+            "同一条错误挂很久也不能重新冒出来"
+        );
+    }
+
+    /// 同一条错误每帧都出现时沿用原计时；换一条错误、或用户重新操作清掉
+    /// 提示后才重新起算。
+    #[test]
+    fn toast_restarts_only_for_a_new_message() {
+        assert!(toast_needs_restart(None, "写入失败"));
+        assert!(!toast_needs_restart(Some("写入失败"), "写入失败"));
+        assert!(toast_needs_restart(Some("写入失败"), "设备无响应"));
+    }
 
     /// 区域边界必须落在卡片外面至少 1px：正好压在卡片上时，egui 那 1px 羽化
     /// 会被单色掩码啃掉，圆角就露出一排台阶（beta.3 之前的实际症状）。常见
