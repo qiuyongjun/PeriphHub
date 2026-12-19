@@ -7,6 +7,9 @@ tag `v0.3.0-beta.8` 发布 GitHub Pre-release。仍是预览版本：未完成�
 打包修复 `84d289d` 及后续加固提交（当前 `main`），在 beta.7 的 GPW 有线 / C539
 接收器运行态适配基础上，整合 beta.6 冻结线的稳定性修复。
 
+本文件是当前版本状态的唯一事实源：README、支持矩阵与适配说明只链接到这里。
+之后主线上的未发布改动见 [CHANGELOG](../CHANGELOG.md)「未发布」段落。
+
 ## 本批范围
 
 - 传输层：控制端点发送改用可取消的异步 IOCTL，与中断发送共享 500ms 总预算；
@@ -25,7 +28,8 @@ tag `v0.3.0-beta.8` 发布 GitHub Pre-release。仍是预览版本：未完成�
 
 ## 验证与限制
 
-- 自动检查：`cargo test --locked` 385 通过、0 失败、1 项真机枚举忽略；
+- 自动检查：`cargo test --locked` 在 beta.8 tag 上 385 通过、0 失败、1 项真机枚举
+  忽略；当前主线 388 通过（新增时钟与浮层提示用例，见 CHANGELOG「未发布」）。
   `cargo clippy --all-targets --locked -- -D warnings`、`cargo fmt --all --check`、
   `git diff --check` 通过。
 - 真机只读冒烟：VT1 Pro 有线 `24AE:4414`，`smoke.ps1 -RequiredFields dpi,polling_hz`
