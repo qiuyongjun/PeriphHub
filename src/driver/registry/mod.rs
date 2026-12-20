@@ -710,6 +710,21 @@ fn rapoo_layout(entry: &RapooLayoutEntry) -> Result<&'static rapoo::RapooLayout,
     if entry.dpi_read_len == 0 {
         return Err("dpi_read_len 不能为 0".into());
     }
+    // 读帧数据区只有 [4..32]（28 字节）；超过时运行期读配置必然失败。
+    if entry.dpi_read_len > 28 {
+        return Err(format!(
+            "dpi_read_len {} 超出 32 字节读帧的数据区上限 28",
+            entry.dpi_read_len
+        ));
+    }
+    // 写后确认与读块都按 4 字节块比对；非对齐长度会丢掉末尾残块，确认
+    // 永远找不到写入目标。
+    if !entry.dpi_read_len.is_multiple_of(4) {
+        return Err(format!(
+            "dpi_read_len {} 必须是 4 的倍数（按 4 字节块回读确认）",
+            entry.dpi_read_len
+        ));
+    }
     if entry.stage_count_at >= entry.dpi_read_len || entry.active_stage_at >= entry.dpi_read_len {
         return Err(format!(
             "stage_count_at {} / active_stage_at {} 超出 dpi_read_len {}",
@@ -722,6 +737,45 @@ fn rapoo_layout(entry: &RapooLayoutEntry) -> Result<&'static rapoo::RapooLayout,
             entry.max_stages, entry.dpi_read_len
         ));
     }
+    let dpi_bytes = entry.max_stages as usize * 2;
+    for (field, value) in [
+        ("stage_count_at", entry.stage_count_at),
+        ("active_stage_at", entry.active_stage_at),
+    ] {
+        if value < dpi_bytes {
+            return Err(format!(
+                "{field} {value} 落在 DPI 档位数据区 0..{dpi_bytes} 内，会与档位字节混读"
+            ));
+        }
+    }
+    if !entry.dpi_x_addr.is_multiple_of(4) || !entry.dpi_y_addr.is_multiple_of(4) {
+        return Err(format!(
+            "dpi_x_addr 0x{:08X} / dpi_y_addr 0x{:08X} 必须按 4 字节对齐（回读按块比对）",
+            entry.dpi_x_addr, entry.dpi_y_addr
+        ));
+    }
+    for (field, addr, span) in [
+        ("poll_addr", entry.poll_addr, 4u32),
+        ("lod_addr", entry.lod_addr, 4),
+        ("dpi_x_addr", entry.dpi_x_addr, entry.dpi_read_len as u32),
+        ("dpi_y_addr", entry.dpi_y_addr, entry.dpi_read_len as u32),
+        ("active_stage_addr", entry.active_stage_addr, 4),
+        ("debounce_addr", entry.debounce_addr, 4),
+    ] {
+        if addr.checked_add(span).is_none() {
+            return Err(format!("{field} 0x{addr:08X} 加读取长度后溢出 32 位地址"));
+        }
+    }
+    let x_end = entry.dpi_x_addr + entry.dpi_read_len as u32;
+    let active_in_x = entry.active_stage_addr >= entry.dpi_x_addr
+        && entry.active_stage_addr <= x_end - 4
+        && (entry.active_stage_addr - entry.dpi_x_addr).is_multiple_of(4);
+    if !active_in_x {
+        return Err(format!(
+            "active_stage_addr 0x{:08X} 必须是 dpi_x 读块 0x{:08X}..0x{:08X} 内的 4 字节对齐块",
+            entry.active_stage_addr, entry.dpi_x_addr, x_end
+        ));
+    }
     for (field, value) in [
         ("flags_offset", entry.flags_offset),
         ("debounce_press_at", entry.debounce_press_at),
@@ -731,6 +785,15 @@ fn rapoo_layout(entry: &RapooLayoutEntry) -> Result<&'static rapoo::RapooLayout,
         if value >= 4 {
             return Err(format!("{field} 必须落在 4 字节块内：{value}"));
         }
+    }
+    if entry.line_flag == 0 || entry.wave_flag == 0 {
+        return Err("line_flag / wave_flag 不能为 0（置位表示关闭，0 会让开关失效）".into());
+    }
+    if entry.line_flag == entry.wave_flag {
+        return Err(format!(
+            "line_flag 与 wave_flag 不能相同（0x{:02X}），否则两项修正共用同一位",
+            entry.line_flag
+        ));
     }
     if entry.battery_link_flags.is_empty() {
         return Err("battery_link_flags 不能为空（否则电量永远读不出来）".into());
@@ -786,15 +849,18 @@ fn hidpp_layout(entry: &HidppLayoutEntry) -> Result<&'static hidpp::HidppLayout,
     if entry.stages > u8::MAX as usize {
         return Err("stages 超出配置命令与快照的 8 位档位范围".into());
     }
+    // 扇区最后两字节是重算后的 CRC，可编辑字段不能被它覆盖，否则写入
+    // 回读比对永远看不到该字段，却可能把 CRC 当数据“确认通过”。
+    let content_end = entry.sector_len - 2;
     let dpi_end = entry
         .stages
         .checked_mul(2)
         .and_then(|len| entry.dpi_at.checked_add(len))
         .ok_or("DPI 表越界：dpi_at / stages 计算溢出")?;
-    if dpi_end > entry.sector_len {
+    if dpi_end > content_end {
         return Err(format!(
-            "DPI 表越界：dpi_at {} + {} 档 × 2 > sector_len {}",
-            entry.dpi_at, entry.stages, entry.sector_len
+            "DPI 表越界：dpi_at {} + {} 档 × 2 > 可编辑区末尾 {}（CRC 占最后 2 字节）",
+            entry.dpi_at, entry.stages, content_end
         ));
     }
     for (field, value) in [
@@ -805,6 +871,26 @@ fn hidpp_layout(entry: &HidppLayoutEntry) -> Result<&'static hidpp::HidppLayout,
         if value >= entry.sector_len {
             return Err(format!("{field} 超出扇区：{value} ≥ {}", entry.sector_len));
         }
+    }
+    for (field, value) in [
+        ("report_rate_at", entry.report_rate_at),
+        ("default_index_at", entry.default_index_at),
+    ] {
+        if value >= content_end {
+            return Err(format!(
+                "{field} {value} 落在 CRC 尾区 {}..{} 内",
+                content_end, entry.sector_len
+            ));
+        }
+    }
+    if entry.report_rate_at == entry.default_index_at
+        || (entry.dpi_at..dpi_end).contains(&entry.report_rate_at)
+        || (entry.dpi_at..dpi_end).contains(&entry.default_index_at)
+    {
+        return Err(format!(
+            "可编辑区重叠：report_rate_at {} / default_index_at {} / DPI 表 {}..{}",
+            entry.report_rate_at, entry.default_index_at, entry.dpi_at, dpi_end
+        ));
     }
     if entry.tail_overlap >= HIDPP_PAYLOAD_LEN {
         return Err("tail_overlap 必须小于 HID++ 载荷长度 16".into());
@@ -863,7 +949,7 @@ impl CapsEntry {
             }
         }
         let access = |field: &str, raw: Option<&String>| access(field, raw);
-        Ok(Caps {
+        let caps = Caps {
             dpi: access("dpi", self.dpi.as_ref())?,
             dpi_stages: access("dpi_stages", self.dpi_stages.as_ref())?,
             polling: access("polling", self.polling.as_ref())?,
@@ -875,7 +961,12 @@ impl CapsEntry {
             debounce_release: access("debounce_release", self.debounce_release.as_ref())?,
             sleep: access("sleep", self.sleep.as_ref())?,
             battery: access("battery", self.battery.as_ref())?,
-        })
+        };
+        // 两个协议都没有电量写入命令；数据不能声明一个做不到的可写能力。
+        if caps.battery.write {
+            return Err("caps.battery 只能为 \"r\"：协议没有电量写入命令".into());
+        }
+        Ok(caps)
     }
 }
 
@@ -892,7 +983,6 @@ fn has_write(caps: Caps) -> bool {
         caps.debounce_press,
         caps.debounce_release,
         caps.sleep,
-        caps.battery,
     ]
     .iter()
     .any(|a| a.write)
@@ -996,6 +1086,14 @@ impl LimitsEntry {
             return Err(
                 "lod_scale / lod_recommended 需要连同 lod 范围一起写；没有 lod 时删掉".into(),
             );
+        }
+        if let Some(s) = &self.lod_scale {
+            let max = (lod.1 as u32)
+                .checked_mul(s.step_tenths as u32)
+                .and_then(|v| v.checked_add(s.base_tenths as u32));
+            if max.is_none_or(|v| v > u16::MAX as u32) {
+                return Err("lod_scale 换算超出 u16 显示范围".into());
+            }
         }
         let lod_recommended = match self.lod_recommended {
             Some([lo, hi]) => {

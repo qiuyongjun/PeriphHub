@@ -881,6 +881,113 @@ wave_flag = 0x02
     assert!(err.contains("属于 rapoo 协议"), "{err}");
 }
 
+/// 雷柏布局的读长度、档位索引与修正标志位必须在加载期自洽：读帧数据区只有
+/// 28 字节，写后确认按 4 字节块比对，档位数字段也不能压进档位数据区。
+#[test]
+fn rejects_inconsistent_rapoo_layout() {
+    let layout = r#"
+[[rapoo_layout]]
+name = "probe"
+poll_addr = 0x0880
+lod_addr = 0x0884
+dpi_x_addr = 0x0888
+dpi_y_addr = 0x08C8
+active_stage_addr = 0x0898
+debounce_addr = 0x08C0
+flags_offset = 3
+stage_count_at = 14
+active_stage_at = 16
+dpi_read_len = 24
+max_stages = 7
+battery_link_flags = [1, 2]
+write_ack = 0x00
+commit_ack = 0x7D
+debounce_press_at = 0
+debounce_release_at = 1
+sleep_at = 2
+line_flag = 0x01
+wave_flag = 0x02
+"#;
+    let device = |layout_name: &str| {
+        format!(
+            r#"
+[[device]]
+vid = 0x1111
+pid = 0x2222
+brand = "Test"
+model = "M"
+kind = "mouse"
+protocol = "rapoo"
+layout = "{layout_name}"
+evidence = "imported"
+source = "单元测试"
+
+[device.limits]
+dpi = [100, 26000]
+polling_hz = [1000]
+debounce = [1, 32]
+sleep = [5, 120]
+lod = [1, 11]
+{}
+"#,
+            mouse_caps("r")
+        )
+    };
+    assert!(parse_one(&format!("{layout}{}", device("probe"))).is_ok());
+
+    for (from, to, expect) in [
+        ("dpi_read_len = 24", "dpi_read_len = 30", "上限 28"),
+        ("dpi_read_len = 24", "dpi_read_len = 22", "4 的倍数"),
+        ("stage_count_at = 14", "stage_count_at = 12", "档位数据区"),
+        ("active_stage_at = 16", "active_stage_at = 13", "档位数据区"),
+        ("line_flag = 0x01", "line_flag = 0x00", "不能为 0"),
+        ("wave_flag = 0x02", "wave_flag = 0x01", "不能相同"),
+        ("dpi_x_addr = 0x0888", "dpi_x_addr = 0x088A", "4 字节对齐"),
+        (
+            "active_stage_addr = 0x0898",
+            "active_stage_addr = 0x08B0",
+            "dpi_x 读块",
+        ),
+        ("poll_addr = 0x0880", "poll_addr = 0xFFFFFFFC", "溢出"),
+    ] {
+        let broken = layout.replace(from, to);
+        let err =
+            parse_one(&format!("{broken}{}", device("probe"))).expect_err("坏布局必须在加载期拒绝");
+        assert!(err.contains(expect), "{from} -> {to}：{err}");
+    }
+}
+
+/// HID++ 布局的可编辑区不能压到 CRC 尾区或彼此重叠，否则写入回读看不到
+/// 该字段，却可能把 CRC 当作“已确认”。
+#[test]
+fn rejects_hidpp_layout_fields_over_crc_tail_or_each_other() {
+    let mut body = read_only_mouse_entry(0x1111, 0x2222, "imported");
+    body.push_str(&mouse_caps("r"));
+    body.push_str(&hidpp_layout_block("broken"));
+    body = body.replace(
+        "protocol = \"hidpp\"",
+        "protocol = \"hidpp\"\nlayout = \"broken\"",
+    );
+    assert!(parse_one(&body).is_ok());
+    for (from, to, expect) in [
+        ("default_index_at = 1", "default_index_at = 254", "CRC 尾区"),
+        ("report_rate_at = 0", "report_rate_at = 3", "可编辑区重叠"),
+    ] {
+        let broken = body.replace(from, to);
+        let err = parse_one(&broken).expect_err("坏布局必须加载期拒绝");
+        assert!(err.contains(expect), "{from} -> {to}：{err}");
+    }
+}
+
+/// 两个协议都没有电量写入命令：`battery = "rw"` 必须在加载期拒绝。
+#[test]
+fn rejects_writable_battery_capability() {
+    let mut body = read_only_mouse_entry(0x1111, 0x2222, "imported");
+    body.push_str(&mouse_caps("r").replace("battery = \"r\"", "battery = \"rw\""));
+    let err = parse_one(&body).expect_err("电量写入不存在");
+    assert!(err.contains("battery"), "{err}");
+}
+
 /// 键盘带驱动会渲染出一个改不了任何东西的 DPI 页面：数据层直接拒绝。
 #[test]
 fn rejects_keyboards_with_a_driver() {

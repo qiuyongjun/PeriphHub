@@ -727,7 +727,8 @@ impl LodScale {
     };
 
     pub fn tenths(self, code: u8) -> u16 {
-        self.base_tenths + code as u16 * self.step_tenths
+        self.base_tenths
+            .saturating_add((code as u16).saturating_mul(self.step_tenths))
     }
 }
 

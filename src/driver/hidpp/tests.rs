@@ -1349,6 +1349,33 @@ fn unknown_paired_mouse_can_only_change_runtime_dpi() {
     ));
 }
 
+/// 切到扇区里的中间 0 档或越界值不能把无效 DPI 写进传感器：校验阶段就拒绝。
+#[test]
+fn activate_rejects_unconfigured_or_out_of_range_stage_value() {
+    for (dpi, stage) in [
+        (vec![400, 0, 1600], 1),
+        (vec![400, 100, 1600], 1),
+        (vec![400, 13000, 1600], 1),
+    ] {
+        let (io, state) = FakeIo::new(fake_sector(), 800);
+        let mut dev = test_hidpp(io);
+        let mut snap = Snapshot {
+            dpi,
+            stage_count: 3,
+            stage_active: 0,
+            ..Snapshot::default()
+        };
+        let before = state.lock().unwrap().sent.len();
+        let err = dev.apply(Cmd::Activate(stage), &mut snap).unwrap_err();
+        assert!(matches!(err, WriteError::Rejected(_)), "{err:?}");
+        assert_eq!(
+            state.lock().unwrap().sent.len(),
+            before,
+            "拒绝必须发生在任何写帧之前"
+        );
+    }
+}
+
 /// 写入成功后快照的运行态 DPI 必须跟上：切档和改当前档都会改变传感器值，
 /// 不能让 `dpi_current` 停留在写之前，否则界面又显示回旧值。
 #[test]

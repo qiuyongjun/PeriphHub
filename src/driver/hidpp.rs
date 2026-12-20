@@ -1940,6 +1940,14 @@ impl Driver for Hidpp {
                     if stage as usize >= snap.dpi.len() {
                         return Err(WriteError::Rejected(format!("dpi stage {stage} 尚未配置")));
                     }
+                    // 扇区中间的 0 档（或坏数据里的越界值）不能被当成目标
+                    // DPI 写进传感器。
+                    let value = snap.dpi[stage as usize];
+                    if value == 0 || value < self.limits.dpi.0 || value > self.limits.dpi.1 {
+                        return Err(WriteError::Rejected(format!(
+                            "dpi stage {stage} 的 DPI {value} 尚未配置或超出范围"
+                        )));
+                    }
                 }
                 Cmd::Dpi(stage, _) => {
                     if self.f_dpi.is_none() {
@@ -2111,12 +2119,17 @@ impl Driver for Hidpp {
     }
 
     fn link_alive(&self) -> bool {
-        self.io.alive()
+        // 接收器换配后旧设备会话已经失效：返回失活让采集线程离线并重建，
+        // 而不是拿着旧布局永远重试同一组失败读取。
+        self.io.alive() && !self.identity_mismatch
     }
 
     fn flush(&mut self) -> Result<(), String> {
         if self.read_only {
             return Err("只读诊断会话不能保存设备配置".into());
+        }
+        if !self.writable {
+            return Err("该型号尚未完成真机验证，当前只允许读取".into());
         }
         // 没有待写内容时不碰设备，也不做身份复核：退出路径不该为一个空
         // 收尾去读一次可能超时的设备名。
