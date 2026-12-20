@@ -166,6 +166,9 @@ pub struct Hidpp {
     /// Feature indexes, resolved once. `None` = the device does not have it.
     f_name: Option<u8>,
     f_fw: Option<u8>,
+    /// 已探测过的设备信息（`0x0003`）功能索引，可能来自接收器不同槽位。
+    /// 迟到或别的槽位的身份帧也要按这些索引脱敏 Unit UUID。
+    known_identity_features: Vec<u8>,
     /// 设备实例编号（`0x0003` function 0 的 Unit UUID，十六进制）。名称只
     /// 说明型号：同一接收器换配另一只同型号鼠标时名字一模一样，靠它区分
     /// 实例。读不到时为 `None`，身份复核退回按名字比较。
@@ -313,6 +316,14 @@ impl Hidpp {
         Ok(r.get(4).copied().filter(|&v| v <= 100))
     }
 
+    /// 记录一个可能承载设备信息的 feature 索引；多槽位接收器在切换槽位前
+    /// 调用，之后的迟到帧也能按它脱敏。
+    pub(super) fn note_identity_feature(&mut self, feature: u8) {
+        if !self.known_identity_features.contains(&feature) {
+            self.known_identity_features.push(feature);
+        }
+    }
+
     /// 当前板载默认档索引；未读到扇区时为 `None`。只供诊断/自检读取基线。
     pub fn onboard_default(&self) -> Option<u8> {
         (!self.stages.is_empty()).then_some(self.default_index)
@@ -444,6 +455,7 @@ impl Hidpp {
             name: String::new(),
             f_name: None,
             f_fw: None,
+            known_identity_features: Vec::new(),
             unit_id: None,
             f_battery: None,
             f_dpi: None,
@@ -665,13 +677,15 @@ impl Hidpp {
             // 只有“像是本次请求的应答、只是被截断”才值得在超时后改报协议
             // 异常；别家设备的短帧、别人的迟到帧都只是噪声。
             saw_short |= short && !is_error && same_device && same_feature && same_func && same_sw;
-            if same_device
-                && !is_error
-                && self.f_fw == buf.get(2).copied()
+            if !is_error
                 && buf.get(3).is_some_and(|function| function >> 4 == 0)
                 && buf.len() >= 9
+                && buf.get(2).is_some_and(|feature| {
+                    self.f_fw == Some(*feature) || self.known_identity_features.contains(feature)
+                })
             {
                 // 完整型号信息需要17字节，9字节残片仍可能泄漏新配对设备的UUID。
+                // 不要求设备索引匹配：接收器换槽/迟到帧也带同一格式的编号。
                 let id = [buf[5], buf[6], buf[7], buf[8]];
                 if id.iter().any(|byte| *byte != 0) {
                     crate::driver::trace::redact_id(id);

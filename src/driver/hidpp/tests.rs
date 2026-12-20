@@ -555,6 +555,7 @@ fn hidpp_with(io: Box<dyn HidTransport>) -> Hidpp {
         // 默认会话不启用实例编号：绝大多数用例覆盖的是按名字复核的
         // 后退路径；要测编号的用例自己填这两个字段。
         f_fw: None,
+        known_identity_features: Vec::new(),
         unit_id: None,
         f_battery: None,
         f_dpi: Some(3),
@@ -1347,6 +1348,29 @@ fn unknown_paired_mouse_can_only_change_runtime_dpi() {
         dev.apply(Cmd::Activate(0), &mut snap),
         Err(WriteError::Rejected(_))
     ));
+}
+
+/// 别的槽位迟到的身份帧（设备索引不匹配）也必须脱敏 Unit UUID。
+#[test]
+fn late_identity_frame_from_another_slot_is_redacted() {
+    let mut frame = vec![0u8; REPORT_LEN];
+    frame[..4].copy_from_slice(&[0x11, 2, 2, 0x00]);
+    frame[5..9].copy_from_slice(&[0x56, 0x78, 0xAB, 0xCD]);
+    let (io, _sends) = ScriptIo::script(vec![Some(frame)]);
+    let mut dev = hidpp_with(io);
+    dev.f_fw = Some(2);
+    dev.note_identity_feature(2);
+    crate::driver::trace::begin();
+    let reply = dev.call(2, 0, &[]).unwrap();
+    assert!(reply.is_none(), "别的槽位帧不能当成本次请求的应答");
+    let (frames, _) = crate::driver::trace::take();
+    assert!(frames
+        .iter()
+        .any(|frame| frame.outcome == Some("other-device")));
+    assert!(frames
+        .iter()
+        .all(|frame| !frame.hex.contains("56 78 AB CD")));
+    assert!(frames.iter().any(|frame| frame.hex.contains("XX XX XX XX")));
 }
 
 /// 切到扇区里的中间 0 档或越界值不能把无效 DPI 写进传感器：校验阶段就拒绝。

@@ -312,6 +312,7 @@ impl HidppRuntime {
         let Some(feature) = inner.f_fw else {
             return Ok(None);
         };
+        inner.note_identity_feature(feature);
         let reply = Self::read_request(inner, feature, 0, &[], 17, "配对设备信息")?;
         let identity = ReceiverIdentity::parse(&reply)?;
         if let Some(id) = identity.unit_id {
