@@ -119,6 +119,11 @@ pub struct DeviceInfo {
     /// 是否可以写入。`has_config` 只说明有驱动（能读配置）；未验证型号
     /// 有驱动但不可写，配置页按这个字段禁用控件并说明原因。
     pub writable: bool,
+    /// 型号策略本身是否允许写入，不随链路状态变化。
+    ///
+    /// 接收器静态枚举时 `writable` 为假，配对身份确认后才为真；离线时
+    /// 又会撤销。界面据此区分“型号未验证”与“当前链路只读/离线”。
+    pub policy_writable: bool,
     /// 该型号的验证等级。界面据此区分"能写"和"写得进去且断电后还在"：
     /// 只有 `write_verified` 会在配置页多一句持久化提示。
     pub evidence: Option<Verification>,
@@ -2786,6 +2791,7 @@ impl DeviceManager {
                     connection: dev.connection,
                     has_config: has_worker,
                     writable: dev.writable,
+                    policy_writable: spec.is_some_and(|spec| spec.writable),
                     evidence: dev.evidence,
                     limits: dev.limits,
                     reason: dev.reason,

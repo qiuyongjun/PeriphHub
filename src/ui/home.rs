@@ -337,11 +337,11 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
                 // the row and the chip slides out of the card.
                 // 适配来源标记也预留宽度，避免被连接方式 chip 挤出卡片。
                 let badge = if entry.info.has_config
-                    && entry.info.writable
+                    && entry.info.policy_writable
                     && entry.info.evidence == Some(Verification::Imported)
                 {
                     Some(UPSTREAM_BADGE)
-                } else if entry.info.has_config && !entry.info.writable {
+                } else if entry.info.has_config && !entry.info.policy_writable {
                     Some(UNVERIFIED_BADGE)
                 } else {
                     None
@@ -457,12 +457,12 @@ fn device_card(ui: &mut Ui, p: &Palette, entry: &Entry) -> bool {
                 |ui| {
                     let label = if !entry.info.has_config {
                         "查看详情"
-                    } else if !entry.info.writable {
-                        "查看参数"
                     } else if offline {
                         "查看离线原因"
                     } else if connecting {
                         "查看状态"
+                    } else if !entry.info.writable {
+                        "查看参数"
                     } else {
                         "设备配置"
                     };

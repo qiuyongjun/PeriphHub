@@ -583,6 +583,7 @@ fn read_only_entry(id: &str, model: &str, connection: ConnectionType) -> Entry {
             connection,
             has_config: false,
             writable: false,
+            policy_writable: false,
             evidence: None,
             limits: Limits::default(),
             reason: None,
@@ -908,6 +909,7 @@ fn live_driver_entry(
     entry.info.brand = "Rapoo".into();
     entry.info.has_config = true;
     entry.info.writable = true;
+    entry.info.policy_writable = true;
     entry.info.evidence = Some(driver::Verification::PersistVerified);
     entry.info.limits = spec.limits;
     entry.spec = Some(spec);

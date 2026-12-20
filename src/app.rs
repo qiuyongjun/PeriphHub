@@ -2304,6 +2304,7 @@ mod tests {
             connection: crate::hid::ConnectionType::Wireless24G,
             has_config: true,
             writable: true,
+            policy_writable: true,
             evidence: None,
             limits: crate::driver::Limits::default(),
             reason: None,

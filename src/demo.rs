@@ -29,6 +29,7 @@ fn info(n: u8, brand: &str, model: &str, connection: ConnectionType) -> DeviceIn
         connection,
         has_config: true,
         writable: true,
+        policy_writable: true,
         // 演示设备表现的是"已完成真机验收"的状态，不加持久化提示。
         evidence: Some(crate::driver::Verification::PersistVerified),
         limits: vt1_limits(),

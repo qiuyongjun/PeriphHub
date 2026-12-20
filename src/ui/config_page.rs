@@ -43,7 +43,8 @@ pub fn view(
     let ed = state.editor;
     // 同步异常时仍允许编辑：命令由采集线程排队、合并，等基准配置读回来
     // 再执行；页面顶部的“同步异常”会说明当前显示的是上次成功的值。
-    let writable = info.writable && !matches!(state.link, Link::Offline(_)) && snap.is_some();
+    // 只有在线且拿到快照才允许操作：断开或重连读取期间旧快照是过期值。
+    let writable = info.writable && matches!(state.link, Link::Online) && snap.is_some();
 
     split_row(
         ui,
@@ -64,10 +65,12 @@ pub fn view(
                     // 只读设备也要有和正文一致的口径，不能一边说“无法读写”
                     // 一边在页首承诺“更改即时写入”。
                     "该设备不开放配置，仅显示连接状态"
-                } else if !info.writable {
+                } else if !info.policy_writable {
                     "未验证型号：只显示设备当前值，写入已关闭"
                 } else if matches!(state.link, Link::Offline(_)) {
                     "设备已断开，暂不可修改"
+                } else if matches!(state.link, Link::Connecting) {
+                    "正在连接设备，暂不可修改"
                 } else if state.pending_confirm {
                     "写入已提交，正在等待设备确认…"
                 } else if state.writing {
@@ -112,13 +115,25 @@ pub fn view(
 
     // 有驱动但不可写：设备是"读得到、改不了"，和纯只读设备的说法不同，
     // 否则用户会以为自己的鼠标不支持电量以外的任何东西。
-    if !info.writable {
+    // 型号策略本就可写、只是当前链路只读（例如接收器未确认配对型号）时，
+    // 不能归因成“未验证型号”。
+    if !info.policy_writable {
         notice(
             ui,
             p,
             "未验证型号",
             info.reason
                 .unwrap_or("该型号尚未经过真机验证：只读取电量与当前参数，不写入设备设置。"),
+            p.warn,
+        );
+        ui.add_space(14.0);
+    } else if !info.writable && matches!(state.link, Link::Online) {
+        notice(
+            ui,
+            p,
+            "当前仅提供读取",
+            info.reason
+                .unwrap_or("当前连接没有确认可调整的设备身份，仅提供读取。"),
             p.warn,
         );
         ui.add_space(14.0);
@@ -695,6 +710,7 @@ fn dpi_input(
     snap: &Snapshot,
     draft_serial: u64,
 ) -> Option<u16> {
+    let enabled = ui.is_enabled();
     let id = ui.scope_id().with(("dpi-input", stage));
     let mut draft = ui.data(|d| d.get_temp::<DpiDraft>(id)).unwrap_or(DpiDraft {
         text: current.to_string(),
@@ -752,19 +768,25 @@ fn dpi_input(
 
     let mut commit = None;
     if response.lost_focus() {
-        match draft.text.trim().parse::<u16>() {
-            Ok(v) => {
-                if let Some(v) = normalize_dpi(snap, v) {
-                    draft.text = v.to_string();
-                    if v != current {
-                        commit = Some(v);
+        if !enabled {
+            // 离线/写权限撤销时 egui 会清掉焦点；这不是用户提交，
+            // 必须丢弃草稿并回到当前设备值，不能把失焦当成写入。
+            draft.text = current.to_string();
+        } else {
+            match draft.text.trim().parse::<u16>() {
+                Ok(v) => {
+                    if let Some(v) = normalize_dpi(snap, v) {
+                        draft.text = v.to_string();
+                        if v != current {
+                            commit = Some(v);
+                        }
+                    } else {
+                        draft.text = current.to_string();
                     }
-                } else {
-                    draft.text = current.to_string();
                 }
+                // Empty or half-typed input falls back to what the device has.
+                Err(_) => draft.text = current.to_string(),
             }
-            // Empty or half-typed input falls back to what the device has.
-            Err(_) => draft.text = current.to_string(),
         }
     }
     draft.was_focused = focused;
@@ -1023,15 +1045,16 @@ fn settings_card(
                     |m, c| {
                         let base = ed.deb_press.clamp(limits.debounce.0, limits.debounce.1);
                         if m {
-                            action.cmds.push(Cmd::Debounce(
-                                base.saturating_sub(1).max(limits.debounce.0),
-                                true,
-                            ));
+                            let next = base.saturating_sub(1).max(limits.debounce.0);
+                            if next != base {
+                                action.cmds.push(Cmd::Debounce(next, true));
+                            }
                         }
                         if c {
-                            action
-                                .cmds
-                                .push(Cmd::Debounce((base + 1).min(limits.debounce.1), true));
+                            let next = base.saturating_add(1).min(limits.debounce.1);
+                            if next != base {
+                                action.cmds.push(Cmd::Debounce(next, true));
+                            }
                         }
                     },
                 );
@@ -1050,15 +1073,16 @@ fn settings_card(
                     |m, c| {
                         let base = ed.deb_release.clamp(limits.debounce.0, limits.debounce.1);
                         if m {
-                            action.cmds.push(Cmd::Debounce(
-                                base.saturating_sub(1).max(limits.debounce.0),
-                                false,
-                            ));
+                            let next = base.saturating_sub(1).max(limits.debounce.0);
+                            if next != base {
+                                action.cmds.push(Cmd::Debounce(next, false));
+                            }
                         }
                         if c {
-                            action
-                                .cmds
-                                .push(Cmd::Debounce((base + 1).min(limits.debounce.1), false));
+                            let next = base.saturating_add(1).min(limits.debounce.1);
+                            if next != base {
+                                action.cmds.push(Cmd::Debounce(next, false));
+                            }
                         }
                     },
                 );
@@ -1077,12 +1101,16 @@ fn settings_card(
                     |m, c| {
                         let base = ed.sleep_min.clamp(limits.sleep.0, limits.sleep.1);
                         if m {
-                            action
-                                .cmds
-                                .push(Cmd::Sleep(base.saturating_sub(1).max(limits.sleep.0)));
+                            let next = base.saturating_sub(1).max(limits.sleep.0);
+                            if next != base {
+                                action.cmds.push(Cmd::Sleep(next));
+                            }
                         }
                         if c {
-                            action.cmds.push(Cmd::Sleep((base + 1).min(limits.sleep.1)));
+                            let next = base.saturating_add(1).min(limits.sleep.1);
+                            if next != base {
+                                action.cmds.push(Cmd::Sleep(next));
+                            }
                         }
                     },
                 );
@@ -1106,12 +1134,16 @@ fn settings_card(
                     |m, c| {
                         let base = ed.lod.clamp(limits.lod.0, limits.lod.1);
                         if m {
-                            action
-                                .cmds
-                                .push(Cmd::Lod(base.saturating_sub(1).max(limits.lod.0)));
+                            let next = base.saturating_sub(1).max(limits.lod.0);
+                            if next != base {
+                                action.cmds.push(Cmd::Lod(next));
+                            }
                         }
                         if c {
-                            action.cmds.push(Cmd::Lod((base + 1).min(limits.lod.1)));
+                            let next = base.saturating_add(1).min(limits.lod.1);
+                            if next != base {
+                                action.cmds.push(Cmd::Lod(next));
+                            }
                         }
                     },
                 );
@@ -1141,6 +1173,33 @@ struct SysEdit {
     until: f64,
 }
 
+/// 系统指针/滚轮的实际值缓存：避免设置页每帧向 `SystemParametersInfoW`
+/// 各查一次。写入成功后失效重读；过期后也会刷新。
+#[derive(Clone, Copy)]
+struct SysValues {
+    speed: u32,
+    lines: u32,
+    until: f64,
+}
+
+const SYS_VALUES_TTL: f64 = 5.0;
+
+fn sys_values(ui: &Ui, id: egui::Id, now: f64) -> SysValues {
+    if let Some(cached) = ui
+        .data(|d| d.get_temp::<SysValues>(id))
+        .filter(|c| now < c.until)
+    {
+        return cached;
+    }
+    let values = SysValues {
+        speed: sysinput::mouse_speed(),
+        lines: sysinput::wheel_lines(),
+        until: now + SYS_VALUES_TTL,
+    };
+    ui.data_mut(|d| d.insert_temp(id, values));
+    values
+}
+
 fn sys_value(ui: &Ui, id: egui::Id, actual: u32) -> u32 {
     let now = ui.input(|i| i.time);
     ui.data(|d| d.get_temp::<SysEdit>(id))
@@ -1150,10 +1209,24 @@ fn sys_value(ui: &Ui, id: egui::Id, actual: u32) -> u32 {
 
 /// 写系统值并记住它。写失败（被策略/安全软件拦截）不记缓存，让数值回落
 /// 到系统实际值——那正是 `refused` 提示想要传达的事实。
-fn sys_write(ui: &Ui, id: egui::Id, v: u32, write: impl FnOnce(u32) -> bool) -> bool {
+fn sys_write(
+    ui: &Ui,
+    id: egui::Id,
+    values_id: egui::Id,
+    v: u32,
+    write: impl FnOnce(u32) -> bool,
+) -> bool {
     if write(v) {
-        let until = ui.input(|i| i.time) + 2.0;
-        ui.data_mut(|d| d.insert_temp(id, SysEdit { v, until }));
+        let now = ui.input(|i| i.time);
+        let until = now + 2.0;
+        ui.data_mut(|d| {
+            d.insert_temp(id, SysEdit { v, until });
+            // 让实际值缓存过期，下一帧从系统读回确认后的值。
+            if let Some(mut cache) = d.get_temp::<SysValues>(values_id) {
+                cache.until = 0.0;
+                d.insert_temp(values_id, cache);
+            }
+        });
         true
     } else {
         false
@@ -1179,8 +1252,15 @@ pub fn system_card(ui: &mut Ui, p: &Palette) {
         );
         ui.add_space(10.0);
 
+        let values_id = ui.scope_id().with("sys-values");
+        let actual = sys_values(ui, values_id, now);
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_secs_f64(
+                (actual.until - now).max(0.1),
+            ));
+
         let speed_id = ui.scope_id().with("sys-speed");
-        let speed = sys_value(ui, speed_id, sysinput::mouse_speed());
+        let speed = sys_value(ui, speed_id, actual.speed);
         let mut next_speed: Option<u32> = None;
         stepper_row(
             ui,
@@ -1192,22 +1272,27 @@ pub fn system_card(ui: &mut Ui, p: &Palette) {
             "/ 20",
             |m, c| {
                 if m {
-                    next_speed =
-                        Some(speed.saturating_sub(1).max(sysinput::MOUSE_SPEED_MIN));
+                    let next = speed.saturating_sub(1).max(sysinput::MOUSE_SPEED_MIN);
+                    if next != speed {
+                        next_speed = Some(next);
+                    }
                 }
                 if c {
-                    next_speed = Some((speed + 1).min(sysinput::MOUSE_SPEED_MAX));
+                    let next = speed.saturating_add(1).min(sysinput::MOUSE_SPEED_MAX);
+                    if next != speed {
+                        next_speed = Some(next);
+                    }
                 }
             },
         );
         if let Some(v) = next_speed {
-            if !sys_write(ui, speed_id, v, sysinput::set_mouse_speed) {
+            if !sys_write(ui, speed_id, values_id, v, sysinput::set_mouse_speed) {
                 refused = true;
             }
         }
 
         let lines_id = ui.scope_id().with("sys-wheel");
-        let lines = sys_value(ui, lines_id, sysinput::wheel_lines());
+        let lines = sys_value(ui, lines_id, actual.lines);
         let page = lines == sysinput::WHEEL_PAGESCROLL;
         ui.add_enabled_ui(!page, |ui| {
             let mut next_lines: Option<u32> = None;
@@ -1224,15 +1309,21 @@ pub fn system_card(ui: &mut Ui, p: &Palette) {
                 wheel_unit,
                 |m, c| {
                     if m {
-                        next_lines = Some(lines.saturating_sub(1).max(1));
+                        let next = lines.saturating_sub(1).max(1);
+                        if next != lines {
+                            next_lines = Some(next);
+                        }
                     }
                     if c {
-                        next_lines = Some((lines + 1).min(sysinput::WHEEL_LINES_MAX));
+                        let next = lines.saturating_add(1).min(sysinput::WHEEL_LINES_MAX);
+                        if next != lines {
+                            next_lines = Some(next);
+                        }
                     }
                 },
             );
             if let Some(v) = next_lines {
-                if !sys_write(ui, lines_id, v, sysinput::set_wheel_lines) {
+                if !sys_write(ui, lines_id, values_id, v, sysinput::set_wheel_lines) {
                     refused = true;
                 }
             }
@@ -1253,7 +1344,7 @@ pub fn system_card(ui: &mut Ui, p: &Palette) {
             } else {
                 sysinput::WHEEL_LINES_DEFAULT
             };
-            if !sys_write(ui, lines_id, next, sysinput::set_wheel_lines) {
+            if !sys_write(ui, lines_id, values_id, next, sysinput::set_wheel_lines) {
                 refused = true;
             }
         }
@@ -1387,7 +1478,8 @@ pub fn toast_overlay(ui: &Ui, p: &Palette, title: &str, body: &str, alpha: f32) 
     }
     let fade = |c: egui::Color32| c.gamma_multiply(alpha);
     let host = ui.max_rect();
-    let max_w = 460.0_f32.min(host.width() - 24.0);
+    // 极窄宿主（< 144px）下 max_w 不能小于下限，否则 f32::clamp 会 panic。
+    let max_w = 460.0_f32.min((host.width() - 24.0).max(120.0));
     // `ui.painter()` 返回 `&Painter`；`with_layer_id` 按值消费，clone 一下
     // （内部是 Arc，代价可忽略）就能拿到前景层的独立 painter。
     let painter = ui.painter().clone().with_layer_id(egui::LayerId::new(
