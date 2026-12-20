@@ -129,6 +129,16 @@ pub(crate) fn is_write_frame(frame: &[u8]) -> bool {
     frame.get(3).is_some_and(|b| b >> 4 >= 6)
 }
 
+/// 运行态功能的写函数判定：0x2201 功能 3 设当前 DPI，0x8060 功能 2 设
+/// 回报率。功能索引由设备动态分配，回放断言需先用发现结果解析出功能 ID。
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn is_runtime_write(feature_id: u16, func: u8) -> bool {
+    matches!(
+        (feature_id, func),
+        (F_ADJUSTABLE_DPI, 3) | (runtime::F_REPORT_RATE, 2)
+    )
+}
+
 /// 能力必须同时有注册表声明、实际特性和所需的板载布局支持。
 fn caps_for(base: Caps, has_dpi: bool, has_battery: bool, has_profile: bool) -> Caps {
     let pick = |access: Access, present: bool| {

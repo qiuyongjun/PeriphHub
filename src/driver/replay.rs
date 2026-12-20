@@ -109,28 +109,80 @@ struct Scheduled {
 
 /// 回放期间发出的全部请求，供只读边界断言使用。
 #[derive(Clone, Default)]
-pub(crate) struct ReplayLog(Arc<Mutex<Vec<Vec<u8>>>>);
+pub(crate) struct ReplayLog(Arc<Mutex<ReplayLogInner>>);
+
+#[derive(Default)]
+struct ReplayLogInner {
+    frames: Vec<Vec<u8>>,
+    /// 发现到的 `(设备索引, 功能 ID) → 功能索引`；运行态写帧判定需要它。
+    features: std::collections::BTreeMap<(u8, u16), u8>,
+}
+
+impl ReplayLogInner {
+    fn feature_id(&self, dev: u8, index: u8) -> Option<u16> {
+        self.features
+            .iter()
+            .find_map(|(&(d, id), &idx)| (d == dev && idx == index).then_some(id))
+    }
+}
+
+/// `root.getFeature(feature_id)` 请求：返回 `(设备索引, 功能 ID)`。
+fn feature_lookup_request(frame: &[u8]) -> Option<(u8, u16)> {
+    if frame.len() < 6 || frame[0] != 0x11 || frame[2] != 0 || frame[3] >> 4 != 0 {
+        return None;
+    }
+    let feature = u16::from_be_bytes([frame[4], frame[5]]);
+    (feature != 0).then_some((frame[1], feature))
+}
 
 impl ReplayLog {
     fn push(&self, frame: &[u8]) {
-        self.0.lock().unwrap().push(frame.to_vec());
+        self.0.lock().unwrap().frames.push(frame.to_vec());
+    }
+
+    /// 从功能发现请求的脚本应答里记下功能索引，供运行态写帧断言解析。
+    fn learn_features(&self, request: &[u8], responses: &[Vec<u8>]) {
+        let Some((dev, feature_id)) = feature_lookup_request(request) else {
+            return;
+        };
+        let Some(reply) = responses.first() else {
+            return;
+        };
+        if reply.len() < 5 || reply[1] != dev || reply[2] != 0 || reply[3] >> 4 != 0 {
+            return;
+        }
+        let index = reply[4];
+        if index != 0 {
+            self.0
+                .lock()
+                .unwrap()
+                .features
+                .insert((dev, feature_id), index);
+        }
     }
 
     pub(crate) fn sent(&self) -> Vec<Vec<u8>> {
-        self.0.lock().unwrap().clone()
+        self.0.lock().unwrap().frames.clone()
     }
 
     /// 只读会话的边界：一条写帧都不许出现。
     ///
-    /// 判定规则来自协议族本身（`Family::writes`），所以新增协议族不用再写
-    /// 第三份断言；畸形帧仍然单独报，避免把"帧都没读对"当成"没写过设备"。
+    /// 板载写帧规则来自协议族本身（`Family::writes`）；HID++ 运行态写使用
+    /// 动态功能索引（0x2201 功能 3、0x8060 功能 2），用回放中解析出的功能
+    /// 索引一并判定。畸形帧仍然单独报，避免把"帧都没读对"当成"没写过设备"。
     pub(crate) fn assert_read_only(&self, protocol: crate::driver::Protocol) {
-        for frame in self.sent() {
+        let inner = self.0.lock().unwrap();
+        for frame in &inner.frames {
             assert!(frame.len() >= 4, "回放了畸形请求帧：{frame:02X?}");
+            let runtime_write = protocol.name() == "hidpp"
+                && frame[0] == 0x11
+                && inner
+                    .feature_id(frame[1], frame[2])
+                    .is_some_and(|id| super::hidpp::is_runtime_write(id, frame[3] >> 4));
             assert!(
-                !protocol.writes_frame(&frame),
+                !protocol.writes_frame(frame) && !runtime_write,
                 "只读会话出现写帧：{}",
-                hex(&frame)
+                hex(frame)
             );
         }
     }
@@ -264,6 +316,7 @@ impl HidTransport for ReplayTransport {
             )));
         }
         let next = self.pending.pop_front().expect("已检查非空");
+        self.log.learn_features(report, &next.responses);
         let now = self.clock.elapsed();
         for (frame, delay) in next.responses.into_iter().zip(next.delays) {
             // 逐帧时延让“陈旧帧在预算内、真正的应答超出预算”这种现场也能
@@ -415,6 +468,81 @@ mod tests {
             .expect("Lightspeed 注册项")
             .protocol;
         log.assert_read_only(protocol);
+    }
+
+    fn g304_protocol() -> crate::driver::Protocol {
+        crate::driver::profile(0x046D, 0xC53F)
+            .and_then(|p| p.driver)
+            .expect("Lightspeed 注册项")
+            .protocol
+    }
+
+    fn hidpp_frame(dev: u8, feature: u8, func: u8, swid: u8, params: &[u8]) -> Vec<u8> {
+        let mut frame = vec![0u8; 20];
+        frame[0] = 0x11;
+        frame[1] = dev;
+        frame[2] = feature;
+        frame[3] = (func << 4) | swid;
+        for (i, byte) in params.iter().enumerate() {
+            frame[4 + i] = *byte;
+        }
+        frame
+    }
+
+    /// 功能发现之后，0x2201 功能 3（设当前 DPI）必须被通用只读断言拦下。
+    #[test]
+    #[should_panic(expected = "只读会话出现写帧")]
+    fn read_only_assertion_flags_runtime_dpi_write() {
+        let discovery = hidpp_frame(1, 0, 0, 0x0B, &[0x22, 0x01]);
+        let reply = hidpp_frame(1, 0, 0, 0x0B, &[4]);
+        let write = hidpp_frame(1, 4, 3, 0x0C, &[0, 0x03, 0x20]);
+        let reply_hex = hex_bytes(&reply);
+        let json = fixture(&format!(
+            "{},{}",
+            exchange(&hex_bytes(&discovery), 0, &[reply_hex.as_str()]),
+            exchange(&hex_bytes(&write), 0, &[])
+        ));
+        let (mut replay, log) = ReplayTransport::from_json(&json);
+        replay.send(&discovery).unwrap();
+        replay.send(&write).unwrap();
+        log.assert_read_only(g304_protocol());
+    }
+
+    /// 功能发现之后，0x8060 功能 2（设回报率）同样必须被拦下。
+    #[test]
+    #[should_panic(expected = "只读会话出现写帧")]
+    fn read_only_assertion_flags_runtime_rate_write() {
+        let discovery = hidpp_frame(1, 0, 0, 0x0B, &[0x80, 0x60]);
+        let reply = hidpp_frame(1, 0, 0, 0x0B, &[5]);
+        let write = hidpp_frame(1, 5, 2, 0x0C, &[1]);
+        let reply_hex = hex_bytes(&reply);
+        let json = fixture(&format!(
+            "{},{}",
+            exchange(&hex_bytes(&discovery), 0, &[reply_hex.as_str()]),
+            exchange(&hex_bytes(&write), 0, &[])
+        ));
+        let (mut replay, log) = ReplayTransport::from_json(&json);
+        replay.send(&discovery).unwrap();
+        replay.send(&write).unwrap();
+        log.assert_read_only(g304_protocol());
+    }
+
+    /// 同一功能索引上的读（0x2201 功能 2 读当前 DPI）不能被误判成写。
+    #[test]
+    fn read_only_assertion_accepts_runtime_dpi_read() {
+        let discovery = hidpp_frame(1, 0, 0, 0x0B, &[0x22, 0x01]);
+        let reply = hidpp_frame(1, 0, 0, 0x0B, &[4]);
+        let read = hidpp_frame(1, 4, 2, 0x0C, &[0]);
+        let reply_hex = hex_bytes(&reply);
+        let json = fixture(&format!(
+            "{},{}",
+            exchange(&hex_bytes(&discovery), 0, &[reply_hex.as_str()]),
+            exchange(&hex_bytes(&read), 0, &[])
+        ));
+        let (mut replay, log) = ReplayTransport::from_json(&json);
+        replay.send(&discovery).unwrap();
+        replay.send(&read).unwrap();
+        log.assert_read_only(g304_protocol());
     }
 
     /// 反过来：一条读帧不能把断言弄炸，否则只读会话根本跑不过。

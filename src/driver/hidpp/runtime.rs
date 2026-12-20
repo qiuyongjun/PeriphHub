@@ -8,7 +8,7 @@
 use super::{Access, Caps, Cmd, ConfirmResult, Driver, Hidpp, Limits, ReadFailure, Snapshot};
 use super::{WriteError, WriteOutcome, TIMEOUT_MS};
 
-const F_REPORT_RATE: u16 = 0x8060;
+pub(crate) const F_REPORT_RATE: u16 = 0x8060;
 
 /// 运行态型号约束；不含板载地址或持久化参数。
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1588,6 +1588,11 @@ mod tests {
         driver.flush().unwrap();
         let sent = log.sent();
         assert_eq!(sent.len(), expected);
+        let protocol = crate::driver::profile(0x046D, 0xC539)
+            .and_then(|profile| profile.driver)
+            .expect("C539 注册项")
+            .protocol;
+        log.assert_read_only(protocol);
         assert!(sent.iter().all(|request| !matches!(
             (request[2], request[3] >> 4),
             (DPI_FEATURE, 3) | (RATE_FEATURE, 2)
