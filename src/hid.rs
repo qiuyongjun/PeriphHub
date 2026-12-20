@@ -107,6 +107,42 @@ impl HidDevice {
     }
 }
 
+/// 本轮扫描里没能打开、读不到元数据的 HID 接口（按 SetupAPI 身份定位）。
+///
+/// 这类接口会让设备缺少本应存在的配置通道；上层据此区分“设备真的变成只读”
+/// 与“本轮枚举不完整”，避免把仍有在途写入的设备降级替换。
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnreadableInterface {
+    /// 分组键，与 [`HidDevice::id`] 同源。
+    pub group: String,
+    /// 物理设备身份，与 [`HidDevice::physical`] 同源。
+    pub physical: String,
+}
+
+/// 一轮 HID 枚举的结果：设备列表 + 没读到的接口。
+#[derive(Debug, Default)]
+pub struct Scan {
+    pub devices: Vec<HidDevice>,
+    pub unreadable: Vec<UnreadableInterface>,
+}
+
+impl Scan {
+    /// 没有接口读取失败的完整扫描结果。
+    pub fn complete(devices: Vec<HidDevice>) -> Self {
+        Self {
+            devices,
+            unreadable: Vec::new(),
+        }
+    }
+
+    /// 这台设备（按分组键或物理身份）本轮是否有接口没读到。
+    pub fn is_partial(&self, id: &str, physical: &str) -> bool {
+        self.unreadable
+            .iter()
+            .any(|u| u.group == id || (!physical.is_empty() && u.physical == physical))
+    }
+}
+
 struct Interface {
     path: Vec<u16>,
     instance: String,
@@ -126,7 +162,7 @@ struct Interface {
 }
 
 /// 从定长缓冲里取一个以 NUL 结尾的宽字符串。`max` 是缓冲能容纳的 u16 个数，
-/// 没有终止符时最多读 `max` 个，避免一路扫描到缓冲区外。
+/// 没有终止符时截断并补一个 NUL，保证调用方拿到的路径总可安全传给 Win32。
 unsafe fn wide_path(p: *const u16, max: usize) -> Vec<u16> {
     // SAFETY: 调用方保证 `p` 指向至少 `max` 个 u16 的有效缓冲区；扫描与切片
     // 长度都限制在 `max` 以内，不会越界读取。
@@ -135,7 +171,13 @@ unsafe fn wide_path(p: *const u16, max: usize) -> Vec<u16> {
         while n < max && *p.add(n) != 0 {
             n += 1;
         }
-        std::slice::from_raw_parts(p, (n + 1).min(max)).to_vec()
+        if n < max {
+            std::slice::from_raw_parts(p, n + 1).to_vec()
+        } else {
+            let mut truncated = std::slice::from_raw_parts(p, max).to_vec();
+            truncated.push(0);
+            truncated
+        }
     }
 }
 
@@ -433,7 +475,9 @@ unsafe fn read_interface(path: &[u16]) -> Option<InterfaceCaps> {
 /// “没有更多设备”。
 const ERROR_NO_MORE_ITEMS: u32 = 259;
 
-fn collect_interfaces() -> Result<Vec<Interface>, String> {
+fn collect_interfaces() -> Result<(Vec<Interface>, Vec<UnreadableInterface>), String> {
+    use std::collections::BTreeSet;
+
     // SAFETY: 本块按 SetupAPI 的枚举约定使用句柄与缓冲区：`set` 由
     // SetupDiGetClassDevsW 返回，每条退出路径都用 SetupDiDestroyDeviceInfoList 释放；
     // 结构体先清零再填 `cbSize`；详情缓冲区用 u64 承载保证对齐，长度按 API 回报的
@@ -451,6 +495,8 @@ fn collect_interfaces() -> Result<Vec<Interface>, String> {
             return Err(format!("枚举 HID 设备失败（错误码 {}）", GetLastError()));
         }
         let mut out = Vec::new();
+        let mut unreadable = Vec::new();
+        let mut unreadable_keys = BTreeSet::new();
         let mut index = 0u32;
         loop {
             let mut did: SP_DEVICE_INTERFACE_DATA = std::mem::zeroed();
@@ -497,11 +543,6 @@ fn collect_interfaces() -> Result<Vec<Interface>, String> {
             let path_max = (needed as usize).saturating_sub(path_off) / 2;
             let path = wide_path(base.add(path_off) as *const u16, path_max);
             let instance = instance_id(set, &info);
-            // 所有 HID 接口都要打开一次才知道 usage/产品串；扫描在后台线程，
-            // 这点开销换来未知设备也能以只读卡片出现在列表里。
-            let Some(caps) = read_interface(&path) else {
-                continue;
-            };
             // 分组优先级：ContainerId（Windows 帮我们算好的物理设备归属）
             // → 父设备实例（复合设备的几个接口父节点相同）→ 实例路径截断。
             // 父设备树同时用来识别内置/虚拟 HID，即使它有 ContainerId。
@@ -513,6 +554,18 @@ fn collect_interfaces() -> Result<Vec<Interface>, String> {
             let group = container_id(set, &info)
                 .or(parent)
                 .unwrap_or_else(|| group_key(&instance));
+            // 所有 HID 接口都要打开一次才知道 usage/产品串；扫描在后台线程，
+            // 这点开销换来未知设备也能以只读卡片出现在列表里。
+            let Some(caps) = read_interface(&path) else {
+                // 记录失败接口的身份：上层要据此知道这台设备本轮枚举不完整。
+                if !system && unreadable_keys.insert((group.clone(), physical.clone())) {
+                    unreadable.push(UnreadableInterface {
+                        group: group.clone(),
+                        physical: physical.clone(),
+                    });
+                }
+                continue;
+            };
             out.push(Interface {
                 path,
                 instance,
@@ -530,7 +583,7 @@ fn collect_interfaces() -> Result<Vec<Interface>, String> {
             });
         }
         SetupDiDestroyDeviceInfoList(set);
-        Ok(out)
+        Ok((out, unreadable))
     }
 }
 
@@ -551,19 +604,23 @@ fn identity(vid: u16, pid: u16, product: &str, manufacturer: &str) -> (String, S
     (brand, model)
 }
 
-/// 枚举 HID 设备。
-///
-/// SetupAPI 在设备正在枚举/复位/被别的进程扫描时会短暂返回
+/// 枚举 HID 设备。SetupAPI 在设备正在枚举/复位/被别的进程扫描时会短暂返回
 /// `ERROR_ACCESS_DENIED`；真机日志里这类失败会在一次会话里反复出现。整轮
 /// 重试几次比把一次瞬时错误当成“设备全没了”更接近事实：调用方拿到 `Err`
 /// 就保留旧列表，所以多试两次只是延后几十毫秒，不会掩盖持续性的失败。
 pub fn enumerate() -> Result<Vec<HidDevice>, String> {
+    enumerate_scan().map(|scan| scan.devices)
+}
+
+/// 与 [`enumerate`] 相同，但保留本轮没读到的接口，供设备管理器判断扫描
+/// 是否完整（瞬时打开的配置接口失败不能当成设备变成只读）。
+pub fn enumerate_scan() -> Result<Scan, String> {
     const ATTEMPTS: u32 = 3;
     const RETRY_DELAY_MS: u64 = 40;
     let mut last = String::new();
     for attempt in 1..=ATTEMPTS {
         match enumerate_once() {
-            Ok(devices) => return Ok(devices),
+            Ok(scan) => return Ok(scan),
             Err(e) => {
                 last = e;
                 if attempt < ATTEMPTS {
@@ -664,11 +721,12 @@ fn metadata_writable(spec: DriverSpec) -> bool {
         )
 }
 
-fn enumerate_once() -> Result<Vec<HidDevice>, String> {
+fn enumerate_once() -> Result<Scan, String> {
     use std::collections::BTreeMap;
 
+    let (interfaces, unreadable) = collect_interfaces()?;
     let mut groups: BTreeMap<String, Vec<Interface>> = BTreeMap::new();
-    for it in collect_interfaces()? {
+    for it in interfaces {
         groups.entry(it.group.clone()).or_default().push(it);
     }
 
@@ -780,7 +838,10 @@ fn enumerate_once() -> Result<Vec<HidDevice>, String> {
     fold_composite(&mut devices);
     // 排序键里有两个 String：用 cached_key，别在每次比较时重新分配。
     devices.sort_by_cached_key(|d| (!d.has_config(), d.model.to_ascii_lowercase(), d.id.clone()));
-    Ok(devices)
+    Ok(Scan {
+        devices,
+        unreadable,
+    })
 }
 
 /// 一个 HID 接口插拔订阅的句柄。
@@ -914,6 +975,19 @@ mod tests {
             assert!(metadata_writable(spec), "有线或已验证型号保持原权限");
         }
         assert!(!metadata_writable(driver::fallback(0x046D).unwrap().spec));
+    }
+
+    /// 定长缓冲里没有 NUL 时截断并补终止符，调用方拿到的宽路径始终可交给 Win32。
+    #[test]
+    fn wide_path_always_terminates() {
+        let buf = [0x41u16, 0x42, 0x43];
+        // SAFETY: `buf` 是栈上有效数组，长度按元素个数传入，读取不越界。
+        let path = unsafe { wide_path(buf.as_ptr(), buf.len()) };
+        assert_eq!(path, vec![0x41, 0x42, 0x43, 0]);
+        let with_nul = [0x41u16, 0, 0x43];
+        // SAFETY: 同上：有效数组，长度按元素个数传入。
+        let path = unsafe { wide_path(with_nul.as_ptr(), with_nul.len()) };
+        assert_eq!(path, vec![0x41, 0]);
     }
 
     /// 订阅本身必须能建起来：它是"拔掉就消失"的唯一驱动源。订阅失败只能

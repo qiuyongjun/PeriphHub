@@ -298,6 +298,9 @@ pub struct Entry {
     /// 打开设备用的 HID path。重插后 container id 不变但 path 通常变化，
     /// 需要靠它发现旧 worker 已失效。
     path: Option<Vec<u16>>,
+    /// 接口所属物理设备的身份（与 `HidDevice::physical` 同源）。容器 ID
+    /// 可能按接口分家，扫描不完整时靠它认出仍是同一台设备。
+    physical: String,
     /// 协议适配器规格。采集线程崩掉后要原样重建，所以和 path 一起存着。
     spec: Option<DriverSpec>,
     /// 已发送命令的最大序号。读取快照时用它判断快照是否早于用户的编辑。
@@ -335,6 +338,29 @@ impl Entry {
             Some(driver::Layout::HidppRuntime(layout)) if layout.wireless_pid.is_some()
         )
     }
+}
+
+/// 回收队列里的旧线程是否仍阻止同一设备的新 worker 启动。
+///
+/// 同一 HID 路径必须等旧线程退出（两个句柄同时访问同一接口会交错写入）；
+/// 只是 container id 相同、路径已变（重插）时，超过等待上限后允许新路径
+/// 接管，避免卡死的旧线程永久堵住恢复。
+fn retired_blocks(
+    retired: &[(DeviceId, Option<Vec<u16>>, Instant)],
+    id: &DeviceId,
+    path: Option<&[u16]>,
+    now: Instant,
+) -> bool {
+    retired.iter().any(|(rid, rpath, since)| {
+        if matches!((rpath.as_deref(), path), (Some(a), Some(b)) if a == b) {
+            return true;
+        }
+        if rid != id {
+            return false;
+        }
+        let timed_out = now.saturating_duration_since(*since) >= RETIRED_WAIT_LIMIT;
+        !(timed_out && rpath.is_some() && path.is_some())
+    })
 }
 
 /// 已被替换、等待退出的采集线程。
@@ -2095,7 +2121,7 @@ fn receiver_writable(spec: Option<DriverSpec>, caps: driver::Caps) -> Option<boo
 
 /// 一轮枚举的结果。失败时必须保留现有设备表，不能把空/部分列表当成
 /// “设备都已移除”。
-type ScanResult = Result<Vec<hid::HidDevice>, String>;
+type ScanResult = Result<hid::Scan, String>;
 
 pub struct DeviceManager {
     entries: Vec<Entry>,
@@ -2298,8 +2324,9 @@ impl DeviceManager {
                     // 旧线程可能卡在没有超时的同步发送里。新 worker 不能
                     // 与它同时打开设备，只能明确告诉用户如何恢复。
                     // 只标记正在等 worker 的条目：设备改成只读时不需要它。
-                    entry.state.link =
-                        Link::Offline("上一连接未能退出，请重新插拔设备或重启应用".to_string());
+                    entry.state.link = Link::Offline(
+                        "上一连接未能退出，请换 USB 口重插设备后重新扫描，或重启应用".to_string(),
+                    );
                 }
                 if !r.warned {
                     r.warned = true;
@@ -2442,14 +2469,14 @@ impl DeviceManager {
         let spawned = std::thread::Builder::new()
             .name("hid-scan".into())
             .spawn(move || {
-                let _ = tx.send(hid::enumerate());
+                let _ = tx.send(hid::enumerate_scan());
                 // 线程自己叫醒界面，否则结果要等下一次交互才被看到。
                 ctx.request_repaint();
             });
         if let Err(e) = spawned {
             // 开不出线程就只能回到同步枚举：慢一点，但列表不能空着。
             crate::log::line("WARN", &format!("启动设备枚举线程失败：{e}，改为同步扫描"));
-            let found = hid::enumerate();
+            let found = hid::enumerate_scan();
             let manual = std::mem::replace(&mut self.scan_manual, false);
             match found {
                 Ok(found) => {
@@ -2550,12 +2577,14 @@ impl DeviceManager {
                     continue;
                 }
             };
+            let physical = d.info.id.0.to_string();
             self.entries.push(Entry {
                 info: d.info,
                 state: DeviceState::default(),
                 sent: 0,
                 unacked: BTreeSet::new(),
                 path: None,
+                physical,
                 spec: None,
                 restarts: 0,
                 last_restart: None,
@@ -2573,7 +2602,16 @@ impl DeviceManager {
 
     /// 把一次枚举结果并进设备表。`manual` 表示用户显式要求重试，
     /// 只有这时才清零采集线程的自愈计数。
-    fn reconcile(&mut self, found: Vec<hid::HidDevice>, manual: bool) {
+    fn reconcile(&mut self, scan: hid::Scan, manual: bool) {
+        let hid::Scan {
+            devices: found,
+            unreadable,
+        } = scan;
+        let partial = |id: &str, physical: &str| {
+            unreadable
+                .iter()
+                .any(|u| u.group == id || (!physical.is_empty() && u.physical == physical))
+        };
         // 同 id（container id）但 path 变了 = 设备重插过，旧 worker 一直重试
         // 失效 path 会永远离线；丢弃条目让下面的循环重建 worker（旧 worker
         // 随 channel 关闭自然退出）。
@@ -2585,15 +2623,40 @@ impl DeviceManager {
         // 旧线程退出前仍可能写 EEPROM，必须确认它结束后才允许新线程接管。
         let mut kept = Vec::with_capacity(self.entries.len());
         let mut replaced = Vec::new();
+        let mut degraded: BTreeSet<DeviceId> = BTreeSet::new();
         for entry in self.entries.drain(..) {
-            let keep = found
-                .iter()
-                .find(|d| d.id == entry.info.id.0.as_ref())
-                .is_some_and(|d| {
-                    entry.spec == d.driver
+            let matched = found.iter().find(|d| d.id == entry.info.id.0.as_ref());
+            let keep = match matched {
+                Some(d)
+                    if entry.spec == d.driver
                         && (entry.spec.is_none()
-                            || entry.path.as_deref() == Some(d.path.as_slice()))
-                });
+                            || entry.path.as_deref() == Some(d.path.as_slice())) =>
+                {
+                    true
+                }
+                // 本轮扫描里这台设备有接口没读到，配置通道因此没出现：
+                // 旧采集线程还在时保留旧条目与在途写入，不能把它降级成
+                // 只读并 abort 掉 pending/awaiting 写入。
+                Some(d)
+                    if d.driver.is_none()
+                        && entry.spec.is_some()
+                        && entry.tx.is_some()
+                        && partial(&d.id, &d.physical) =>
+                {
+                    degraded.insert(entry.info.id.clone());
+                    true
+                }
+                // 容器按接口分家时，配置接口失败会让整个旧分组从结果里
+                // 消失；按物理身份确认它只是本轮没读到。
+                None if entry.spec.is_some()
+                    && entry.tx.is_some()
+                    && partial(&entry.info.id.0, &entry.physical) =>
+                {
+                    degraded.insert(entry.info.id.clone());
+                    true
+                }
+                _ => false,
+            };
             if keep {
                 kept.push(entry);
             } else {
@@ -2601,33 +2664,46 @@ impl DeviceManager {
             }
         }
         self.entries = kept;
+        for id in &degraded {
+            if let Some(entry) = self.entries.iter().find(|e| &e.info.id == id) {
+                crate::log::line(
+                    "WARN",
+                    &format!(
+                        "{} {} 有接口本轮未能读取，保留现有连接与在途写入",
+                        entry.info.brand, entry.info.model
+                    ),
+                );
+            }
+        }
         for entry in replaced {
             self.retire(entry);
         }
         // 必须在 retire 之后取快照：同一轮里刚被替换的 worker 也要算进
         // “尚未退出”，否则新条目会立刻打开设备，与旧线程重叠。
-        let retired: Vec<(DeviceId, Option<Vec<u16>>)> = self
+        let retired: Vec<(DeviceId, Option<Vec<u16>>, Instant)> = self
             .retired
             .iter()
-            .map(|r| (r.id.clone(), r.path.clone()))
+            .map(|r| (r.id.clone(), r.path.clone(), r.since))
             .collect();
         // 旧线程可能还握着 EEPROM 写序列；即使是用户显式重扫也不能越过它
         // 直接打开新句柄。等 `reap_retired` 确认线程结束后再接管。
         // 除了 id 还要看 HID 路径：同一接口的 id 可能从 container 回退成
-        // 父节点 id，只看 id 会当场放进第二个采集线程。
+        // 父节点 id，只看 id 会当场放进第二个采集线程。超过等待上限后，
+        // 换了路径的重插允许接管（卡死的旧线程不能永久堵住恢复）。
         let blocked = |id: &DeviceId, path: Option<&[u16]>| {
-            retired.iter().any(|(rid, rpath)| {
-                rid == id || matches!((rpath.as_deref(), path), (Some(a), Some(b)) if a == b)
-            })
+            retired_blocks(&retired, id, path, Instant::now())
         };
         // 手动重扫是用户明确要求"再试一次"，把自愈计数清零。自愈次数用尽
         // 后 worker 已经被丢掉（tx/rx 为空），只清零不会恢复，必须真的
         // 重建线程；否则同 id/path 的设备会一直停在离线状态。
         for e in &mut self.entries {
             // 同一个 container 里身份可能已经变了（插线 ↔ 接收器），连接方式
-            // 和型号都得跟着换，否则线拔了卡片还挂着"有线"。
-            if let Some(d) = found.iter().find(|d| d.id == e.info.id.0.as_ref()) {
-                refresh_info(e, d);
+            // 和型号都得跟着换，否则线拔了卡片还挂着"有线"。不完整扫描里
+            // 保留的旧条目不能用降级数据覆盖现有身份与范围。
+            if !degraded.contains(&e.info.id) {
+                if let Some(d) = found.iter().find(|d| d.id == e.info.id.0.as_ref()) {
+                    refresh_info(e, d);
+                }
             }
             if manual {
                 e.restarts = 0;
@@ -2657,7 +2733,13 @@ impl DeviceManager {
             }
         }
         for dev in found {
-            if self.entries.iter().any(|e| e.info.id.0.as_ref() == dev.id) {
+            let covered = self.entries.iter().any(|e| {
+                e.info.id.0.as_ref() == dev.id
+                    || (degraded.contains(&e.info.id)
+                        && !e.physical.is_empty()
+                        && e.physical == dev.physical)
+            });
+            if covered {
                 continue;
             }
             let spec = dev.driver;
@@ -2713,6 +2795,7 @@ impl DeviceManager {
                     ..DeviceState::default()
                 },
                 path: has_worker.then_some(path),
+                physical: dev.physical,
                 spec,
                 sent: 0,
                 unacked: BTreeSet::new(),
@@ -2869,64 +2952,69 @@ impl DeviceManager {
         let Some(entry) = self.entries.iter_mut().find(|e| &e.info.id == id) else {
             return;
         };
-        if !matches!(cmd, Cmd::Refresh) {
-            if let Some(s) = entry.state.snap.as_mut() {
-                // 界面上可能还持有本帧开始时的 Arc（配置页会 clone 一份用来
-                // 渲染），所以这里必须 make_mut：有别的读者时复制一份再改，
-                // 不能把已经画出去的数据就地改掉。
-                let s = Arc::make_mut(s);
-                match cmd {
-                    Cmd::Polling(hz) => s.polling_hz = hz,
-                    Cmd::Motion(v) => s.motion = v,
-                    Cmd::Line(v) => s.line_corr = v,
-                    Cmd::Wave(v) => s.wave_corr = v,
-                    Cmd::Debounce(v, press) => {
-                        if press {
-                            s.debounce_press = v;
-                        } else {
-                            s.debounce_release = v;
-                        }
-                    }
-                    Cmd::Sleep(m) => s.sleep_min = m,
-                    Cmd::Lod(v) => s.lod = v,
-                    // 越界档位不再静默 clamp：驱动会拒绝，界面也不该先显示成
-                    // 别的档位。
-                    Cmd::Activate(i) => {
-                        if i < s.stage_count {
-                            s.stage_active = i;
-                            s.dpi_current = s.dpi.get(i as usize).copied();
-                        }
-                    }
-                    Cmd::Dpi(stage, v) => {
-                        if let Some(d) = s.dpi.get_mut(stage as usize) {
-                            *d = v;
-                            if stage == s.stage_active {
-                                s.dpi_current = Some(v);
-                            }
-                        }
-                    }
-                    Cmd::Refresh => {}
-                }
-                entry.state.editor = EditorState::from_snapshot(s);
+        let seq = entry.sent + 1;
+        let sent = entry
+            .tx
+            .as_ref()
+            .is_some_and(|tx| tx.send(QueuedCmd { seq, cmd }).is_ok());
+        if !sent {
+            // 通道不在（线程已退出或被替换）时命令根本没发出去：此时改快照
+            // 会让界面显示设备并不存在的新值，又没有失败提示，修改无声丢失。
+            if !matches!(cmd, Cmd::Refresh) {
+                entry.state.last_error = Some("设备连接已断开，本次修改未发送".into());
             }
+            return;
         }
-        if let Some(tx) = &entry.tx {
-            // Only a command the worker will actually see counts as pending;
-            // otherwise a dead channel would block snapshots for good.
-            let seq = entry.sent + 1;
-            if tx.send(QueuedCmd { seq, cmd }).is_ok() {
-                entry.sent = seq;
-                entry.unacked.insert(seq);
-                // 刷新只是重新读配置，不冒充“写入中”。
-                if !matches!(cmd, Cmd::Refresh) {
-                    // 连续编辑可能分成多条 Results；后一条成功不能抹掉
-                    // 同一段在途写入中已经发生的失败。
-                    if !entry.state.writing && !entry.state.pending_confirm {
-                        entry.state.last_error = None;
+        entry.sent = seq;
+        entry.unacked.insert(seq);
+        // 刷新只是重新读配置，不冒充“写入中”。
+        if matches!(cmd, Cmd::Refresh) {
+            return;
+        }
+        // 连续编辑可能分成多条 Results；后一条成功不能抹掉同一段在途写入中
+        // 已经发生的失败。
+        if !entry.state.writing && !entry.state.pending_confirm {
+            entry.state.last_error = None;
+        }
+        entry.state.writing = true;
+        if let Some(s) = entry.state.snap.as_mut() {
+            // 界面上可能还持有本帧开始时的 Arc（配置页会 clone 一份用来
+            // 渲染），所以这里必须 make_mut：有别的读者时复制一份再改，
+            // 不能把已经画出去的数据就地改掉。
+            let s = Arc::make_mut(s);
+            match cmd {
+                Cmd::Polling(hz) => s.polling_hz = hz,
+                Cmd::Motion(v) => s.motion = v,
+                Cmd::Line(v) => s.line_corr = v,
+                Cmd::Wave(v) => s.wave_corr = v,
+                Cmd::Debounce(v, press) => {
+                    if press {
+                        s.debounce_press = v;
+                    } else {
+                        s.debounce_release = v;
                     }
-                    entry.state.writing = true;
                 }
+                Cmd::Sleep(m) => s.sleep_min = m,
+                Cmd::Lod(v) => s.lod = v,
+                // 越界档位不再静默 clamp：驱动会拒绝，界面也不该先显示成
+                // 别的档位。
+                Cmd::Activate(i) => {
+                    if i < s.stage_count {
+                        s.stage_active = i;
+                        s.dpi_current = s.dpi.get(i as usize).copied();
+                    }
+                }
+                Cmd::Dpi(stage, v) => {
+                    if let Some(d) = s.dpi.get_mut(stage as usize) {
+                        *d = v;
+                        if stage == s.stage_active {
+                            s.dpi_current = Some(v);
+                        }
+                    }
+                }
+                Cmd::Refresh => {}
             }
+            entry.state.editor = EditorState::from_snapshot(s);
         }
     }
 

@@ -469,7 +469,8 @@ fn scan_results_are_applied_when_they_arrive() {
     manager.scan_rx = Some(rx);
     assert!(manager.is_scanning());
     assert!(!manager.poll(), "结果还没到，不该报告列表变化");
-    tx.send(Ok(Vec::new())).expect("send scan result");
+    tx.send(Ok(hid::Scan::complete(Vec::new())))
+        .expect("send scan result");
     assert!(manager.poll());
     assert!(!manager.is_scanning());
     assert!(manager.list().is_empty());
@@ -590,6 +591,7 @@ fn read_only_entry(id: &str, model: &str, connection: ConnectionType) -> Entry {
         sent: 0,
         unacked: BTreeSet::new(),
         path: None,
+        physical: id.to_string(),
         spec: None,
         restarts: 0,
         last_restart: None,
@@ -866,7 +868,11 @@ fn reconcile_refreshes_the_identity_of_a_kept_entry() {
         ConnectionType::Wired,
     ));
     manager.reconcile(
-        vec![found_device("c:abc", "F87", ConnectionType::Wireless24G)],
+        hid::Scan::complete(vec![found_device(
+            "c:abc",
+            "F87",
+            ConnectionType::Wireless24G,
+        )]),
         false,
     );
     assert_eq!(manager.entries.len(), 1);
@@ -886,8 +892,163 @@ fn reconcile_drops_devices_that_are_gone() {
         "通用有线键盘",
         ConnectionType::Wired,
     ));
-    manager.reconcile(Vec::new(), false);
+    manager.reconcile(hid::Scan::complete(Vec::new()), false);
     assert!(manager.entries.is_empty());
+}
+
+/// 带存活 worker 通道的已登记可写条目：验证扫描不完整时不打断在途写入。
+fn live_driver_entry(
+    manager: &mut DeviceManager,
+    id: &str,
+    physical: &str,
+) -> (mpsc::Receiver<QueuedCmd>, mpsc::Sender<DeviceMsg>) {
+    let profile = crate::driver::profile(0x24AE, 0x1214).expect("VT1 接收器");
+    let spec = profile.driver.expect("VT1 驱动");
+    let mut entry = read_only_entry(id, "VT1 Pro", ConnectionType::Wireless24G);
+    entry.info.brand = "Rapoo".into();
+    entry.info.has_config = true;
+    entry.info.writable = true;
+    entry.info.evidence = Some(driver::Verification::PersistVerified);
+    entry.info.limits = spec.limits;
+    entry.spec = Some(spec);
+    entry.path = Some(vec![0x5c, 0x01, 0]);
+    entry.physical = physical.into();
+    let (cmd_tx, cmd_rx) = mpsc::channel();
+    let (msg_tx, msg_rx) = mpsc::channel();
+    entry.tx = Some(cmd_tx);
+    entry.rx = Some(msg_rx);
+    // 回收队列只看句柄是否完成；用已结束的假线程模拟旧采集线程。
+    entry.join = Some(std::thread::spawn(|| {}));
+    entry.state.snap = Some(Arc::new(Snapshot::default()));
+    manager.entries.push(entry);
+    (cmd_rx, msg_tx)
+}
+
+/// 本轮扫描里同一台设备的配置接口打开失败（found 里变成 driver=None）：
+/// 必须保留旧条目与旧采集线程，不能在途写入被 abort 掉。
+#[test]
+fn partial_scan_keeps_live_driver_entry_and_inflight_writes() {
+    let mut manager = test_manager();
+    let id = DeviceId(Arc::from("c:abc"));
+    let (cmd_rx, _msg_tx) = live_driver_entry(&mut manager, "c:abc", "phys-1");
+    manager.send(&id, Cmd::Polling(500));
+    assert!(matches!(cmd_rx.try_recv(), Ok(QueuedCmd { seq: 1, .. })));
+    assert_eq!(manager.entries[0].unacked.len(), 1);
+
+    let mut found = found_device("c:abc", "降级占位", ConnectionType::Wireless24G);
+    found.physical = "phys-1".into();
+    let scan = hid::Scan {
+        devices: vec![found],
+        unreadable: vec![hid::UnreadableInterface {
+            group: "c:abc".into(),
+            physical: "phys-1".into(),
+        }],
+    };
+    manager.reconcile(scan, false);
+
+    assert_eq!(manager.entries.len(), 1, "降级数据不能额外建出第二张卡片");
+    assert!(
+        manager.retired.is_empty(),
+        "旧采集线程不能被送去回收并 abort"
+    );
+    let entry = &manager.entries[0];
+    assert!(entry.tx.is_some(), "旧采集线程和命令通道必须保留");
+    assert!(entry.spec.is_some());
+    assert_eq!(entry.info.model, "VT1 Pro", "降级数据不能覆盖现有身份");
+    assert_eq!(entry.unacked.len(), 1, "在途命令必须保持未结算");
+    assert!(entry.state.writing, "写入中状态不能被清掉");
+
+    manager.send(&id, Cmd::Refresh);
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Ok(QueuedCmd {
+            seq: 2,
+            cmd: Cmd::Refresh
+        })
+    ));
+}
+
+/// 容器按接口分家时，配置接口失败会让旧分组整个从结果里消失；同一物理
+/// 设备仍有别的接口枚举成功时也不能当成设备被拔掉。
+#[test]
+fn partial_scan_matches_preserved_entry_by_physical_identity() {
+    let mut manager = test_manager();
+    let (_cmd_rx, _msg_tx) = live_driver_entry(&mut manager, "c:config", "phys-shared");
+    let mut other = found_device("c:mouse", "通用鼠标", ConnectionType::Wireless24G);
+    other.physical = "phys-shared".into();
+    let scan = hid::Scan {
+        devices: vec![other],
+        unreadable: vec![hid::UnreadableInterface {
+            group: "c:config".into(),
+            physical: "phys-shared".into(),
+        }],
+    };
+    manager.reconcile(scan, false);
+
+    assert_eq!(
+        manager.entries.len(),
+        1,
+        "同一物理设备的残余分组不能另建卡片"
+    );
+    assert_eq!(manager.entries[0].info.id.0.as_ref(), "c:config");
+    assert_eq!(manager.entries[0].info.model, "VT1 Pro");
+    assert!(manager.entries[0].tx.is_some());
+    assert!(manager.retired.is_empty());
+}
+
+/// 完整扫描里配置通道确实消失时，仍要正常降级为只读并安全回收旧线程。
+#[test]
+fn complete_scan_can_still_downgrade_a_driver_entry() {
+    let mut manager = test_manager();
+    let (cmd_rx, _msg_tx) = live_driver_entry(&mut manager, "c:abc", "phys-1");
+    let mut found = found_device("c:abc", "只读键盘", ConnectionType::Wired);
+    found.physical = "phys-1".into();
+    manager.reconcile(hid::Scan::complete(vec![found]), false);
+
+    assert_eq!(manager.entries.len(), 1);
+    assert!(
+        manager.entries[0].spec.is_none(),
+        "完整扫描里配置通道消失应按只读处理"
+    );
+    assert_eq!(manager.entries[0].info.model, "只读键盘");
+    assert_eq!(manager.retired.len(), 1, "旧驱动线程必须走安全回收");
+    assert!(matches!(
+        cmd_rx.try_recv(),
+        Err(mpsc::TryRecvError::Disconnected)
+    ));
+}
+
+/// 卡死的旧线程不能永久堵住换路径重插：超时前按 id 等它退出，超时后
+/// 不同路径允许接管；同路径与未知路径仍必须等。
+#[test]
+fn stuck_retired_worker_stops_blocking_a_different_path_after_timeout() {
+    let id = DeviceId(Arc::from("c:abc"));
+    let old: Vec<u16> = vec![0x5c, b'o' as u16, 0];
+    let new: Vec<u16> = vec![0x5c, b'n' as u16, 0];
+    let now = Instant::now();
+
+    let fresh = vec![(id.clone(), Some(old.clone()), now)];
+    assert!(
+        retired_blocks(&fresh, &id, Some(&new), now),
+        "等待期限内换路径也要等旧线程退出"
+    );
+
+    let stuck = vec![(id.clone(), Some(old.clone()), now)];
+    let later = now + RETIRED_WAIT_LIMIT;
+    assert!(
+        !retired_blocks(&stuck, &id, Some(&new), later),
+        "超时后不同路径应允许新 worker 接管"
+    );
+    assert!(
+        retired_blocks(&stuck, &id, Some(&old), later),
+        "同一 HID 路径永远要等旧线程退出"
+    );
+
+    let unknown = vec![(id.clone(), None, now)];
+    assert!(
+        retired_blocks(&unknown, &id, Some(&new), later),
+        "旧线程路径未知时不能冒险并行打开"
+    );
 }
 
 /// 旧采集线程还没退出时，即使用户显式重扫也不能启动新 worker：两个
@@ -915,7 +1076,7 @@ fn reconcile_never_takes_over_a_running_retired_worker() {
     dev.vid = 0x24AE;
     dev.pid = 0x1214;
     dev.driver = profile.driver;
-    manager.reconcile(vec![dev], true);
+    manager.reconcile(hid::Scan::complete(vec![dev]), true);
 
     let entry = &manager.list()[0];
     assert!(entry.tx.is_none(), "旧线程退出前不能启动新 worker");
@@ -953,7 +1114,7 @@ fn identity_fallback_still_waits_for_the_old_worker() {
     dev.vid = 0x24AE;
     dev.pid = 0x1214;
     dev.driver = profile.driver;
-    manager.reconcile(vec![dev], true);
+    manager.reconcile(hid::Scan::complete(vec![dev]), true);
 
     let entry = &manager.list()[0];
     assert_ne!(
@@ -990,7 +1151,11 @@ fn reconcile_keeps_a_snapshot_derived_model() {
     entry.info.kind = DeviceType::Mouse;
     manager.entries.push(entry);
     manager.reconcile(
-        vec![found_device("c:abc", "接收器", ConnectionType::Wireless24G)],
+        hid::Scan::complete(vec![found_device(
+            "c:abc",
+            "接收器",
+            ConnectionType::Wireless24G,
+        )]),
         false,
     );
     assert_eq!(
@@ -1044,6 +1209,55 @@ fn optimistic_dpi_updates_the_live_value() {
             .current_dpi(),
         Some(1800)
     );
+}
+
+/// 通道已断或线程不在时命令根本没送到设备：不能先改乐观快照显示新值，
+/// 也不能静默丢弃；刷新失败不冒充用户操作错误。
+#[test]
+fn failed_send_keeps_the_snapshot_and_reports_the_error() {
+    for with_dead_sender in [false, true] {
+        let mut manager = test_manager();
+        let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
+        entry.info.has_config = true;
+        entry.info.writable = true;
+        entry.state.snap = Some(Arc::new(Snapshot {
+            dpi: vec![400, 800, 1600],
+            stage_count: 3,
+            stage_active: 0,
+            dpi_current: Some(400),
+            ..Snapshot::default()
+        }));
+        if with_dead_sender {
+            let (cmd_tx, cmd_rx) = mpsc::channel();
+            drop(cmd_rx);
+            entry.tx = Some(cmd_tx);
+        }
+        manager.entries.push(entry);
+        let id = DeviceId(Arc::from("c:abc"));
+
+        manager.send(&id, Cmd::Dpi(0, 1800));
+        {
+            let entry = &manager.entries[0];
+            assert_eq!(entry.sent, 0, "没有送出的命令不能占用序号");
+            assert!(entry.unacked.is_empty());
+            assert!(!entry.state.writing);
+            assert_eq!(
+                entry.state.snap.as_ref().unwrap().current_dpi(),
+                Some(400),
+                "通道不可用时不能先改乐观快照，dead_sender={with_dead_sender}"
+            );
+            assert!(
+                entry.state.last_error.is_some(),
+                "未发送的修改必须明确报错，dead_sender={with_dead_sender}"
+            );
+        }
+
+        // 刷新失败不是用户操作失败：不覆盖已有错误，也不占序号。
+        let before = manager.entries[0].state.last_error.clone();
+        manager.send(&id, Cmd::Refresh);
+        assert_eq!(manager.entries[0].state.last_error, before);
+        assert_eq!(manager.entries[0].sent, 0);
+    }
 }
 
 /// 写命令发出到采集线程回报之间算“写入中”；结果回来就结束，失败由
