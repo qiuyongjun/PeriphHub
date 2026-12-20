@@ -87,8 +87,10 @@ fn path() -> Option<PathBuf> {
 fn backup(path: &std::path::Path) -> bool {
     let bak = path.with_extension("json.bak");
     let staged = path.with_extension("json.bak.tmp");
-    // 临时名只属于上一次没走完的替换；正式 `.bak` 此时仍在。
-    let _ = std::fs::remove_file(&staged);
+    // 临时名可能是上一次替换中断留下的唯一副本（.bak 不在时不能删）。
+    if bak.exists() {
+        let _ = std::fs::remove_file(&staged);
+    }
     if std::fs::rename(path, &staged).is_err() {
         return false;
     }
@@ -96,8 +98,9 @@ fn backup(path: &std::path::Path) -> bool {
     if std::fs::remove_file(&bak).is_err() && bak.exists() {
         return true;
     }
-    let _ = std::fs::rename(&staged, &bak);
-    true
+    // 最后一次改名失败时原文件只在 staged 里；不能谎报备份成功让后续
+    // save() 覆盖掉原始文件。
+    std::fs::rename(&staged, &bak).is_ok()
 }
 
 pub fn load() -> Config {

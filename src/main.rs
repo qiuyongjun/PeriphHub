@@ -68,7 +68,7 @@ fn main() -> eframe::Result<()> {
 
 /// 是否本进程是第一个实例。已有一个实例在跑时，把它的窗口拉到前台。
 fn single_instance() -> bool {
-    use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
     use windows_sys::Win32::System::Threading::CreateMutexW;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         FindWindowW, IsIconic, MessageBoxW, SetForegroundWindow, ShowWindow, MB_ICONINFORMATION,
@@ -96,8 +96,18 @@ fn single_instance() -> bool {
         }
         // 已有实例。主界面和浮窗共用同一个原生窗口，标题都是 "PeriphHub"，
         // 把它亮出来，顺便告诉用户程序其实一直在。
+        CloseHandle(mutex);
         let title = wide("PeriphHub");
-        let hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        // 首个实例可能刚建好互斥体、窗口还没创建：稍等几轮再下“在跑诊断”的
+        // 结论，避免正常双开被误报成诊断占用。
+        let mut hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        for _ in 0..5 {
+            if !hwnd.is_null() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            hwnd = FindWindowW(std::ptr::null(), title.as_ptr());
+        }
         if !hwnd.is_null() {
             // 最小化时 SW_SHOW 只保持原状态，窗口不会回来；必须先还原。
             if IsIconic(hwnd) != 0 {

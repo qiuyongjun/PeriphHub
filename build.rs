@@ -29,7 +29,8 @@ fn main() {
         .replace('\\', "\\\\");
 
     let rc = format!(
-        r#"1 ICON "{icon}"
+        r#"#pragma code_page(65001)
+1 ICON "{icon}"
 1 VERSIONINFO
 FILEVERSION {file_version}
 PRODUCTVERSION {file_version}

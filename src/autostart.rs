@@ -1,7 +1,8 @@
 use std::ffi::c_void;
 
 use windows_sys::Win32::System::Registry::{
-    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ, RRF_RT_REG_SZ,
+    RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER, REG_SZ,
+    RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
@@ -16,13 +17,14 @@ pub fn is_enabled() -> bool {
     let name = wide(VALUE);
     let mut size = 0u32;
     // SAFETY: HKEY_CURRENT_USER 是系统预定义句柄；sub/name 是带 NUL 结尾的宽字符串，
-    // 查询缓冲区大小允许两个输出指针为空，只写本地的 `size`。
+    // 查询缓冲区大小允许两个输出指针为空，只写本地的 `size`。REG_EXPAND_SZ 也算
+    // 已开启（例如用户或工具手动改成展开字符串），避免界面显示与实际相反。
     let rc = unsafe {
         RegGetValueW(
             HKEY_CURRENT_USER,
             sub.as_ptr(),
             name.as_ptr(),
-            RRF_RT_REG_SZ,
+            RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ,
             std::ptr::null_mut(),
             std::ptr::null_mut(),
             &mut size,

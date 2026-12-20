@@ -20,6 +20,9 @@ const MAX_BYTES: u64 = 1 << 20;
 struct LogFile {
     file: std::fs::File,
     written: u64,
+    /// 本会话已经尝试滚动但改名失败（例如 `.log.1` 被其他程序占用）。
+    /// 不再逐行重试，否则每写一行都会关句柄、改名、重开一次。
+    roll_failed: bool,
 }
 
 static FILE: Mutex<Option<LogFile>> = Mutex::new(None);
@@ -88,10 +91,14 @@ fn path() -> Option<PathBuf> {
 fn with_file(f: impl FnOnce(&mut std::fs::File) -> u64) {
     let mut guard = FILE.lock().unwrap_or_else(|e| e.into_inner());
     // 超限就先关句柄再滚动：Windows 上打开着的文件改不了名。
-    if guard.as_ref().is_some_and(|l| l.written > MAX_BYTES) {
+    let mut roll_failed = false;
+    if guard
+        .as_ref()
+        .is_some_and(|l| l.written > MAX_BYTES && !l.roll_failed)
+    {
         *guard = None;
         if let Some(p) = path() {
-            let _ = std::fs::rename(&p, p.with_extension("log.1"));
+            roll_failed = std::fs::rename(&p, p.with_extension("log.1")).is_err();
         }
     }
     if guard.is_none() {
@@ -105,10 +112,11 @@ fn with_file(f: impl FnOnce(&mut std::fs::File) -> u64) {
             .open(&p)
             .ok()
             .map(|file| LogFile {
-                // 追加模式打开的是已有文件（上一代日志），从它的真实长度
-                // 接着算，否则刚启动就会误判成"还没写满"。
+                // 追加模式打开的是已有文件（上一代日志，或滚动改名失败后
+                // 的同一个文件），从它的真实长度接着算。
                 written: file.metadata().map(|m| m.len()).unwrap_or(0),
                 file,
+                roll_failed,
             });
     }
     if let Some(log) = guard.as_mut() {
