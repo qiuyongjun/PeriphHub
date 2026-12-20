@@ -523,11 +523,12 @@ impl HidppRuntime {
     }
 
     /// 使用父模块的纯读取入口，不触发待保存状态。
-    pub fn read_only_battery(&mut self) -> Result<Option<u8>, String> {
+    /// 保留 `ReadFailure` 分类，诊断才能把无应答应记成 unknown 而非 failed。
+    pub fn read_only_battery(&mut self) -> Result<Option<u8>, ReadFailure> {
         if self.receiver.is_some() {
-            self.check_receiver_binding().map_err(String::from)?;
+            self.check_receiver_binding()?;
         }
-        self.inner.read_only_battery()
+        self.inner.read_only_battery().map_err(ReadFailure::Failed)
     }
 
     /// 在第一条写入前校验整批输入与身份；拒绝时设备未发生修改。
@@ -578,7 +579,7 @@ impl Driver for HidppRuntime {
 
     /// 电量轮询不调用父驱动的补写入口。
     fn battery(&mut self) -> Result<Option<u8>, String> {
-        self.read_only_battery()
+        self.read_only_battery().map_err(String::from)
     }
 
     /// 单项写入复用合批预校验和只读确认。

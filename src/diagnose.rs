@@ -269,8 +269,21 @@ pub fn export_metadata_report() -> Result<PathBuf, String> {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let path = dir.join(format!("diagnostic-{stamp}.json"));
-    std::fs::write(&path, json).map_err(|e| format!("写入报告失败：{e}"))?;
+    write_json_file(&path, &json)?;
     Ok(path)
+}
+
+/// 先把 JSON 写到同目录临时文件再原子替换，避免中断/磁盘满留下半个报告。
+pub fn write_json_file(path: &std::path::Path, json: &str) -> Result<(), String> {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, json).map_err(|e| format!("写入报告失败：{e}"))?;
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(format!("写入报告失败：{e}"));
+    }
+    Ok(())
 }
 
 pub fn to_json(report: &Report) -> Result<String, String> {
@@ -489,7 +502,7 @@ fn observe_hidpp_runtime(
         match driver.read_only_battery() {
             Ok(Some(level)) => out.push(ReadEntry::ok("battery", json!(level))),
             Ok(None) => out.push(ReadEntry::unknown("battery", "设备未应答电量查询")),
-            Err(e) => out.push(ReadEntry::failed("battery", e)),
+            Err(e) => out.push(ReadEntry::from_failure("battery", e)),
         }
     } else {
         out.push(ReadEntry::unsupported("battery", "设备没有电量功能"));

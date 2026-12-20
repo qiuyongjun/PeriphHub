@@ -152,8 +152,7 @@ fn parse(args: &[String]) -> Result<Command, CliError> {
 fn emit(report: &Report, opts: &Options, human: fn(&Report) -> String) -> Result<(), CliError> {
     let json = diagnose::to_json(report).map_err(CliError::Failed)?;
     if let Some(path) = &opts.output {
-        std::fs::write(path, &json)
-            .map_err(|e| CliError::Failed(format!("写入 {} 失败：{e}", path.display())))?;
+        diagnose::write_json_file(path, &json).map_err(CliError::Failed)?;
         println!("报告已写入：{}", path.display());
         return Ok(());
     }
