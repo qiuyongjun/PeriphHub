@@ -87,6 +87,16 @@ enum Route {
     Settings,
 }
 
+/// 影响窗口轮廓与投影外观的输入；这些值不变时不必每帧重查 Win32 窗口几何。
+#[derive(Clone, Copy, PartialEq)]
+struct ShellShapeKey {
+    mode: RunMode,
+    maximized: bool,
+    scale_bits: u32,
+    dark: bool,
+    focused: bool,
+}
+
 /// 设置页的分组。系统指针改的是 Windows 全局，单独一组，避免和应用自身
 /// 的行为混在一起。
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -167,6 +177,10 @@ pub struct Panel {
     /// 拿整块显示器算，主窗口会偏下，浮窗贴到底部时会压住任务栏。
     /// egui 只给 `monitor_size`，没有原点；多屏时还得靠系统给的工作区原点。
     work_area: Option<egui::Rect>,
+    /// 上次同步外壳轮廓时的输入；相同就跳过每帧的 Win32 几何查询。
+    shape_key: Option<ShellShapeKey>,
+    /// 上次查询工作区时的窗口外框与缩放；窗口没动就不重复问系统。
+    work_area_key: Option<(egui::Rect, u32)>,
 }
 
 impl Panel {
@@ -253,6 +267,8 @@ impl Panel {
             mini_clamp: false,
             taskbar_hidden: None,
             work_area,
+            shape_key: None,
+            work_area_key: None,
         };
         // The viewport builder only knows the mode it was created with; this
         // puts the window into the shell the config actually asks for.
@@ -680,6 +696,14 @@ impl Panel {
     /// 记住窗口当前所在显示器的工作区。`main_position` / `place_mini` 的
     /// 居中与贴边都要用到它，而 egui 的 viewport 只给尺寸。
     fn track_work_area(&mut self, ctx: &egui::Context) {
+        let Some(outer) = ctx.input(|i| i.viewport().outer_rect) else {
+            return;
+        };
+        let key = (outer, ctx.pixels_per_point().to_bits());
+        if self.work_area_key == Some(key) && self.work_area.is_some() {
+            return;
+        }
+        self.work_area_key = Some(key);
         if let Some(hwnd) = self.hwnd {
             if let Some(rect) = work_area_of(hwnd, ctx.pixels_per_point()) {
                 self.work_area = Some(rect);
@@ -1351,7 +1375,19 @@ impl eframe::App for Panel {
             self.go_mini(ctx);
         }
         self.strip_window_frame();
-        self.sync_shell_shape(ctx);
+        // 几何移动/缩放由窗口过程同步区域与投影；这里只在外观输入变化时
+        // 才重查窗口状态，避免空闲或动画帧每帧做一组 Win32 查询。
+        let shape_key = ShellShapeKey {
+            mode: self.cfg.mode,
+            maximized: ctx.input(|i| i.viewport().maximized.unwrap_or(false)),
+            scale_bits: ctx.pixels_per_point().to_bits(),
+            dark: self.cfg.theme == ThemeMode::Dark,
+            focused: ctx.input(|i| i.focused),
+        };
+        if self.shape_key != Some(shape_key) {
+            self.shape_key = Some(shape_key);
+            self.sync_shell_shape(ctx);
+        }
         self.track_work_area(ctx);
         self.drain_tray(ctx);
         self.sync_taskbar(frame);
