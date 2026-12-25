@@ -501,13 +501,19 @@ impl OverlappedHid {
             });
             pending.buf[0] = report_id;
             let mut bytes = 0u32;
+            // 输入缓冲必须带报告 ID，长度用实际报告长度（`report_len` 预留了
+            // ReadFile 的 ID 前缀字节，控制端点的输出不含该前缀）。传 null
+            // 或 33 字节时读命令仍能拿到短应答，但写/提交命令只会收到 30 字节
+            // busy 帧，拿不到 0xBA 报告里的写应答，写入会超时误报未确认。
+            let buf = pending.buf.as_mut_ptr();
+            let len = (self.report_len - 1) as u32;
             let ok = DeviceIoControl(
                 self.handle,
                 IOCTL_HID_GET_INPUT_REPORT,
-                std::ptr::null(),
-                0,
-                pending.buf.as_mut_ptr() as *mut c_void,
-                pending.buf.len() as u32,
+                buf as *const c_void,
+                len,
+                buf as *mut c_void,
+                len,
                 &mut bytes,
                 &mut pending.ov as *mut Overlapped as *mut _,
             );

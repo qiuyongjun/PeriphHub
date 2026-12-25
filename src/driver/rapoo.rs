@@ -199,8 +199,8 @@ impl Reply {
         match self {
             // 状态头 4 字节 + 本次请求的数据长度。
             Self::Read => 4 + len,
-            // 写应答 `01 <ack> 00 00`。
-            Self::Write => 4,
+            // 写应答 `01 <ack>`：控制端点只返回实际写出的 2 字节，ack 已足够。
+            Self::Write => 2,
             // 提交应答 `01 <ack>`。
             Self::Commit => 2,
             // 电量应答至少有连接 flag 与百分比两个字节。

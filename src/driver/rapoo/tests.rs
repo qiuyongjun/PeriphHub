@@ -180,7 +180,8 @@ fn reply_need_covers_the_requested_data() {
     assert_eq!(Reply::Read.need(1), 5);
     assert_eq!(Reply::Read.need(4), 8);
     assert_eq!(Reply::Read.need(24), 28);
-    assert_eq!(Reply::Write.need(4), 4);
+    // 控制端点写应答只回 `01 <ack>` 两字节，真机实测如此；ack 已足够判形状。
+    assert_eq!(Reply::Write.need(4), 2);
     assert_eq!(Reply::Commit.need(0), 2);
     assert_eq!(Reply::Battery.need(0), 3);
 }
