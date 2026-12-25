@@ -43,6 +43,8 @@
   从约 6.5 秒降到约 0.7 秒，用例本身未删减。
 - 两个依赖真实 `sleep` 的采集线程时序用例改为信号同步（退出收尾预算）与
   持续推进虚拟时钟（写入超时结算），消除并行冷启动时的偶发失败；断言未放宽。
+- 适配 Rust 1.101 Clippy：DPI 缩放表达式改用 `bool::then_some`，避免
+  `unnecessary_lazy_evaluations` 门禁失败。
 - 配置页错误浮层的不透明度周期与“同一条错误只提示一轮”判定抽成纯函数
   `toast_alpha` / `toast_needs_restart`，补充保持、淡出与过期边界的测试。
 - 新增 `deny.toml` 与 CI 的 cargo-deny 门禁，限制许可证白名单与依赖来源；

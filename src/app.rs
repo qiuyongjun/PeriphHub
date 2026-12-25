@@ -1764,7 +1764,7 @@ pub fn scale_at_physical(x: f32, y: f32) -> Option<f32> {
             return None;
         }
     }
-    (dpi_x > 0).then(|| dpi_x as f32 / 96.0)
+    (dpi_x > 0).then_some(dpi_x as f32 / 96.0)
 }
 
 /// 把旧版本按 `id|model` 存的基线搬到带实例编号的新键下。
