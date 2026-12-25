@@ -514,3 +514,9 @@ G304 / GPW 真机复测，安装器实际安装，GUI 启动与交互，beta.8 �
 - 修复后两用例各连续 5 次通过；全量复跑 3 次均为 402 通过、0 失败、1 忽略。
 - 本机未安装 `cargo-deny`，许可证/来源/公告门禁未本地执行；CI 的 `deny` job
   仍覆盖该项。未执行除上述代码侧检查外的真机读写、GUI 交互与构建打包。
+- 推送 `main` 后 CI run 51780109047（Rust stable 1.101.0）：`deny` 通过；
+  `check` 在 Clippy 步骤失败于新 lint `unnecessary_lazy_evaluations`
+  （`src/app.rs:1767` 的 `.then(|| ...)`）。改用 `then_some` 后重推，CI run
+  51781490947 的 `check`（Format / Clippy / Test 均通过）与 `deny` 全部成功。
+  这提示本地默认 1.96.0 与 CI 1.101.0 存在 lint 版本差，后续发版前需用新版
+  工具链复核一次。
