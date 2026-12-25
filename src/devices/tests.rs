@@ -358,12 +358,15 @@ fn queued_commands_survive_a_closed_sender() {
 
 /// 调度延迟超过原来的 20ms 采样窗口时，已排队写入仍要获得完整收尾预算。
 ///
-/// 预算按比例缩短（空闲 30ms / 写入 250ms），假线程在空闲预算之后才进入
-/// busy：若收尾没有动态升级到写入预算，线程会被提前丢下。
+/// 预算按比例缩短（空闲 100ms / 写入 3s），假线程在空闲预算之后才进入
+/// busy：若收尾没有按待写状态给足写入预算，线程会被提前丢下。
 #[test]
 fn shutdown_waits_for_pending_writes_before_the_worker_is_busy() {
-    const TEST_IDLE_WAIT: Duration = Duration::from_millis(30);
-    const TEST_WRITE_WAIT: Duration = Duration::from_millis(250);
+    // 余量按倍数放开：并行跑测试时线程调度可能延迟几十到几百毫秒，
+    // 不能让“延迟进入 busy”本身被误判成收尾预算不足。
+    const TEST_IDLE_WAIT: Duration = Duration::from_millis(100);
+    const TEST_WRITE_WAIT: Duration = Duration::from_secs(3);
+    const DELAY_TO_BUSY: Duration = Duration::from_millis(250);
     let mut manager = test_manager();
     let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
     let (cmd_tx, cmd_rx) = mpsc::channel();
@@ -371,19 +374,25 @@ fn shutdown_waits_for_pending_writes_before_the_worker_is_busy() {
     let worker_busy = busy.clone();
     let finished = Arc::new(AtomicBool::new(false));
     let worker_finished = finished.clone();
+    let (taken_tx, taken_rx) = mpsc::channel();
     entry.tx = Some(cmd_tx);
     entry.busy = Some(busy);
     entry.join = Some(std::thread::spawn(move || {
         let queued = cmd_rx.recv().expect("应收到待写命令");
         assert!(matches!(queued.cmd, Cmd::Polling(500)));
+        // 告诉主线程命令已经取到，确保 shutdown 开始前线程已在等通道关闭。
+        taken_tx.send(()).expect("通知已取到命令");
         assert!(cmd_rx.recv().is_err(), "退出应关闭命令通道");
-        std::thread::sleep(TEST_IDLE_WAIT + Duration::from_millis(20));
+        std::thread::sleep(DELAY_TO_BUSY);
         let _busy = BusyGuard::new(&worker_busy);
         std::thread::sleep(Duration::from_millis(40));
         worker_finished.store(true, Ordering::SeqCst);
     }));
     manager.entries.push(entry);
     manager.send(&DeviceId(Arc::from("c:abc")), Cmd::Polling(500));
+    taken_rx
+        .recv_timeout(Duration::from_secs(2))
+        .expect("worker 应先取到排队命令");
 
     manager.shutdown_within(TEST_WRITE_WAIT, TEST_IDLE_WAIT);
 
@@ -400,8 +409,11 @@ fn shutdown_waits_for_pending_writes_before_the_worker_is_busy() {
 /// 如果收尾只看 UI 状态而不看可写驱动，线程会被提前丢下、flush 不会发生。
 #[test]
 fn shutdown_waits_for_delayed_flush_after_a_confirmed_write() {
-    const TEST_IDLE_WAIT: Duration = Duration::from_millis(30);
-    const TEST_WRITE_WAIT: Duration = Duration::from_millis(300);
+    // 与上一条用例同样的调度余量：延迟进入 busy/flush 的时长大于空闲预算，
+    // 但远小于写入收尾预算，避免并行负载把正常收尾误判成超时。
+    const TEST_IDLE_WAIT: Duration = Duration::from_millis(100);
+    const TEST_WRITE_WAIT: Duration = Duration::from_secs(3);
+    const DELAY_TO_FLUSH: Duration = Duration::from_millis(250);
     let mut manager = test_manager();
     let mut entry = read_only_entry("c:abc", "G304", ConnectionType::Wireless24G);
     entry.spec = driver::profile(0x046D, 0xC53F)
@@ -437,7 +449,7 @@ fn shutdown_waits_for_delayed_flush_after_a_confirmed_write() {
             .unwrap();
         confirmed_tx.send(()).unwrap();
         assert!(cmd_rx.recv().is_err(), "退出应关闭命令通道");
-        std::thread::sleep(Duration::from_millis(80));
+        std::thread::sleep(DELAY_TO_FLUSH);
         let _busy = BusyGuard::new(&worker_busy);
         probe.flush().expect("延迟落盘应完成");
     }));
@@ -2194,21 +2206,22 @@ fn stalled_writes_are_settled_instead_of_hanging() {
             Some(Duration::from_millis(2)),
         );
     });
-    // 先让线程打开设备并收下命令（`pending_since` 以收下时的虚拟时间为准），
-    // 再一次性把虚拟时间推过写入期限。
     cmd_tx
         .send(QueuedCmd {
             seq: 1,
             cmd: Cmd::Polling(500),
         })
         .unwrap();
-    std::thread::sleep(Duration::from_millis(50));
-    clock.set_elapsed(WRITE_STALL + Duration::from_secs(1));
-
+    // 不要用固定睡眠等线程取命令：并行测试时线程可能晚启动，若虚拟时钟
+    // 在 `pending_since` 记录之前就跳走，期限会从更大的“现在”起算而永不到期。
+    // 循环持续推进虚拟时钟，无论线程何时收下命令，最终都会越过写入期限。
     let deadline = Instant::now() + Duration::from_secs(2);
     let mut settled: Option<CmdOutcome> = None;
+    let mut virtual_ms = 0u64;
     while Instant::now() < deadline && settled.is_none() {
-        match msg_rx.recv_timeout(Duration::from_millis(200)) {
+        virtual_ms += 500;
+        clock.set_elapsed(Duration::from_millis(virtual_ms));
+        match msg_rx.recv_timeout(Duration::from_millis(20)) {
             Ok(DeviceMsg::Results(results)) => {
                 settled = results
                     .into_iter()

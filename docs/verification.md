@@ -495,3 +495,22 @@ G304 / GPW 真机复测，安装器实际安装，GUI 启动与交互，beta.8 �
     `sha256:3ea72342421c4844cc5364567ef4a20c83a3053f7c0d8244c84616895f796146`
 - 发布未包含真机读写验收；`periphhub` 仓库此前公开的最新标签为
   `v0.3.0-beta.3`，本次同时推动了积累的 `main` 提交。
+
+## 2026-12-25：未发布主线代码侧复核与测试稳定化（未执行真机验证）
+
+环境：Windows 10.0.19045 x64，Rust 1.96.0；对象为 `v0.3.0-beta.8` tag 之后
+的 14 个未发布提交（`main`，尚未推送或递增版本号）。
+
+- 复核运行：`cargo fmt --all --check`、`cargo clippy --all-targets --locked
+  --offline -- -D warnings` 通过；`cargo test --locked --offline` 402 通过、
+  0 失败、1 项真机枚举忽略。
+- 冷启动并行首次全量运行时，两个时序用例偶发失败
+  （`shutdown_waits_for_pending_writes_before_the_worker_is_busy`、
+  `stalled_writes_are_settled_instead_of_hanging`），单独重跑均通过。
+- 修复测试同步方式：退出收尾用例先用通道确认 worker 已取到排队命令，并把
+  空闲/写入预算与延迟进入 busy 的间隔拉开（100ms / 3s / 250ms）；写超时用例
+  改为循环持续推进虚拟时钟，不再依赖“线程先收到命令”的 50ms 真实睡眠。
+  断言条件未放宽。
+- 修复后两用例各连续 5 次通过；全量复跑 3 次均为 402 通过、0 失败、1 忽略。
+- 本机未安装 `cargo-deny`，许可证/来源/公告门禁未本地执行；CI 的 `deny` job
+  仍覆盖该项。未执行除上述代码侧检查外的真机读写、GUI 交互与构建打包。

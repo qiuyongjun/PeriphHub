@@ -9,6 +9,9 @@ tag `v0.3.0-beta.8` 发布 GitHub Pre-release。仍是预览版本：未完成�
 
 本文件是当前版本状态的唯一事实源：README、支持矩阵与适配说明只链接到这里。
 之后主线上的未发布改动见 [CHANGELOG](../CHANGELOG.md)「未发布」段落。
+截至 2026-12-25，`main` 在 `v0.3.0-beta.8` tag 后累计 14 个未发布提交
+（12-19～12-20），尚未推送远端或递增版本号；本轮仅完成代码侧复核与工作树内
+测试稳定性修正，真机验证状态不变。
 
 ## 本批范围
 
@@ -29,7 +32,7 @@ tag `v0.3.0-beta.8` 发布 GitHub Pre-release。仍是预览版本：未完成�
 ## 验证与限制
 
 - 自动检查：`cargo test --locked` 在 beta.8 tag 上 385 通过、0 失败、1 项真机枚举
-  忽略；当前主线 388 通过（新增时钟与浮层提示用例，见 CHANGELOG「未发布」）。
+  忽略；当前主线 402 通过（含 12-19～12-20 的未发布加固与测试拆分）。
   `cargo clippy --all-targets --locked -- -D warnings`、`cargo fmt --all --check`、
   `git diff --check` 通过。
 - 真机只读冒烟：VT1 Pro 有线 `24AE:4414`，`smoke.ps1 -RequiredFields dpi,polling_hz`
