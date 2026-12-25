@@ -499,7 +499,7 @@ G304 / GPW 真机复测，安装器实际安装，GUI 启动与交互，beta.8 �
 ## 2026-12-25：未发布主线代码侧复核与测试稳定化（未执行真机验证）
 
 环境：Windows 10.0.19045 x64，Rust 1.96.0；对象为 `v0.3.0-beta.8` tag 之后
-的 14 个未发布提交（`main`，尚未推送或递增版本号）。
+的主线提交（`main`，复核开始时尚未推送或递增版本号；推送与 CI 适配见本节末尾）。
 
 - 复核运行：`cargo fmt --all --check`、`cargo clippy --all-targets --locked
   --offline -- -D warnings` 通过；`cargo test --locked --offline` 402 通过、
